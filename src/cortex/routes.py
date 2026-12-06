@@ -52,6 +52,9 @@ def validate_routes_payload(raw: Any) -> dict[str, Any]:
     qq = platforms.get('qq', raw.get('qq')) or {}
     if not isinstance(defaults, dict) or not isinstance(slack, dict) or not isinstance(qq, dict):
         raise ValueError('routes.json defaults/slack/qq must be objects')
+    exclusions = slack.get('context_rebuild_excluded_channels', [])
+    if not isinstance(exclusions, list) or not all(isinstance(channel, str) and channel for channel in exclusions):
+        raise ValueError('slack.context_rebuild_excluded_channels must be a list of channel IDs')
     channels = slack.get('channels') or {}
     groups = qq.get('groups') or {}
     if not isinstance(channels, dict) or not isinstance(groups, dict):
@@ -169,15 +172,31 @@ class RouteTable:
         sources = (self.route(platform, channel) or {}, defaults.get(platform) or {}, defaults)
         keys = ('policy_packs', 'context_profile', 'turn_diff', 'announce_tool_reuse')
         if platform == 'slack':
-            keys += ('public', 'semi_public', 'allow_member_calibration')
+            keys += ('public', 'semi_public', 'allow_member_calibration', 'dreaming_point_reads')
         result = {}
         for source in reversed(sources):
             if isinstance(source, dict):
                 result.update({key: source[key] for key in keys if key in source})
-        for flag in ('public', 'semi_public', 'announce_tool_reuse', 'allow_member_calibration'):
+        for flag in ('public', 'semi_public', 'announce_tool_reuse', 'allow_member_calibration', 'dreaming_point_reads'):
             if flag in result and type(result[flag]) is not bool:
                 raise ValueError(f'{flag} must be boolean')
         return result
+
+    def slack_context_policy(self, channel):
+        """Read current route vetoes even for durable sessions in a disabled channel."""
+        data = self.data
+        slack = data.get('slack') or {}
+        entry = (slack.get('channels') or {}).get(str(channel), slack.get('default_workspace')) or {}
+        defaults = data.get('defaults') or {}
+        fields = ('context_profile', 'public', 'semi_public', 'observation', 'ephemeral')
+        settings, policy = {}, {}
+        for source in (defaults, defaults.get('slack') or {}, entry):
+            options = source.get('context_rebuild')
+            if isinstance(options, dict):
+                settings.update(options)
+            policy.update({key: source[key] for key in fields if key in source})
+        return {**policy, 'settings': settings, 'disabled': not entry.get('enabled', True),
+                'excluded': str(channel) in slack.get('context_rebuild_excluded_channels', [])}
 
     def slack_config(self) -> dict[str, Any]:
         return dict(self.data.get('slack') or {})

@@ -1,0 +1,127 @@
+name: Publish to PyPI and npm
+
+'on':
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published release tag (select this same tag as the workflow ref)'
+        required: true
+        type: string
+      target:
+        description: Registry to publish to
+        type: choice
+        options: [all, pypi, npm]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'iceglint/azimuthd'
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Require a stable, published release on this exact ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]]
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease \
+            | jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and (.isDraft or .isPrerelease | not)'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Check that the release tag still identifies this commit
+        run: |
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$(git rev-parse HEAD)" ]]
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - run: python -m pip install '.[dev,all]'
+      - run: python scripts/verify_publish_artifacts.py "$RELEASE_TAG"
+      - run: pytest
+      - name: Test the DSH plugin against its host contract
+        working-directory: packages/dsh-plugin-azimuthd
+        run: |
+          npm install --prefix "$RUNNER_TEMP/dsh-host" --ignore-scripts @deepseek-ai/dsh@0.2.2-rc.5
+          DSH_RUNTIME_ROOT="$RUNNER_TEMP/dsh-host" node --test
+      - name: Build and verify distribution files
+        run: |
+          mkdir -p "$RUNNER_TEMP/pypi-dist" "$RUNNER_TEMP/npm-dist"
+          python -m build --outdir "$RUNNER_TEMP/pypi-dist"
+          (cd packages/dsh-plugin-azimuthd && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-dist")
+          python scripts/verify_publish_artifacts.py "$RELEASE_TAG" --pypi-dir "$RUNNER_TEMP/pypi-dist" --npm-dir "$RUNNER_TEMP/npm-dist"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pypi-dist
+          path: ${{ runner.temp }}/pypi-dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-dist
+          path: ${{ runner.temp }}/npm-dist/
+          if-no-files-found: error
+
+  publish-pypi:
+    needs: build
+    if: github.event_name == 'release' || inputs.target == 'all' || inputs.target == 'pypi'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pypi-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-npm:
+    needs: build
+    if: github.event_name == 'release' || inputs.target == 'all' || inputs.target == 'npm'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Require npm 11.5.1 or newer for Trusted Publishing
+        run: |
+          supported() {
+            node -e '
+              const v = /^(\d+)\.(\d+)\.(\d+)$/.exec(process.argv[1]);
+              if (!v) process.exit(1);
+              const [major, minor, patch] = v.slice(1).map(Number);
+              process.exit(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))) ? 0 : 1);
+            ' "$1"
+          }
+          if ! supported "$(npm --version)"; then
+            npm install --global npm@11
+            hash -r
+          fi
+          supported "$(npm --version)"
+          npm --version
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-dist
+          path: dist
+      - name: Publish the audited npm tarball
+        run: npm publish dist/*.tgz --provenance --access public

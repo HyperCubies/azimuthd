@@ -1,3 +1,5 @@
+from io import BytesIO
+import tarfile
 import runpy
 from pathlib import Path
 from zipfile import ZipFile
@@ -82,3 +84,30 @@ def test_optional_site_patterns_loaded_from_export_root(tmp_path):
     findings = runpy.run_path(str(script))['privacy_findings']
     assert [f['line'] for f in findings(sample, label.upper().encode())] == [0, 1]
     assert not findings(Path('notacme-internalized'), b'notacme-internalized')
+
+
+def test_verify_sdist_rejects_missing_module_even_with_valid_pkg_info(tmp_path):
+    prefix = 'azimuthd-0.2.1/'
+    project = b'[project]\nname = "azimuthd"\nversion = "0.2.1"\n'
+    metadata = b'Metadata-Version: 2.4\nName: azimuthd\nVersion: 0.2.1\n'
+    path = 'src/cortex/example.py'
+    module = b'answer = 42\n'
+    (tmp_path / path).parent.mkdir(parents=True)
+    (tmp_path / path).write_bytes(module)
+    (tmp_path / 'pyproject.toml').write_bytes(project)
+    sdist = tmp_path / 'azimuthd-0.2.1.tar.gz'
+
+    def package(extra):
+        with tarfile.open(sdist, 'w:gz') as tar:
+            entries = {'pyproject.toml': project, 'PKG-INFO': metadata, **extra}
+            for name, data in entries.items():
+                item = tarfile.TarInfo(prefix + name)
+                item.size = len(data)
+                tar.addfile(item, BytesIO(data))
+        return audit['verify_tarball'](tmp_path, sdist, sdist=True)
+
+    assert package({path: module}) == []
+    assert package({}) == [{'kind': 'sdist_missing_entry', 'file': prefix + path}]
+    assert package({path: b'answer = 0\n'}) == [
+        {'kind': 'sdist_content_mismatch', 'file': prefix + path},
+    ]

@@ -92,7 +92,7 @@ def policy(session):
         family = 'openai'
     else:
         family = None
-    settings = cfg.get('context_rebuild') or {}
+    settings = control.settings_for(session)
     default = GPT_IDLE_SECONDS if family == 'openai' and model.startswith('gpt-') else THRESHOLDS.get(family)
     # Preserve the openai override key (and decision family) for both GPT and o-series.
     threshold = settings.get('idle_seconds', {}).get(family, default)
@@ -295,24 +295,42 @@ def _card_source_ref(card: dict) -> str:
     return ', '.join(refs) or 'source location unavailable'
 
 
-def _turn_anchors(turn: dict) -> tuple[str, ...]:
+def _turn_anchor_coordinates(turn: dict) -> tuple[tuple[str, str, str, str], ...]:
     lead = (turn.get('users') or turn.get('finals') or turn.get('tools') or turn.get('commentaries') or [{}])[0]
     conv = lead.get('conversation') or ''
     ts = lead.get('ts') or ''
-    tlen = len(lead.get('clean_text') or '')
     entry_id, step = lead.get('entry_id'), lead.get('step')
     coords = [coord for coord in (entry_id, step) if coord is not None and coord != '']
-    return tuple(f"{turn.get('turn_no', 0)}:{conv}:{coord}:{ts}:{tlen}" for coord in coords or [''])
+    return tuple((str(turn.get('turn_no', 0)), str(conv), str(coord), str(ts)) for coord in coords or [''])
 
 
 def turn_anchor(turn: dict) -> str:
     """Source-coordinate anchor for incremental snapshot alignment (no digest/hash)."""
-    return _turn_anchors(turn)[0]
+    return ':'.join(_turn_anchor_coordinates(turn)[0])
+
+
+# The projector emits timestamps with seconds. If an offset is present, its
+# minutes are part of the timestamp, not a legacy length suffix.
+_LEGACY_ANCHOR_TAIL = re.compile(
+    r'(?P<stamp>(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?'
+    r'(?:Z|[+-]\d{2}:?\d{2})?)?):[0-9]+'
+)
+
+
+def _parse_turn_anchor(anchor: str | None) -> tuple[str, str, str, str] | None:
+    if not isinstance(anchor, str):
+        return None
+    fields = anchor.split(':', 3)
+    if len(fields) != 4:
+        return None
+    number, conv, coord, tail = fields
+    legacy = _LEGACY_ANCHOR_TAIL.fullmatch(tail)
+    return number, conv, coord, legacy['stamp'] if legacy else tail
 
 
 def snapshot_anchor_matches(turn: dict, expected: str | None) -> bool:
     """An older projector could emit native step before it exposed entry_id."""
-    return not expected or expected in _turn_anchors(turn)
+    return not expected or _parse_turn_anchor(expected) in _turn_anchor_coordinates(turn)
 
 
 _CORE_INPUT_LINE = re.compile(r'(?m)^\[cortex-input:[A-Za-z0-9_.:-]+\] source=([A-Za-z0-9_-]+) actor=[^\n]*$')
@@ -817,12 +835,14 @@ def _event_time(value):
 def _snapshot_end(snapshot, session, *, until=None):
     if not str(snapshot.get('text') or '').strip() or not snapshot.get('covered_turns'):
         return None
-    try:
-        stamp = snapshot['last_turn_anchor'].split(':', 3)[3].rsplit(':', 1)[0]
-        ts = _event_time(stamp)
-        epoch = float(session.config.get('context_epoch_at') or 0)
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+    anchor = _parse_turn_anchor(snapshot.get('last_turn_anchor'))
+    if anchor is None:
         return None
+    try:
+        epoch = float(session.config.get('context_epoch_at') or 0)
+    except (TypeError, ValueError):
+        return None
+    ts = _event_time(anchor[3])
     return ts if ts is not None and ts >= epoch and (until is None or ts < until) else None
 
 
@@ -1054,7 +1074,9 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
             route_cfg['model'] = observed['model']
         elif session.harness == 'dsh':
             route_cfg['model'] = 'deepseek-flash'  # DshHarness.run's existing default.
-    family, threshold, enabled = policy(replace(session, config=route_cfg))
+    routed = replace(session, config=route_cfg)
+    family, threshold, enabled = policy(routed)
+    automatic_watermark = control.staircase(session)
     idle = max(0, now - previous['finished']) if previous else None
     idle_basis = 'previous_core_turn_finished'
     counts, last_input, compact = 0, None, None
@@ -1062,7 +1084,7 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         counts = control.active_watches(store, session.session_id)
         rows, decisions = control.episode(store, session, before_turn=turn_id)
         last_input, _, compact = control.latest_metrics(decisions)
-        if control.qq_controls(session) or control.staircase(session):
+        if control.context_controls(session) or automatic_watermark:
             human_idle = control.human_idle(store, session, rows, now)
             if human_idle is not None and items:
                 idle, idle_basis = human_idle, 'last_human_input_or_episode_start'
@@ -1084,6 +1106,10 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         requested=bool(pending),
         evaluated_at=now,
     )
+    watermark = (control.threshold(routed, 'busy_tokens' if counts else 'idle_tokens')
+                 if automatic_watermark else None)
+    if session.target.platform == 'slack':
+        data.update(staircase_enabled=automatic_watermark, context_watermark_tokens=watermark)
     if session.native_session_id:
         from .native import observe
         observed = await observe(session, session.native_session_id, now, previous=previous)
@@ -1119,10 +1145,7 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         reason = 'native_archived'
     elif not enabled:
         data['reason'] = 'automatic_disabled'
-    elif control.staircase(session) and (
-        (compact or 0) >= 1 or (last_input is not None and last_input >=
-                                control.threshold(replace(session, config=route_cfg), 'busy_tokens' if counts else 'idle_tokens'))
-    ):
+    elif watermark is not None and ((compact or 0) >= 1 or (last_input is not None and last_input >= watermark)):
         reason = 'native_compaction' if compact else 'context_watermark'
     elif threshold is None:
         data['reason'] = 'no_model_policy'

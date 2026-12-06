@@ -379,7 +379,7 @@ cli.count_pending_materials = lambda: 0
 cli.dreaming_quota_gate = lambda model: {'allowed': True}
 cli.resolve_last_run_session = lambda state: None
 cli.collect_session_deltas = lambda **kw: {'total_count': 1, 'max_ts': kw['now'],
-    'sessions': [{'session_id': 'work', 'correction_hint': False}]}
+    'sessions': [{'session_id': 'work', 'correction_hint': False, 'owner_input_ids': ['in-1']}]}
 calls = []
 def dispatch(**request):
     calls.append(request)

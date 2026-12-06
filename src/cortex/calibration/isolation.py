@@ -3,10 +3,15 @@ from dataclasses import replace
 import json
 
 
+def input_actor(kind, actor):
+    """Only a human input can select a personal calibration profile."""
+    return actor if kind == "user" else None
+
+
 def turn_actor(box):
     if box is None:
         return None
-    actors = {(item.actor if item.kind == "user" else None) for item in box.items}
+    actors = {input_actor(item.kind, item.actor) for item in box.items}
     return next(iter(actors)) if len(actors) == 1 else None
 
 

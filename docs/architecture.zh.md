@@ -5,6 +5,7 @@
 Azimuthd 是公开发行名。为兼容已有部署，`src/cortex*` 下六个 Python 包、`/cortex/v1` API 和现有 `CORTEX_*` 配置名保持不变。公开命令是 `azimuthctl` 与 `azimuth-task`；`cortexctl` 与 `cortex-task` 仍是兼容别名。
 
 ```text
+azimuthd_tools   内置本地 CLI 工具；不导入 Core、驱动或适配器
 cortex_router    路由、执行代次和会话续接；不导入平台适配器
 cortex_input     持久收件；不依赖适配器或 Core
 cortex           路由、存储、提示组装、工作进程、事件及插件 API

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "azimuthd"
-version = "0.2.0"
+version = "0.2.1"
 description = "Azimuthd: one multi-IM, multi-harness agent execution and delivery system"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -29,10 +29,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/HyperCubies/azimuthd"
-Repository = "https://github.com/HyperCubies/azimuthd"
-Issues = "https://github.com/HyperCubies/azimuthd/issues"
-Releases = "https://github.com/HyperCubies/azimuthd/releases"
+Homepage = "https://github.com/iceglint/azimuthd"
+Repository = "https://github.com/iceglint/azimuthd"
+Issues = "https://github.com/iceglint/azimuthd/issues"
+Releases = "https://github.com/iceglint/azimuthd/releases"
 
 [project.optional-dependencies]
 cli = []

@@ -8,6 +8,7 @@ names for deployment compatibility. `azimuthctl` and `azimuth-task` are the
 public commands; `cortexctl` and `cortex-task` remain compatibility aliases.
 
 ```text
+azimuthd_tools   bundled local CLI tools; no Core, driver or adapter imports
 cortex_router    generation/continuity routing; no adapter imports
 cortex_input     durable intake; no adapter or Core import required
 cortex           routes, stores, prompt plans, workers, event and plugin APIs

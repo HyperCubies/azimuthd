@@ -152,6 +152,55 @@ async def test_profiles_and_live_plan_are_actor_scoped(tmp_path):
     assert separate(store, previous, next_box.turn_id, "U1")[0].native_session_id == "old"
 
 
+@pytest.mark.parametrize("already_running", [False, True])
+def test_neutral_inputs_share_box_and_steer_prefix(tmp_path, already_running):
+    from cortex.calibration.isolation import turn_actor
+
+    target = Target("slack", "C1", "1.0")
+    store = Store(":memory:")
+    store.put_session(Session("S", target, str(tmp_path), "mock", None, prefs(tmp_path)))
+    wakeup = store.ingest("S", "wake", (Part("text", text="wakeup"),),
+                          kind="automatic", actor="cortex:wakeup")
+    if already_running:
+        box = store.take_box("S")
+        store.consumed(box.turn_id, [wakeup])
+    c2c = store.ingest("S", "review", (Part("text", text="review result"),), kind="c2c")
+    legacy = store.ingest("S", "slack-peripheral:slack-schedule:old",
+                          (Part("text", text="legacy schedule"),), mode="steer",
+                          actor="U1", source_context={"origin": "scheduled"})
+    next_actor = store.ingest("S", "user", (Part("text", text="user"),), actor="U1")
+    if already_running:
+        items = store.stage_steers(box.turn_id)
+        assert [i.item_id for i in items] == [c2c, legacy]
+    else:
+        box = store.take_box("S")
+        assert [i.item_id for i in box.items] == [wakeup, c2c, legacy]
+    assert turn_actor(box) is None
+    assert store.db.execute("SELECT turn_id FROM inbox WHERE item_id=?", (next_actor,)).fetchone()[0] is None
+
+
+@pytest.mark.parametrize("kind,actor", [("user", "U2"), ("c2c", None)])
+def test_calibration_boundary_does_not_reserve_sqlite_writer(tmp_path, kind, actor):
+    target = Target("slack", "C1", "1.0")
+    store = Store(":memory:")
+    store.put_session(Session("S", target, str(tmp_path), "mock", None, prefs(tmp_path)))
+    store.ingest("S", "user", (Part("text", text="user"),), actor="U1")
+    box = store.take_box("S")
+    same_user = store.ingest("S", "same-user", (Part("text", text="correction"),), actor="U1")
+    blocked = store.ingest("S", "other", (Part("text", text="other"),), kind=kind, actor=actor)
+    behind = store.ingest("S", "later", (Part("text", text="later"),), actor="U1")
+    assert [i.item_id for i in store.stage_steers(box.turn_id)] == [same_user]
+
+    trace = []
+    store.db.set_trace_callback(trace.append)
+    for _ in range(10):
+        assert store.stage_steers(box.turn_id) == ()
+    assert not any(stmt.startswith("BEGIN IMMEDIATE") for stmt in trace)
+    assert [tuple(r) for r in store.db.execute(
+        "SELECT turn_id, state FROM inbox WHERE item_id IN (?,?)", (blocked, behind)
+    )] == [(None, "queued"), (None, "queued")]
+
+
 def test_announcement_precedence():
     solve = profiles.resolve_announce_tool_reuse
     entry_ = entry("raw_diagnostic")

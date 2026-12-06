@@ -6,7 +6,7 @@
 
 ## 策略包
 
-`cortexctl packs list --json` 列出四个策略包；`packs render execution-closure` 展示原文。会话配置可指定有序列表、`"default"`、`"all"`、`"none"`，也可相对默认集做调整，如 `{"enable":[],"disable":["delivery-readability"]}`。未设置选择器时不会注入新的策略内容；已启用的旧工程方法论保留原有提示块及适用条件。显式选择器覆盖旧配置，隔离上下文不注入策略指导。
+`cortexctl packs list --json` 列出六个内置策略包（`general`、`developer` 与四个模块化策略包）；`packs render execution-closure` 展示原文。会话配置可指定有序列表、`"default"`、`"all"`、`"none"`，也可相对默认集做调整，如 `{"enable":[],"disable":["delivery-readability"]}`。未设置选择器时不会注入新的策略内容；已启用的旧工程方法论保留原有提示块及适用条件。显式选择器覆盖旧配置，隔离上下文不注入策略指导。
 
 ## Dreaming
 

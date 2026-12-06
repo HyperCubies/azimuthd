@@ -378,6 +378,11 @@ def parse_input_envelope(text, owner_ids=None):
         s = re.split(r'(?m)^<ADDITIONAL_METADATA>', s, 1)[0]
 
     clean = s.strip()
+    if markers:
+        # Turn-local watermarks are appended after the last admitted item.
+        # Do not carry them into history/snapshots as part of that item's text.
+        clean = re.sub(r'(?:^|\n)\[ctx-hint\] input=(?:\d+k|unknown); watches=\d+; task done → task_close\.$',
+                       '', clean).rstrip()
     if clean.startswith('这是一条普通任务，来源：此前确认的计划任务书') and chosen_source in ('', 'user'):
         chosen_source = 'provider'
 

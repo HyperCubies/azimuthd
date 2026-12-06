@@ -1,6 +1,6 @@
 # Azimuthd
 
-[![CI](https://github.com/HyperCubies/azimuthd/actions/workflows/ci.yml/badge.svg)](https://github.com/HyperCubies/azimuthd/actions/workflows/ci.yml) · [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)](pyproject.toml) · [![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-green)](LICENSE)
+[![CI](https://github.com/iceglint/azimuthd/actions/workflows/ci.yml/badge.svg)](https://github.com/iceglint/azimuthd/actions/workflows/ci.yml) · [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)](pyproject.toml) · [![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-green)](LICENSE)
 
 [简体中文](README.zh.md) · [Quickstart](docs/quickstart.md) · [Architecture](docs/architecture.md) · [Documentation](docs/README.md) · [Agent guide](llms.txt)
 
@@ -28,8 +28,7 @@ flowchart LR
 On Linux with Python 3.11+, from a writable directory:
 
 ```sh
-python -m pip install https://github.com/HyperCubies/azimuthd/releases/download/v0.2.0/azimuthd-0.2.0-py3-none-any.whl
-# Or once published on PyPI: python -m pip install azimuthd
+python -m pip install azimuthd
 azimuthctl init --data-dir ./demo
 azimuthctl chat --config ./demo/config.json --once ping
 # Mock (policy packs active): ping
@@ -38,6 +37,7 @@ azimuthctl chat --config ./demo/config.json --once ping
 No IM account, API key, or running daemon is needed. Use `--json` to see the
 turn ID, delivery ID and receipt, or omit `--once` to read lines from stdin.
 Container alternative: `docker compose run --build --rm chat`.
+Alternative installs: download the wheel from [GitHub Releases](https://github.com/iceglint/azimuthd/releases), or clone the repository and run `python -m pip install .` from the checkout.
 
 
 ## Azimuthd or a simple IM bridge?
@@ -50,8 +50,8 @@ Container alternative: `docker compose run --build --rm chat`.
 ## Ask your coding agent to install and verify
 
 ```text
-Read https://raw.githubusercontent.com/HyperCubies/azimuthd/main/llms.txt.
-Install the v0.2.0 Python wheel from GitHub Releases in a fresh virtualenv.
+Read https://raw.githubusercontent.com/iceglint/azimuthd/main/llms.txt.
+Install Azimuthd from PyPI in a fresh virtualenv.
 Use a new ./demo directory and run the offline init, doctor, and chat smoke
 test from llms.txt. Show the reply and confirmed receipt, or report the command
 that failed. Do not change existing configs, install the DSH profile plugin,
@@ -64,13 +64,11 @@ Install into the DSH profile you actually use (Node >=24.9 and DSH
 >=0.2.2-rc.5, <0.3.0):
 
 ```sh
-# Download dsh-plugin-azimuthd-0.2.0.tgz from GitHub Releases v0.2.0, then install:
-dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.2.0.tgz
-# Or once published on npm: dsh plugin --profile tui add dsh-plugin-azimuthd
+dsh plugin --profile tui add dsh-plugin-azimuthd
 ```
 
 Then ask DSH to preview Azimuthd setup. Explicit apply creates the portable config;
-see the [DSH plugin guide](docs/dsh-plugin.md) for the wheel/tarball workflow and
+see the [DSH plugin guide](docs/dsh-plugin.md) for the release tarball alternative and
 credential boundaries.
 
 | Capability | Standalone Azimuthd | Thin DSH plugin |
@@ -86,4 +84,4 @@ credential boundaries.
 
 Apache-2.0. See [LICENSE](LICENSE).
 
-Managed IM supports DSH, OpenAI Codex and AGY. See [custom endpoints](docs/custom-providers.md) and [voice transcription](docs/voice.md).
+Managed IM supports DSH, OpenAI Codex, AGY and Claude Code. See [custom endpoints](docs/custom-providers.md) and [voice transcription](docs/voice.md).

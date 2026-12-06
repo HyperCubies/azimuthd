@@ -6,9 +6,10 @@ Choose Azimuthd when you need routing across multiple surfaces or harnesses, inp
 
 ## Install and verify
 
-- Python 3.11+: `python -m pip install https://github.com/HyperCubies/azimuthd/releases/download/v0.2.0/azimuthd-0.2.0-py3-none-any.whl`. Use `python -m pip install azimuthd` only once the package is published to PyPI.
-- DSH >=0.2.2-rc.5 and Node >=24.9: download `https://github.com/HyperCubies/azimuthd/releases/download/v0.2.0/dsh-plugin-azimuthd-0.2.0.tgz`, then run `dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.2.0.tgz` (use the profile you intend to configure). The thin plugin calls the local CLI/API; it does not run the daemon. Use `dsh plugin --profile tui add dsh-plugin-azimuthd` only once published to npm.
-- Docker: `git clone --branch v0.2.0 https://github.com/HyperCubies/azimuthd.git`, then from the checkout run `docker compose run --build --rm chat`.
+- Python 3.11+: `python -m pip install azimuthd`.
+- DSH >=0.2.2-rc.5 and Node >=24.9: `dsh plugin --profile tui add dsh-plugin-azimuthd` (use the profile you intend to configure). The thin plugin calls the local CLI/API; it does not run the daemon.
+- Docker: `git clone --branch v0.2.1 https://github.com/iceglint/azimuthd.git`, then from the checkout run `docker compose run --build --rm chat`.
+- Alternatives: download the wheel or npm tarball from [GitHub Releases](https://github.com/iceglint/azimuthd/releases), or clone the repository and run `python -m pip install .` from the checkout.
 
 Offline smoke test in a fresh writable directory, no credentials or external messages:
 

@@ -925,6 +925,9 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             # Deny before lookup, including nonexistent IDs.
             raise HTTPException(403, detail={'code': 'context_session_isolation'})
         target = await context_session(sid, token, operation)
+        if target.target.platform == 'slack' and route_table is not None:
+            from .context_rebuild.control import with_slack_route
+            target = with_slack_route(target, route_table.slack_context_policy(target.target.channel))
         return target, restricted
 
     @app.get('/cortex/v1/context/status')

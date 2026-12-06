@@ -16,7 +16,7 @@ from zlib import crc32
 
 from .contracts import CortexError
 from .paths import setting
-from .context_rebuild.control import is_context_exempt, qq_controls
+from .context_rebuild.control import is_context_exempt, qq_controls, context_controls
 
 
 def _text_version(text: str) -> str:
@@ -143,7 +143,8 @@ class PromptPlan:
                     text = native_task_api(block.metadata['api_base_url'], has_input_images=images,
                                            tool_prefix=tool_prefix, file_read_image=file_read_image,
                                            public_qq=block.metadata.get('public_qq', False),
-                                           context_controls=block.metadata.get('context_controls', False))
+                                           context_controls=block.metadata.get('context_controls', False),
+                                           slack_topic_guidance=block.metadata.get('slack_topic_guidance', False))
                 else:
                     text = block.text_for_variant(variant)
             else:
@@ -416,10 +417,14 @@ def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBl
         ))
 
     if minimal:
+        maintenance = MINIMAL_MAINTENANCE
+        if cfg.get('dreaming_point_reads') is True:
+            from .dreaming.workbench import MAINTENANCE_TOOLS
+            maintenance += "\n" + MAINTENANCE_TOOLS
         blocks.append(PromptBlock(
             id='maintenance_context', role='user', source='cortex.prompts:minimal',
-            text=MINIMAL_MAINTENANCE, included=True, reason='minimal private maintenance context',
-            metadata=_static_metadata('maintenance_context', MINIMAL_MAINTENANCE),
+            text=maintenance, included=True, reason='minimal private maintenance context',
+            metadata=_static_metadata('maintenance_context', maintenance),
         ))
     elif isolated_profile:
         blocks.append(
@@ -680,9 +685,10 @@ def make_task_api_block(
     public_qq: bool = False,
     minimal: bool = False,
     context_controls: bool = False,
+    slack_topic_guidance: bool = False,
 ) -> PromptBlock:
     from .context import admitted_text
-    from .context_rebuild.control import CONTEXT_GUIDANCE
+    from .context_rebuild.control import CONTEXT_GUIDANCE, SLACK_TOPIC_GUIDANCE
     from cortex_harness.common import (native_task_api, public_qq_input_image_guidance,
                                       public_qq_task_api, NATIVE_INPUT_IMAGE_GUIDANCE)
 
@@ -710,11 +716,14 @@ def make_task_api_block(
             metadata={'minimal': True, 'has_input_images': has_input_images},
         )
     template = admitted_text('cortex.instructions', 'task-api.md', generation=generation)
-    template = template.replace('{context_controls}\n', (CONTEXT_GUIDANCE.replace('{','{{').replace('}','}}')
+    guidance = CONTEXT_GUIDANCE + (' ' + SLACK_TOPIC_GUIDANCE if slack_topic_guidance else '')
+    template = template.replace('{context_controls}\n', (guidance.replace('{','{{').replace('}','}}')
                                 + ' Shell: cortex-context status / reset.\n') if context_controls else '')
     shell_text = (public_qq_task_api(api_url, shell_token=token, context_controls=context_controls)
                   if public_qq else template.format(**admission))
-    native_text = native_task_api(api_url, has_input_images=has_input_images, public_qq=public_qq, context_controls=context_controls)
+    native_options = dict(public_qq=public_qq, context_controls=context_controls,
+                          slack_topic_guidance=slack_topic_guidance)
+    native_text = native_task_api(api_url, has_input_images=has_input_images, **native_options)
     variants = {
         'shell': shell_text, 'native-tools': native_text,
         'continuation:shell': (f'[Cortex task API]\nBase URL: {api_url}\nX-Cortex-Task: {token}\n'
@@ -734,9 +743,10 @@ def make_task_api_block(
         metadata={
             'api_base_url': api_url, 'has_input_images': has_input_images, 'public_qq': public_qq,
             'context_controls': context_controls,
+            'slack_topic_guidance': slack_topic_guidance,
             'receipt_versions': {
                 'shell': _text_version(public_qq_task_api(api_url, shell_token='', context_controls=context_controls) if public_qq else api_url + '\n' + template),
-                'native-tools': _text_version(native_task_api(api_url, public_qq=public_qq, context_controls=context_controls) +
+                'native-tools': _text_version(native_task_api(api_url, **native_options) +
                     (public_qq_input_image_guidance('cortex_task') if public_qq else NATIVE_INPUT_IMAGE_GUIDANCE)),
             },
         },
@@ -772,7 +782,8 @@ def build_plan_sync(session, *, generation: str | None = None, admission: dict[s
     if admission is not None:
         blocks.append(make_task_api_block(admission, generation=gen,
             public_qq=session.target.platform == 'qq' and bool(session.config.get('public')),
-            context_controls=qq_controls(session),
+            context_controls=context_controls(session),
+            slack_topic_guidance=session.target.platform == 'slack',
                 minimal=_minimal_context(session.config)))
     return PromptPlan(
         session_id=str(session.session_id),
@@ -874,7 +885,8 @@ async def build_plan_async(
                 default_variant=task_api_variant,
                 has_input_images=has_images,
                 public_qq=session.target.platform == 'qq' and bool(session.config.get('public')),
-                context_controls=qq_controls(session),
+                context_controls=context_controls(session),
+                slack_topic_guidance=session.target.platform == 'slack',
                 minimal=_minimal_context(session.config),
             )
         )

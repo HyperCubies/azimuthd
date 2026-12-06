@@ -12,7 +12,7 @@ import sqlite3
 import time
 from typing import Any, TypedDict
 
-from cortex.contracts import Part, Target
+from cortex.contracts import Part, Session, Target
 from cortex.rendering import render_markdown
 from cortex.store import ACTIVE_TURN_STATES, LIVE_INBOX_STATES
 from cortex.tool_reuse_guard import strip_inline_reuse_markers
@@ -25,6 +25,7 @@ STAGE_DEBOUNCE_SECONDS = 25.0
 # Match the presentation loop's idle tick. A burst of global activity
 # notifications must not proportionally increase ledger/log reads.
 PROGRESS_SAMPLE_SECONDS = 1.0
+_MAX_COORDINATOR_PARENT_HOPS = 32
 
 PROGRESS_BOX_SCHEMA: dict[str, Any] = {
     'type': 'object',
@@ -34,41 +35,88 @@ PROGRESS_BOX_SCHEMA: dict[str, Any] = {
         'needs_coordinator': {'type': 'boolean'},
         'alert_reason': {'type': 'string'},
     },
-    'required': ['title', 'markdown', 'needs_coordinator', 'alert_reason'],
-    'additionalProperties': False,
+    'required': ['title', 'markdown'],
 }
 
 PROGRESS_BOX_SYSTEM_PROMPT = (
     '你是 QQ 协作群的后台执行进度播报助手。根据当前活跃后台任务树（主线程/方案验收线程/工程子线程/后台 GPU 作业）的'
-    '阶段变化、阶段性 commentary、近期工具活动和作业日志尾行，整理成一张清晰、友好、让群友安心的 Markdown 进展小卡。\n'
+    '阶段变化、阶段性说明、活动类别和作业进度，整理成一张清晰、友好、让群友安心的 Markdown 进展小卡。\n'
     '硬性要求：\n'
     '1. title 控制在 24 字以内（例如“后台进展 · 已进入验收”）。\n'
     '2. markdown 控制在 120–380 字，使用简洁要点（- 列表或加粗小标题），说明：① 刚完成了什么、② 当前正在推进什么、③ 若有 GPU/长作业则给出最新进度或状态。\n'
-    '3. 严禁出现任何内部 session_id、request_key、c2c- 编号、token、凭据或本机私密路径。\n'
-    '4. 仅当子线程明显陷入连续同类报错死循环、卡死无进展或阻塞等待却未回报上级时，将 needs_coordinator 设为 true 并用一句简短中文填写 alert_reason；正常推进设为 false 且 alert_reason 为空字符串。\n'
+    '3. 不得输出内部标识、凭据、工具名、skill 名、命令行、脚本和路径、底层告警或堆栈原文。只用自然语言描述进展。\n'
+    '4. 仅当子线程明显陷入连续同类报错死循环、卡死无进展或阻塞等待却未回报上级时，将 needs_coordinator 设为 true 并用一句简短中文填写 alert_reason；正常推进可以省略这两个字段。\n'
     '只返回严格符合 JSON Schema 的对象。'
 )
 
 
 _SENSITIVE_SESSION_RE = re.compile(r'\b(?:qq:\d+:s:[^\s`"\'）),;]+|slack:[A-Z0-9:._-]+|(?:c2c|sched)-[0-9a-zA-Z_-]{4,})\b')
-_SENSITIVE_PATH_RE = re.compile(r'(?:/srv|/home|/etc)/[^\s`"\'）),;]+')
+_SENSITIVE_PATH_RE = re.compile(
+    r'(?<![\w/])(?:/(?:srv|home|etc|tmp|var|opt|root|bin)/|(?:\./)?(?:data-workspace|bin|\.agents|\.cortex)/)'
+    r'[^\s`"\'）),;，。、《》【】]+', re.ASCII,
+)
 _SENSITIVE_TOKEN_RE = re.compile(r'(?:sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._~+/-]+=*|X-Cortex-Task:\s*\S+)')
+_SENSITIVE_TOOL_RE = re.compile(r'(?<![\w-])(?:mcp_[A-Za-z0-9_]+|trace-view|cortex-[a-z0-9_-]+|webSearch)\b', re.I | re.ASCII)
+_SLACK_TS_RE = re.compile(r'(?<![\w.])1[0-9]{9}\.[0-9]{6}(?![\w.])', re.ASCII)
+_ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+_FENCE_RE = re.compile(r'^\s*(?:>\s*)?(?P<fence>`{3,}|~{3,})')
+_HEREDOC_RE = re.compile(r"""(?<!<)<<-?\s*['"]?(?P<end>[A-Za-z_][A-Za-z_0-9]*)\b""")
+_TECHNICAL_LINE_RE = re.compile(
+    r"""(?<![\w/])[/]?(?:bin/)?(?:bash|sh|zsh)\s+-[a-z]|\bpython[23]?(?:\.\d+)?\s+-(?:\w+\b|\s|$)"""
+    r"""|(?<![\w-])--[a-z][\w-]*\b"""
+    r"""|^\s*(?:\$\s+|(?:Run\s+)?(?:mcp_[\w]+|trace-view|cortex-[\w-]+|webSearch)\b)"""
+    r"""|\b(?:WARNING|WARN|ERROR|DEBUG|FATAL|stderr)\s*[:：]|\bTraceback \(most recent call last\)"""
+    r"""|^\s*(?:File ["']|[\w.]+(?:Error|Exception):|\w+\s*=\s*\S|(?:import|from|def|class|export)\s+\w+)""",
+    re.I | re.ASCII,
+)
 
 
-def _sanitize_progress_text(text: str) -> str:
-    """Deterministically strip internal session IDs, host paths, and credentials from outbound cards."""
-    if not text:
-        return ''
-    out = _SENSITIVE_TOKEN_RE.sub('[已脱敏]', str(text))
-    out = _SENSITIVE_SESSION_RE.sub('[后台子任务]', out)
+def _sanitize_progress_text(text: Any, *, job_log: bool = False) -> str:
+    """Retain readable progress, never replay shell blocks or runtime diagnostics."""
+    lines: list[str] = []
+    block_end = ''
+    stack = False
+    for raw in _ANSI_ESCAPE_RE.sub('', str(text or '')).splitlines():
+        if block_end:
+            if raw.strip() == block_end or (
+                block_end[0] in '`~' and raw.strip().lstrip('> ').startswith(block_end)
+            ):
+                block_end = ''
+            continue
+        if fence := _FENCE_RE.match(raw):
+            block_end = fence['fence']
+            continue
+        if heredoc := _HEREDOC_RE.search(raw):
+            block_end = heredoc['end']
+            continue
+        # Backticks from a shell title must not alter the layout of the card.
+        line = raw.strip().replace('`', '')
+        probe = re.sub(r'^(?:[-+*>]\s+)+', '', line)
+        if 'Traceback (most recent call last)' in probe:
+            stack = True
+        if stack:
+            if re.match(r'^[\w.]+(?:Error|Exception):', probe):
+                stack = False
+            continue
+        if not line:
+            if lines and lines[-1] and not job_log:
+                lines.append('')
+            continue
+        if _TECHNICAL_LINE_RE.search(probe):
+            continue
+        if job_log and (_SENSITIVE_PATH_RE.search(line) or _SENSITIVE_TOOL_RE.search(line)):
+            continue
+        line = _SENSITIVE_TOKEN_RE.sub('[已脱敏]', line)
+        line = _SENSITIVE_SESSION_RE.sub('[后台子任务]', line)
+        line = _SLACK_TS_RE.sub('[后台子任务]', line)
+        line = _SENSITIVE_PATH_RE.sub('[内部路径]', line)
+        lines.append(_SENSITIVE_TOOL_RE.sub('[内部工具]', line))
+    return '\n'.join(lines).strip()
 
-    def _shorten_path(match: re.Match[str]) -> str:
-        raw = match.group(0).rstrip('.,;:)')
-        tail = Path(raw).name
-        return tail if tail and '.' in tail else '[内部路径]'
 
-    out = _SENSITIVE_PATH_RE.sub(_shorten_path, out)
-    return out
+def _progress_line(text: Any, limit: int) -> str:
+    """Field rendered inline: sanitize before truncation, then fold line breaks."""
+    return ' '.join(_sanitize_progress_text(text).splitlines())[:limit]
 
 
 def _tail_log_safe(path_str: str | None, *, max_lines: int = 10, max_chars: int = 800) -> str:
@@ -83,10 +131,11 @@ def _tail_log_safe(path_str: str | None, *, max_lines: int = 10, max_chars: int 
             size = handle.tell()
             handle.seek(max(0, size - 8192))
             chunk = handle.read().decode('utf-8', errors='replace')
-        lines = [line.rstrip() for line in chunk.splitlines() if line.strip()][-max_lines:]
-        text = '\n'.join(lines).strip()
-        text = _sanitize_progress_text(text)
-        return text[-max_chars:] if len(text) > max_chars else text
+        if size > 8192:
+            # Discard an incomplete first line before looking for safe progress.
+            chunk = chunk.partition('\n')[2]
+        lines = _sanitize_progress_text(chunk, job_log=True).splitlines()[-max_lines:]
+        return '\n'.join(line[:max_chars] for line in lines)[-max_chars:]
     except OSError:
         return ''
 
@@ -113,10 +162,10 @@ _MILESTONE_RE = re.compile(r'^\s*(?:[-*+]\s+)?(?:\[milestone\]\s*[:：]?|progres
 
 def _milestones(text: str) -> set[str]:
     return {
-        _sanitize_progress_text(match[1].strip())[:140]
+        _progress_line(match[1], 140)
         for line in text.splitlines()
         if (match := _MILESTONE_RE.match(line)) and match[1].strip()
-    }
+    } - {''}
 
 
 def _meta_stage(path_str: str | None) -> str:
@@ -134,11 +183,11 @@ def _meta_stage(path_str: str | None) -> str:
     if not isinstance(meta, dict):
         return ''
     stages = [
-        _sanitize_progress_text(value.strip())[:80]
+        _progress_line(value, 80)
         for key in ('remote_stage', 'remote_status', 'stage', 'phase', 'status')
         if isinstance(value := meta.get(key), str) and value.strip()
     ]
-    return ' / '.join(dict.fromkeys(stages))
+    return ' / '.join(dict.fromkeys(filter(None, stages)))
 
 
 class TrackStage(TypedDict):
@@ -164,7 +213,7 @@ def _first_task_snippet(raw_parts: str | None) -> str:
         text = str(part.get('text') or '').strip()
         if not text or text.startswith('[Verified Cortex inter-agent message'):
             continue
-        first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), '')
+        first_line = next(iter(_sanitize_progress_text(text).splitlines()), '')
         if first_line:
             return first_line[:80]
     return ''
@@ -177,6 +226,82 @@ def turn_has_user_input(store, session_id: str, turn_id: str) -> bool:
         (session_id, turn_id),
     ).fetchone()
     return row is not None
+
+
+def coordinator_track_session(
+    store, group_id: str, session_id: str, *, slack_channel: str | None = None,
+) -> Session | None:
+    """Resolve a card track only if its stored lineage reaches a coordinator anchor."""
+    gid = str(group_id)
+    root_sid = f'qq:{gid}'
+    prefix = f'{root_sid}:s:c2c-'
+    seen: set[str] = set()
+    sid = session_id
+    track = None
+    for _ in range(_MAX_COORDINATOR_PARENT_HOPS + 1):
+        if sid in seen or not (sid == root_sid or sid.startswith((prefix, 'slack:'))):
+            return None
+        seen.add(sid)
+        try:
+            session = store.session(sid)
+        except KeyError:
+            return None
+        track = track or session
+        target = session.target
+        cfg = session.config or {}
+        if sid.startswith('slack:'):
+            if (target.platform != 'slack' or not target.thread
+                    or str(cfg.get('coordinator_qq_group') or '') != gid
+                    or (slack_channel and target.channel != slack_channel)):
+                return None
+            # Linked workers inherit the group tag when dispatched from QQ.
+            # A documented parent must not launder an external hidden child
+            # back into the group's card by dispatching to its linked Slack.
+            if 'c2c_parent_session_id' not in cfg:
+                return track
+            parent = cfg['c2c_parent_session_id']
+            if not isinstance(parent, str) or not parent:
+                return None
+            sid = parent
+            continue
+        if target.platform != 'qq' or target.channel != gid:
+            return None
+        if sid == root_sid:
+            return track if not target.thread else None
+        if target.thread != sid.removeprefix(f'{root_sid}:s:'):
+            return None
+        # Legacy parent_session_id can be the QQ *template* used to spawn
+        # an external inbound C2C. Never fall back when sender data is present.
+        parent = cfg.get('c2c_parent_session_id', cfg.get('parent_session_id'))
+        if not isinstance(parent, str) or not parent:
+            return None
+        if 'c2c_parent_session_id' not in cfg:
+            # A modern delivery may omit the parent field (e.g. a service
+            # principal). Its first admission still identifies the sender.
+            # In that case the template ID alone is not lineage evidence.
+            row = store.db.execute(
+                "SELECT json_extract(source_context,'$.source_session') AS sender FROM inbox "
+                "WHERE session_id=? AND kind='c2c' AND source_key LIKE 'delivery:%' "
+                "ORDER BY created LIMIT 1", (sid,),
+            ).fetchone()
+            if row is not None and row['sender'] != parent:
+                return None
+        sid = parent
+    return None
+
+
+_TOOL_ACTIONS = {
+    'read': '读取资料', 'search': '查找资料', 'fetch': '获取资料',
+    'edit': '更新内容', 'execute': '执行任务', 'delegate': '协同处理', 'generate': '生成内容',
+}
+_TOOL_PHASES = {'started', 'running', 'completed', 'failed', 'interrupted'}
+
+
+def _summarizable_tool(tool: dict[str, Any]) -> dict[str, str]:
+    return {
+        'action': _TOOL_ACTIONS.get(str(tool.get('operation')), '后台处理'),
+        'phase': phase if (phase := str(tool.get('phase'))) in _TOOL_PHASES else 'running',
+    }
 
 
 def collect_coordinator_work(
@@ -196,23 +321,9 @@ def collect_coordinator_work(
     linked_slack = str(slack_channel or '').strip() or None
     seen = seen_seq or {}
 
-    def _is_linked_slack_worker(sid: str) -> bool:
-        if not sid.startswith('slack:'):
-            return False
-        try:
-            sess = store.session(sid)
-        except KeyError:
-            return False
-        cfg = sess.config or {}
-        if str(cfg.get('coordinator_qq_group') or '') != gid:
-            return False
-        if linked_slack and sess.target.channel != linked_slack:
-            return False
-        return True
-
     turns_by_sid: dict[str, dict[str, Any]] = {}
     for (sid, _tid), turn in list(getattr(hub, 'turns', {}).items()):
-        if sid == root_sid or sid.startswith(c2c_prefix) or _is_linked_slack_worker(sid):
+        if sid == root_sid or sid.startswith((c2c_prefix, 'slack:')):
             prev = turns_by_sid.get(sid)
             if prev is None or float(turn.get('at') or 0) >= float(prev.get('at') or 0):
                 turns_by_sid[sid] = turn
@@ -223,25 +334,19 @@ def collect_coordinator_work(
         "AND (session_id=? OR session_id LIKE ? OR session_id LIKE 'slack:%')",
         (root_sid, c2c_prefix + '%'),
     ).fetchall():
-        sid = str(row['session_id'])
-        if sid == root_sid or sid.startswith(c2c_prefix) or _is_linked_slack_worker(sid):
-            candidate_sids.add(sid)
+        candidate_sids.add(str(row['session_id']))
     for row in store.db.execute(
         f"SELECT DISTINCT session_id FROM inbox WHERE state IN {LIVE_INBOX_STATES} AND state!='unknown' "
         "AND control IS NULL AND (session_id LIKE ? OR session_id LIKE 'slack:%')",
         (c2c_prefix + '%',),
     ).fetchall():
-        sid = str(row['session_id'])
-        if sid.startswith(c2c_prefix) or _is_linked_slack_worker(sid):
-            candidate_sids.add(sid)
+        candidate_sids.add(str(row['session_id']))
     try:
         for row in store.db.execute(
             "SELECT DISTINCT session_id FROM wakeups WHERE state='armed' AND (session_id LIKE ? OR session_id LIKE 'slack:%')",
             (c2c_prefix + '%',),
         ).fetchall():
-            sid = str(row['session_id'])
-            if sid.startswith(c2c_prefix) or _is_linked_slack_worker(sid):
-                candidate_sids.add(sid)
+            candidate_sids.add(str(row['session_id']))
     except sqlite3.OperationalError:
         pass
     for sid in turns_by_sid:
@@ -254,9 +359,8 @@ def collect_coordinator_work(
     stages: dict[str, TrackStage] = {}
 
     for sid in sorted(candidate_sids):
-        try:
-            session = store.session(sid)
-        except KeyError:
+        session = coordinator_track_session(store, gid, sid, slack_channel=linked_slack)
+        if session is None:
             continue
         is_root = sid == root_sid
         active_turn_db = store.db.execute(
@@ -296,7 +400,7 @@ def collect_coordinator_work(
                 spec = {}
             if wr['kind'] == 'systemd_unit':
                 unit_started = float(wr['created_at'] or ts)
-                job_name = _sanitize_progress_text(str(spec.get('job_name') or spec.get('unit') or '后台作业'))[:80]
+                job_name = _progress_line(spec.get('job_name'), 80) or '后台作业'
                 tail = _tail_log_safe(spec.get('log_path'))
                 stage = _meta_stage(spec.get('meta_path'))
                 stage_units[wr['wakeup_id']] = (job_name, stage)
@@ -359,13 +463,13 @@ def collect_coordinator_work(
         fresh_commentaries: list[str] = []
         latest_seq = prev_seq
         for entry in raw_commentaries:
-            milestones.update(_milestones(strip_commentary_noise(entry.get('text'))))
+            cleaned = _clean_commentary_text(entry.get('text'))
+            milestones.update(_milestones(cleaned))
             seq = int(entry.get('sequence') or 0)
             if seq > latest_seq:
                 latest_seq = seq
             if seq <= prev_seq and prev_seq > 0:
                 continue
-            cleaned = _clean_commentary_text(entry.get('text'))
             if cleaned:
                 fresh_commentaries.append(cleaned)
         latest_commentary = _clean_commentary_text(raw_commentaries[-1].get('text')) if raw_commentaries else ''
@@ -374,14 +478,9 @@ def collect_coordinator_work(
             fresh_commentaries.append(latest_commentary)
         new_watermarks[wm_key] = latest_seq
 
-        recent_tools = []
-        for tool in list((hub_turn or {}).get('tools') or [])[-5:]:
-            t_label = _sanitize_progress_text(str(tool.get('title') or tool.get('tool_name') or '').strip())
-            t_phase = str(tool.get('phase') or '').strip()
-            if t_label:
-                recent_tools.append({'action': t_label[:120], 'phase': t_phase})
+        recent_tools = [_summarizable_tool(tool) for tool in ((hub_turn or {}).get('tools') or [])[-5:]]
 
-        title = str(session.config.get('thread_title') or '').strip()
+        title = _progress_line(session.config.get('thread_title'), 80)
         if not title:
             title = '主线程处理' if is_root else (_first_task_snippet(first_inbox_row['parts'] if first_inbox_row else None) or '后台任务')
 
@@ -392,7 +491,7 @@ def collect_coordinator_work(
             'queued'
         )
         stages[sid] = TrackStage(
-            label=_sanitize_progress_text(title)[:80],
+            label=title,
             state=state_label,
             units=stage_units,
             milestones=sorted(milestones),
@@ -402,7 +501,6 @@ def collect_coordinator_work(
             'label': stages[sid]['label'],
             'role': 'main' if is_root else 'subthread',
             'state': state_label,
-            'model': str(session.config.get('model') or session.harness or ''),
             'elapsed_seconds': round(max(0.0, ts - track_started), 1),
             'new_commentaries': fresh_commentaries[-6:],
             'recent_tools': recent_tools,
@@ -427,9 +525,9 @@ def collect_coordinator_work(
 def _deterministic_progress_box(snapshot: dict[str, Any]) -> dict[str, Any]:
     elapsed_m = int(snapshot.get('elapsed_minutes') or 1)
     title = f'后台执行进展 · 已运行 {elapsed_m} 分钟'
-    lines = [f'- {item}' for item in snapshot.get('stage_changes', ())]
+    lines = [f'- {clean}' for item in snapshot.get('stage_changes', ()) if (clean := _progress_line(item, 280))]
     for track in snapshot.get('tracks') or ():
-        label = str(track.get('label') or '后台任务')
+        label = _progress_line(track.get('label'), 80) or '后台任务'
         state = str(track.get('state') or '')
         status_zh = {
             'running_turn': '执行中',
@@ -439,18 +537,15 @@ def _deterministic_progress_box(snapshot: dict[str, Any]) -> dict[str, Any]:
         }.get(state, '进行中')
         lines.append(f'### {label}（{status_zh}）')
         comms = track.get('new_commentaries') or []
-        if comms:
-            for item in comms[-2:]:
-                lines.append(f'- {item[:180]}')
-        tools = track.get('recent_tools') or []
-        if tools:
-            last_tool = tools[-1]
-            lines.append(f"- 当前动作：`{last_tool['action']}`（{last_tool.get('phase') or 'running'}）")
+        for item in comms[-2:]:
+            if clean := _progress_line(item, 180):
+                lines.append(f'- {clean}')
         for job in track.get('background_jobs') or ():
-            tail = str(job.get('log_tail') or '').strip()
-            last_line = tail.splitlines()[-1][:140] if tail else '运行中（等待新日志输出）'
-            stage = f"（{job['stage']}）" if job.get('stage') else ''
-            lines.append(f"- 后台作业 `{job.get('job_name')}`{stage}：{last_line}")
+            tail = _sanitize_progress_text(job.get('log_tail'), job_log=True)
+            last_line = tail.splitlines()[-1][:140] if tail else '运行中'
+            stage = _progress_line(job.get('stage'), 80)
+            name = _progress_line(job.get('job_name'), 80) or '后台作业'
+            lines.append(f"- {name}{f'（{stage}）' if stage else ''}：{last_line}")
     if not lines:
         lines.append('- 后台任务持续推进中，完成后将第一时间整理结果汇报。')
     return {
@@ -485,15 +580,20 @@ async def summarize_progress_box(
                 schema=PROGRESS_BOX_SCHEMA,
                 timeout=float(timeout),
                 max_tokens=600,
+                allow_trailing_data=True,
             )
-        if isinstance(res, dict) and str(res.get('markdown') or '').strip():
+        if (isinstance(res, dict)
+                and isinstance(res.get('title'), str)
+                and isinstance(res.get('markdown'), str)
+                and (markdown := _sanitize_progress_text(res['markdown']))):
+            reason = res.get('alert_reason')
+            alert_reason = _progress_line(reason, 240) if isinstance(reason, str) else ''
+            needs_coordinator = res.get('needs_coordinator') is True and bool(alert_reason)
             return {
-                'title': _sanitize_progress_text(
-                    str(res.get('title') or f"后台进展 · 已运行 {snapshot.get('elapsed_minutes', 1)} 分钟").strip()
-                )[:48],
-                'markdown': _sanitize_progress_text(str(res['markdown']).strip()),
-                'needs_coordinator': bool(res.get('needs_coordinator', False)),
-                'alert_reason': str(res.get('alert_reason') or '').strip()[:240],
+                'title': _progress_line(res['title'], 48) or f"后台进展 · 已运行 {snapshot.get('elapsed_minutes', 1)} 分钟",
+                'markdown': markdown,
+                'needs_coordinator': needs_coordinator,
+                'alert_reason': alert_reason if needs_coordinator else '',
             }
     except Exception as exc:
         log.warning('Coordinator progress summarizer fell back deterministically: %s', exc)

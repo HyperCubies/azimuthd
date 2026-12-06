@@ -650,6 +650,7 @@ async def run_deepseek_http_structured(
     max_tokens=800,
     images=(),
     env=None,
+    allow_trailing_data=False,
 ):
     """Low-latency direct HTTP JSON-mode completion via DeepSeek API (no CLI subprocess cold start)."""
     if images:
@@ -710,7 +711,12 @@ async def run_deepseek_http_structured(
     try:
         body = resp.json()
         raw = _strip_json_fence(str(body['choices'][0]['message']['content'] or ''))
-        parsed = json.loads(raw)
+        if allow_trailing_data and raw.startswith('{'):
+            # The first object must be complete and pass the same schema
+            # validation below. Do not hunt for objects past a broken prefix.
+            parsed, _ = json.JSONDecoder().raw_decode(raw)
+        else:
+            parsed = json.loads(raw)
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise ProviderStructuredOutputError('deepseek_http', f'response not valid JSON: {exc}') from exc
     return _validate_basic_schema(parsed, schema, 'deepseek_http')

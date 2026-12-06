@@ -1,11 +1,12 @@
 # Portable subsystems
-\n[简体中文](unified-subsystems.zh.md)
+
+[简体中文](unified-subsystems.zh.md)
 
 All examples are local. Enabling packs, indexing a plugin or declaring a job does not grant permissions or start a scheduler.
 
 ## Policy packs
 
-`cortexctl packs list --json` lists the four modular packs. `packs render execution-closure` shows the exact text. In session configuration, use an ordered list, `"default"`, `"all"`, `"none"`, or an adjustment to the default set such as `{"enable":[],"disable":["delivery-readability"]}`. With no selector, no new text is injected. A legacy enabled engineering methodology keeps its original prompt block and original eligibility rules. An explicit selector supersedes that setting. Isolated contexts omit policy guidance.
+`cortexctl packs list --json` lists the six built-in packs (`general`, `developer`, and the four modular packs). `packs render execution-closure` shows the exact text. In session configuration, use an ordered list, `"default"`, `"all"`, `"none"`, or an adjustment to the default set such as `{"enable":[],"disable":["delivery-readability"]}`. With no selector, no new text is injected. A legacy enabled engineering methodology keeps its original prompt block and original eligibility rules. An explicit selector supersedes that setting. Isolated contexts omit policy guidance.
 
 ## Dreaming
 

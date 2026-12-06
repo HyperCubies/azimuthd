@@ -16,6 +16,38 @@ CONTEXT_GUIDANCE = (
 )
 WATERMARKS = dict(task_close_tokens=80_000, task_close_delta=35_000,
                   idle_tokens=120_000, busy_tokens=160_000, hint_tokens=100_000)
+SLACK_WATERMARKS = {**WATERMARKS, 'idle_tokens': 160_000, 'busy_tokens': 200_000,
+                   'hint_tokens': 120_000}
+SLACK_TOPIC_GUIDANCE = ('Keep the same Slack thread for task_close; start a new one only '
+                        'for a major phase/topic change or a saturated snapshot.')
+
+
+def settings_for(session):
+    explicit = session.config.get('context_rebuild') or {}
+    if session.target.platform != 'slack':
+        return explicit
+    route = session.config.get('_context_rebuild_route') or {}
+    defaults = route.get('settings') or {}
+    if not defaults:
+        return explicit
+    merged = {**defaults, **explicit}
+    # Precedence applies to tuning, never to a route or session veto.
+    for key in ('enabled', 'staircase_enabled'):
+        if defaults.get(key) is False or explicit.get(key) is False:
+            merged[key] = False
+    if defaults.get('strategy'):
+        merged['strategy'] = defaults['strategy']
+    if 'watermarks_by_family' in defaults and 'watermarks_by_family' in explicit:
+        families = dict(defaults['watermarks_by_family'] or {})
+        for family, overrides in (explicit['watermarks_by_family'] or {}).items():
+            families[family] = {**families.get(family, {}), **overrides}
+        merged['watermarks_by_family'] = families
+    return merged
+
+
+def with_slack_route(session, policy):
+    from dataclasses import replace
+    return replace(session, config={**session.config, '_context_rebuild_route': policy})
 
 
 def is_context_exempt(session):
@@ -41,7 +73,7 @@ def is_context_exempt(session):
 
 
 def managed(session):
-    settings = session.config.get('context_rebuild') or {}
+    settings = settings_for(session)
     return (not is_context_exempt(session) and settings.get('enabled', True)
             and not settings.get('strategy')
             and not session.config.get('observation'))
@@ -51,17 +83,39 @@ def qq_controls(session):
     return session.target.platform == 'qq' and managed(session)
 
 
+def slack_controls(session):
+    if session.target.platform != 'slack' or session.harness != 'agy':
+        return False
+    cfg = session.config
+    route = cfg.get('_context_rebuild_route') or {}
+    return (not route.get('excluded')
+            and not route.get('disabled')
+            and cfg.get('context_profile') != 'minimal'
+            and route.get('context_profile') != 'minimal'
+            and not any(cfg.get(key) or route.get(key)
+                        for key in ('public', 'semi_public', 'observation', 'ephemeral'))
+            and managed(session)
+            and settings_for(session).get('staircase_enabled', True) is not False)
+
+
+def context_controls(session):
+    return qq_controls(session) or slack_controls(session)
+
+
 def staircase(session):
-    settings = session.config.get('context_rebuild') or {}
+    if session.target.platform == 'slack':
+        return slack_controls(session)
+    settings = settings_for(session)
     return managed(session) and settings.get('staircase_enabled', qq_controls(session) and session.harness == 'agy')
 
 
 def threshold(session, key):
     from . import policy
-    settings = session.config.get('context_rebuild') or {}
+    settings = settings_for(session)
     families = settings.get('watermarks_by_family') or {}
     family = policy(session)[0]
-    return int(settings.get(key, families.get(family, {}).get(key, WATERMARKS[key])))
+    defaults = SLACK_WATERMARKS if slack_controls(session) else WATERMARKS
+    return int(settings.get(key, families.get(family, {}).get(key, defaults[key])))
 
 
 def active_watches(store, session_id):
@@ -130,19 +184,29 @@ async def status(store, session):
             first, last, peak = usage[0], usage[-1], max(peak or 0, max(usage))
             model = calls[-1].get('model') or model
     count = active_watches(store, session.session_id)
-    limited = threshold(session, 'busy_tokens' if count else 'idle_tokens')
-    low = below_task_close(session, last, first)
+    metric_session = session
+    if session.target.platform == 'slack' and model and not session.config.get('model'):
+        from dataclasses import replace
+        metric_session = replace(session, config={**session.config, 'model': model})
+    limited = threshold(metric_session, 'busy_tokens' if count else 'idle_tokens')
+    low = below_task_close(metric_session, last, first)
     action = 'none'
     if managed(session) and ((last is not None and last >= limited) or compact):
         action = 'reset_recommended'
     elif managed(session) and last is not None and not low:
         action = 'consider_task_close_reset'
-    return dict(session_id=session.session_id, harness=session.harness, model=model,
+    result = dict(session_id=session.session_id, harness=session.harness, model=model,
                 input_tokens=last, peak_input_tokens=peak,
                 turns_since_reset=sum(r['finished'] is not None for r in rows),
                 active_watches_count=count,
                 pending_rebuild=bool(session.config.get('context_rebuild_request')),
-                recommended_action=action), first
+                recommended_action=action)
+    if session.target.platform == 'slack':
+        automatic = slack_controls(session)
+        result.update(staircase_enabled=automatic,
+                      watermark_tokens=limited if automatic else None,
+                      hint_tokens=threshold(metric_session, 'hint_tokens') if automatic else None)
+    return result, first
 
 
 def below_task_close(session, last, first):
@@ -165,7 +229,7 @@ def terminal_wakeup(item):
 
 
 def add_hint(session, items, data):
-    if not items or not qq_controls(session):
+    if not items or not context_controls(session):
         return tuple(items)
     last = (data or {}).get('context_input_tokens')
     terminal = any(terminal_wakeup(i) for i in items)

@@ -4,9 +4,10 @@
 
 ## 1. 跑一次离线对话
 
-从 [GitHub Releases](https://github.com/HyperCubies/azimuthd/releases/tag/v0.2.0) 安装 `azimuthd-0.2.0-py3-none-any.whl`；上架 PyPI 后也可用 `python -m pip install azimuthd`。在可写目录运行：
+准备 Python 3.11+，在可写目录执行下方命令。备用方式：从 [GitHub Releases](https://github.com/iceglint/azimuthd/releases) 安装 wheel，或克隆仓库后在源码目录运行 `python -m pip install .`。
 
 ```sh
+python -m pip install azimuthd
 azimuthctl init --data-dir ./demo --dry-run --json
 azimuthctl init --data-dir ./demo
 azimuthctl doctor --config ./demo/config.json
@@ -20,6 +21,8 @@ API 未启动时，doctor 给出警告；API 能响应但自报故障时，docto
 容器方式：`docker compose run --build --rm chat` 运行同样的离线对话；`docker compose up --build -d --wait cortex` 启动本地 Core API，不启动 IM 监听。API 默认绑定容器回环地址，不向宿主发布端口；该入口不启动托管路由器、工作进程或故障处理桥。API 和演示对话各有发件队列消费者，应使用不同的存储。
 
 ## 2. 使用 DSH 代替 Mock
+
+终端插件可用 `dsh plugin --profile tui add dsh-plugin-azimuthd` 安装；离线备用包见 [DSH 插件指南](dsh-plugin.zh.md)。
 
 先安装 DSH。默认 DSH 在后台无头运行，必须设置 `DEEPSEEK_API_KEY`，
 只登录网页不够。把密钥设在运行 Azimuthd 的环境中；作为服务运行时，

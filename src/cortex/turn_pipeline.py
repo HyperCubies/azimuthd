@@ -318,6 +318,9 @@ async def _prepare_turn(self,payload):
         if native_key(before_choice.harness, before_choice.config) != native_key(session.harness, session.config):
             session = replace(session, config={**session.config, 'reapplied_choice_changed_native_route': True})
     if active.get('target'):session=replace(session,target=Target(**__import__('json').loads(active['target'])))
+    if session.target.platform == 'slack' and 'slack_context_policy' in payload:
+        from .context_rebuild.control import with_slack_route
+        session = with_slack_route(session, payload['slack_context_policy'])
     self.session=session
     active=getattr(self.harness,'active',None)
     if active is not None and getattr(active,'native_session_id',None)!=session.native_session_id:
@@ -557,8 +560,8 @@ async def run(self,payload,emit):
                 seen = seen_blocks(self.store.db, chosen, keys)
                 if seen:
                     chosen = replace(chosen, config={**chosen.config, 'prompt_static_seen': seen})
-            from .context_rebuild.control import qq_controls
-            if qq_controls(chosen):
+            from .context_rebuild.control import context_controls
+            if context_controls(chosen):
                 chosen = replace(chosen, config={**chosen.config, '_context_tail_metrics': {
                     name: rebuild_record.get(name)
                     for name in ('context_input_tokens', 'active_watches_count')

@@ -1,6 +1,6 @@
 # Security
 
-Report suspected vulnerabilities through [GitHub Private Vulnerability Reporting](https://github.com/HyperCubies/azimuthd/security/advisories/new).
+Report suspected vulnerabilities through [GitHub Private Vulnerability Reporting](https://github.com/iceglint/azimuthd/security/advisories/new).
 If the private form is unavailable, request a private contact route from the
 maintainers. A public issue may ask how to contact the maintainers privately,
 but must not identify the vulnerability, affected endpoint, or attach evidence.

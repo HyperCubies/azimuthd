@@ -100,6 +100,29 @@ def load_pending_materials(learning_root: Path = ROOT, limit: int = 60) -> list[
     return out
 
 
+DREAM_OPERATION_KINDS = ("covered_by_existing", "promote_upward", "consolidate_layer", "retire_completed")
+DREAM_SCOPES = ("global", "tag", "channel")
+DREAM_TEXT_REQUIRED = ("promote_upward", "consolidate_layer")
+
+
+def dream_plan_fields() -> dict[str, Any]:
+    """Describe the existing validator and writer inputs without dumping source."""
+    return {
+        "required": {"operations": "list"},
+        "optional": {"overview": "string"},
+        "operation": {
+            "kind": DREAM_OPERATION_KINDS, "scope": DREAM_SCOPES,
+            "target": "existing channel/tag id; omitted for global",
+            "block_id": "[a-z][a-z0-9-]{1,100}",
+            "hot_text_required_for": DREAM_TEXT_REQUIRED,
+            "optional": {"material_ids": "pending material IDs",
+                         "subsumed_blocks": [{"scope": "scope", "target": "scope target", "id": "block ID"}],
+                         "why": "cold-card rationale", "premise": {"kind": "stable or provisional"}},
+        },
+        "validation": "pref-dream run --dry-run --plan-file PATH (also checks source, targets and protected blocks)",
+    }
+
+
 def validate_dream_plan(plan: dict[str, Any], hot: dict[str, Any], pending_ids: set[str]) -> dict[str, Any]:
     if not isinstance(plan, dict) or not isinstance(plan.get('operations'), list):
         raise ValueError('invalid dream plan structure')
@@ -107,12 +130,12 @@ def validate_dream_plan(plan: dict[str, Any], hot: dict[str, Any], pending_ids: 
         raise ValueError('invalid dream plan overview')
     for op in plan['operations']:
         kind = op.get('kind')
-        if kind not in ('covered_by_existing', 'promote_upward', 'consolidate_layer', 'retire_completed'):
+        if kind not in DREAM_OPERATION_KINDS:
             raise ValueError(f'unsupported dream operation kind: {kind}')
         scope = op.get('scope')
         target = op.get('target') if scope != 'global' else None
         bid = str(op.get('block_id') or '').strip()
-        if scope not in ('global', 'tag', 'channel') or not re.fullmatch(r'[a-z][a-z0-9-]{1,100}', bid):
+        if scope not in DREAM_SCOPES or not re.fullmatch(r'[a-z][a-z0-9-]{1,100}', bid):
             raise ValueError(f'invalid dream target/block_id: {scope}:{target}:{bid}')
         if scope == 'global' and bid == 'policy-pack-selection' and kind != 'covered_by_existing':
             raise ValueError('policy-pack-selection is managed explicitly and cannot be mutated by automated dreaming')
@@ -120,7 +143,7 @@ def validate_dream_plan(plan: dict[str, Any], hot: dict[str, Any], pending_ids: 
             raise ValueError(f'unknown dream tag target: {target}')
         if scope == 'channel' and target not in hot['profiles']:
             raise ValueError(f'unknown dream channel target: {target}')
-        if kind in ('promote_upward', 'consolidate_layer'):
+        if kind in DREAM_TEXT_REQUIRED:
             if not isinstance(op.get('hot_text'), str) or not op['hot_text'].strip():
                 raise ValueError(f'{kind} requires non-empty hot_text on {bid}')
         if kind == 'covered_by_existing':
@@ -134,7 +157,7 @@ def validate_dream_plan(plan: dict[str, Any], hot: dict[str, Any], pending_ids: 
             s_scope = sub.get('scope')
             s_target = sub.get('target') if s_scope != 'global' else None
             s_id = sub.get('id')
-            if s_scope not in ('global', 'tag', 'channel') or not s_id:
+            if s_scope not in DREAM_SCOPES or not s_id:
                 raise ValueError(f'invalid subsumed_blocks entry: {sub}')
             if s_scope == 'global' and s_id == 'policy-pack-selection':
                 raise ValueError('policy-pack-selection cannot be subsumed by automated dreaming')
@@ -395,7 +418,7 @@ def apply_dream_plan(
                         'summary': str(op['premise'].get('summary', '')),
                         'revisit_when': str(op['premise'].get('revisit_when', '')),
                     }
-                elif kind in ('promote_upward', 'consolidate_layer'):
+                elif kind in DREAM_TEXT_REQUIRED:
                     card['premise'] = cold_ledger.infer_premise_from_text(op.get('hot_text', ''), op.get('why', ''))
             card['subsumed_rules'] = list(dict.fromkeys([*card.get('subsumed_rules', []), *sub_keys]))
             card['facts'] = cold_ledger._merge_facts(card.get('facts', []), [*mat_facts, *sub_facts])

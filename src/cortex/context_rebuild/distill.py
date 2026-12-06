@@ -548,7 +548,8 @@ async def maybe_distill_session(
                 if snapshot_anchor_matches(archive_turns[prev_covered - 1], expected_anchor):
                     covered = prev_covered
                     prev_snap = existing
-            if not covered and any(c.get('cold') for c in cards):
+            if not covered and any(c.get('cold') or (
+                    c.get('kind') == 'view_header' and c.get('cold_sources')) for c in cards):
                 # A missing earlier source can shift turn numbers even when every
                 # indexed package was readable. Keep the stronger durable state.
                 return {'status': 'skipped', 'reason': 'cold_snapshot_anchor_not_aligned'}

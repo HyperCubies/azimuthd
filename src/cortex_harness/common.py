@@ -375,7 +375,8 @@ def public_qq_task_api(api_url: str, *, tool_prefix='cortex_task', shell_token: 
 
 
 def native_task_api(api_url: str, *, has_input_images: bool = False,
-                    tool_prefix='cortex_task', file_read_image=True, public_qq=False, context_controls=False) -> str:
+                    tool_prefix='cortex_task', file_read_image=True, public_qq=False, context_controls=False,
+                    slack_topic_guidance=False) -> str:
     prefix = tool_prefix
     if public_qq:
         return public_qq_task_api(api_url, tool_prefix=prefix, has_input_images=has_input_images,
@@ -403,8 +404,8 @@ def native_task_api(api_url: str, *, has_input_images: bool = False,
         'Accepted (202) is not delivered; query the returned status_url until confirmed. '
         'These tools preserve the current task permissions and do not add action authority.\n')
     if context_controls:
-        from cortex.context_rebuild.control import CONTEXT_GUIDANCE
-        text += CONTEXT_GUIDANCE + '\n'
+        from cortex.context_rebuild.control import CONTEXT_GUIDANCE, SLACK_TOPIC_GUIDANCE
+        text += CONTEXT_GUIDANCE + (' ' + SLACK_TOPIC_GUIDANCE if slack_topic_guidance else '') + '\n'
     return text.replace('{prefix}', prefix)
 
 
@@ -431,12 +432,12 @@ def render_user_context(session, *, task_mcp: bool, has_input_images: bool = Fal
                                        tool_prefix=tool_prefix, file_read_image=file_read_image)
     context_text = str(cfg.get('context') or '')
     if task_mcp and '[Cortex task API]' in context_text:
-        from cortex.context_rebuild.control import qq_controls
+        from cortex.context_rebuild.control import context_controls
         api_url = cfg.get('native_http_context', {}).get('api_url', 'http://127.0.0.1:18184')
         context_text = context_text.rsplit('[Cortex task API]', 1)[0] + native_task_api(
             api_url, has_input_images=has_input_images, tool_prefix=tool_prefix,
             file_read_image=file_read_image, public_qq=session.target.platform == 'qq' and bool(cfg.get('public')),
-            context_controls=qq_controls(session))
+            context_controls=context_controls(session), slack_topic_guidance=session.target.platform == 'slack')
     return context_text
 
 

@@ -7,6 +7,7 @@ PROJECT_ENTRY = setting("project_entry")
 import argparse
 from datetime import datetime
 import json
+import re
 from pathlib import Path
 import subprocess
 from zoneinfo import ZoneInfo
@@ -29,6 +30,8 @@ from .incremental import (  # noqa: E402
     has_unfrozen_deferred_verdicts,
     prune_unfrozen_deferred_verdicts,
 )
+from .project_evidence import git as read_git
+from .workbench import add_page_args, text_page, tsv_page
 from .packaging import build_incremental_package, observation_path, project_summary, write_observation_pack  # noqa: E402
 from .scheduled_runtime import (  # noqa: E402
     collect_pain_and_entropy,
@@ -122,7 +125,10 @@ def _build_dreaming_prompt(day: str, summary: dict, target: dict, *, inc_pkg: di
         f"- HEAD：{summary.get('last_dreamed_head') or 'init'}..{summary.get(HEAD_KEY) or '-'}；"
         f"Tier A：{summary.get('hygiene_file')}（ok={summary.get('hygiene_ok')}）。",
         *project_summary(inc_pkg, obs_path, dry_run=dry_run),
-        "- 核对观测包 cross_thread_digest_24h 中 owner 确认的未落盘决议。",
+        f"- 核对 {PROJECT_ENTRY} obs --file {obs_path} --section cross-thread 中 owner 确认的未落盘决议。",
+        f"- {setting('document_entry')} doc-slice --file {obs_path} --doc state|decisions：先看节索引，再用 --section 或 --match 点读。",
+        "- 决议归档回链或长文重组需独立验证时按既有文档项目 Stage 2 路由切线。",
+
     ])
 
 
@@ -218,6 +224,7 @@ def tick_dispatch(ws: Path, *, core: Path = CORE, db: Path = DB, force: bool = F
     thread_title = f"{title_prefix} ({day})" + (f" {now:%H:%M}" if force else "")
     summary = {**base, "dreaming_target": f"slack:{target['channel_id']} (per_run new_thread: {thread_title})",
                "last_dreamed_head": state.get("last_dreamed_head"),
+               "inspect_root": str(core), "observation_head": head_sha,
                "hygiene_file": str(ws / "data-workspace/dream-hygiene.json"),
                "session_deltas": window,
                "cross_thread_digest_24h": _collect_cross_thread_digest(ws, core),
@@ -283,6 +290,40 @@ def tick_dispatch(ws: Path, *, core: Path = CORE, db: Path = DB, force: bool = F
                                  "obs_inline_bytes": obs_inline_bytes, "obs_full_bytes": obs_full_bytes})
 
 
+def read_document_slice(args):
+    obs = json.loads(args.file.read_text(encoding="utf-8"))
+    head = obs.get("observation_head") or obs[HEAD_KEY]
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head):
+        raise ValueError("Missing immutable document revision")
+    relative = {"state": "docs/STATE.md", "decisions": "docs/contracts/DECISIONS.md"}[args.doc]
+    text = read_git(CORE, "show", f"{head}:{relative}")
+    if args.changes:
+        base = obs.get("last_dreamed_head")
+        if not base or not re.fullmatch(r"[0-9a-f]{40,64}", base):
+            raise ValueError("No previous immutable revision in this run")
+        text = read_git(CORE, "diff", "--no-ext-diff", "--no-textconv", base, head, "--", relative)
+    elif args.match:
+        # Dates and decision IDs already printed by the ledger; line context
+        # keeps multiline rows readable, with no rewrite of archival structure.
+        lines = text.splitlines()
+        wanted = {i for idx, line in enumerate(lines) if args.match in line
+                  for i in range(max(0, idx - 1), min(len(lines), idx + 2))}
+        text = "\n".join(f"{i + 1}: {lines[i]}" for i in sorted(wanted))
+    else:
+        headers = list(re.finditer(r"^(#{1,6}) +(.+)$", text, re.M))
+        if args.section is None:
+            print(tsv_page([(i, m[2]) for i, m in enumerate(headers, 1)], ("section", "heading"),
+                           offset=args.offset, budget=args.budget, point_read="doc-slice --section N"))
+            return
+        if not 1 <= args.section <= len(headers):
+            raise ValueError("Unknown section number")
+        current = headers[args.section - 1]
+        end = next((m.start() for m in headers[args.section:] if len(m[1]) <= len(current[1])), len(text))
+        text = text[current.start():end]
+    print(f"# Git {head}:{relative}")
+    print(text_page(text, args.offset, args.budget))
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=f"{LABEL} 双速 Dreaming")
     p.add_argument("--workspace", type=Path, default=WORKSPACE)
@@ -298,7 +339,18 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("mark-complete", help="记录已审读 HEAD 和语义报告")
     c.add_argument("--head")
     c.add_argument("--summary-file", type=Path)
+    docs = sub.add_parser("doc-slice")
+    docs.add_argument("--file", type=Path, required=True)
+    docs.add_argument("--doc", choices=("state", "decisions"), required=True)
+    filter_group = docs.add_mutually_exclusive_group()
+    filter_group.add_argument("--section", type=int)
+    filter_group.add_argument("--match")
+    filter_group.add_argument("--changes", action="store_true")
+    add_page_args(docs)
     a = p.parse_args(argv)
+    if a.cmd == "doc-slice":
+        read_document_slice(a)
+        return 0
     ws = a.workspace.resolve()
     if a.cmd == "hygiene":
         result = run_hygiene(ws, CORE, a.db, dry_run=a.dry_run)

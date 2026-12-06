@@ -93,10 +93,15 @@ _PERSISTENT_SESSION = """
 """
 
 
+def _persistent_input() -> str:
+    return (f"i.kind='user' AND i.state='completed' AND t.state='completed' "
+            f"AND {_PERSISTENT_SESSION}")
+
+
 def collect_session_deltas(
     *, mode: str, since_ts: float, now: float | None = None, project: str | None = None,
     project_cursors: dict[str, float] | None = None, slack_visibility: dict[str, bool] | None = None,
-    db_path: Path = CORE_DB, offset: int = 0,
+    db_path: Path = CORE_DB, offset: int = 0, all_sessions_for: str | None = None,
 ) -> dict:
     """Read one bounded Core snapshot. The caller supplies native Slack visibility when available."""
     if mode not in {"preference", "project"} or offset < 0:
@@ -133,8 +138,7 @@ def collect_session_deltas(
                 SELECT i.session_id,i.item_id,i.created,i.actor,i.turn_id,i.parts,{_SESSION_FIELDS}
                   FROM inbox i JOIN sessions s USING(session_id)
                   JOIN turns t ON t.turn_id=i.turn_id AND t.session_id=i.session_id
-                 WHERE i.kind='user' AND i.state='completed' AND t.state='completed'
-                   AND i.created>? AND i.created<=? AND {_PERSISTENT_SESSION}
+                 WHERE {_persistent_input()} AND i.created>? AND i.created<=?
                  ORDER BY i.created DESC,i.item_id
             """, (since_ts, now)):
                 if _private(row, slack_visibility) and row["actor"] == _owner(row):
@@ -188,4 +192,5 @@ def collect_session_deltas(
         return {"max_ts": now, "total_count": len(rows), "sessions": rows[offset:offset+PROJECT_LIMIT]}
     if project:
         return pack(groups[project])
-    return {"max_ts": now, "projects": {name: pack(rows) for name, rows in groups.items()}}
+    return {"max_ts": now, "projects": {name: ({**pack(rows), "sessions": rows} if name == all_sessions_for
+                                               else pack(rows)) for name, rows in groups.items()}}

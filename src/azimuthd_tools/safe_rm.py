@@ -62,8 +62,8 @@ def classify(raw, roots, workspace, state):
         relative = logical.relative_to(root)
         if workspace.is_relative_to(logical):
             raise ValueError("cannot delete a workspace root or its ancestor")
-        if any((parent / ".git").exists() for parent in logical.parents
-               if parent not in (workspace, TEMP_ROOT)):
+        if any(os.path.lexists(parent / ".git") for parent in logical.parents
+               if parent.is_relative_to(root) and parent != TEMP_ROOT):
             raise ValueError("protected Git worktree or repository")
         if Path(os.path.realpath(raw)) != logical:
             raise ValueError("symbolic link or ambiguous path changes the canonical target")

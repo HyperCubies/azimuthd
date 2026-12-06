@@ -426,6 +426,8 @@ def observation_slice(payload: dict, section: str):
         "candidates": lambda: inc.get("candidates", []),
         "sessions": lambda: payload.get("owner_deltas", payload.get("session_deltas", {})),
         "map": lambda: inc.get("repo_map", ""),
+        "misc-repos": lambda: payload.get("misc_repos", []),
+        "cross-thread": lambda: payload.get("cross_thread_digest_24h"),
     }[section]()
 
 
@@ -438,17 +440,16 @@ def project_summary(inc: dict, obs_path: Path, *, dry_run: bool) -> list[str]:
     counts = inc.get("candidate_counts") or {}
     kinds = Counter(row["kind"] for row in candidates)
     classification = "、".join(f"{k}={v}" for k, v in sorted(kinds.items())) or "无"
-    # Candidate synthesis already orders verdict-filtered signals by source priority.
-    top = [f"- {c['id']} {c['kind']}: {' '.join(str(c['target']).split())[:100]}"
-           for c in candidates[:5]]
+    quoted = shlex.quote(str(obs_path))
     return [
-        f"- 候选 {counts.get('active', 0)}（{classification}）；裁决过滤 {counts.get('filtered_by_verdict', 0)}；"
-        f"活跃 worktree 避让 {inc.get('active_worktree_count', 0)}；增量会话 {counts.get('session_deltas', 0)}。",
-        *top,
-        f"- 观测包：`{obs_path}`" + ("（干跑未写入）" if dry_run else ""),
-        f"- 切片：`{shlex.join([PROJECT_ENTRY, 'obs', '--file', str(obs_path), '--section', 'candidates'])}`"
-        "；另可选 sessions / map / all。",
-        f"- 执行与结论契约：`{SCHEDULED_CONTRACT}`。只处理已授权范围；回读作证据，避让活跃工作。",
+        f"- Run {obs_path.parent.name}；候选 {counts.get('active', 0)}（{classification}）；"
+        f"裁决过滤 {counts.get('filtered_by_verdict', 0)}；活跃 worktree {inc.get('active_worktree_count', 0)}；"
+        f"增量会话 {counts.get('session_deltas', 0)}。",
+        f"- 观测包：{quoted}" + ("（干跑未写入）" if dry_run else ""),
+        f"- {PROJECT_ENTRY} obs --file {quoted} --section candidates：TSV，按 next_offset 续页；另可读 sessions / map。",
+        f"- {PROJECT_ENTRY} candidate-diff --file {quoted} --id ID",
+        f"- {PROJECT_ENTRY} workbench --file {quoted} index：先看已结项；逐项按候选 ID record 引用、判定和待办，不替代完成命令。",
+        f"- 执行与结论契约：{SCHEDULED_CONTRACT}。只处理已授权范围；回读作证据，避让活跃工作。",
     ]
 
 
@@ -512,6 +513,7 @@ def reserve_stage2_unit(
     spec_file: str,
     model: str,
     repo_root: Path | None = None,
+    request: dict | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Atomically check disjoint file ownership across tonight's Stage 2 units and reserve slot."""
     norm_files = _norm_rel_files(files, repo_root)
@@ -525,6 +527,11 @@ def reserve_stage2_unit(
         units = ledger["units"]
         if unit_id in units and units[unit_id].get("status") in ("dispatched", "done"):
             return True, {"ok": True, "existing": True, "unit": units[unit_id]}
+        if unit_id in units and units[unit_id].get("status") == "reserved" and units[unit_id].get("request"):
+            unit = units[unit_id]
+            if unit["request"] != request:
+                return False, {"ok": False, "error": "reserved_payload_changed"}
+            return True, {"ok": True, "existing": False, "unit": unit}
         conflicts: list[dict[str, Any]] = []
         wanted = set(norm_files)
         for other_id, other in units.items():
@@ -545,6 +552,8 @@ def reserve_stage2_unit(
             "status": "reserved",
             "reserved_at": now_sh().isoformat(timespec="seconds"),
         }
+        if request is not None:
+            unit["request"] = request
         units[unit_id] = unit
         atomic_write_json(path, ledger)
     return True, {"ok": True, "existing": False, "unit": unit}
@@ -557,6 +566,8 @@ def update_stage2_unit(day: str, project: str, unit_id: str, updates: dict[str, 
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         ledger = load_stage2_units(day, project)
         unit = ledger["units"].setdefault(unit_id, {"unit_id": unit_id})
+        if unit.get("status") in ("done", "aborted") and updates.get("status") in ("reserved", "dispatched"):
+            updates = {k: v for k, v in updates.items() if k != "status" and v is not None}
         unit.update(updates)
         atomic_write_json(path, ledger)
     return unit
@@ -626,13 +637,19 @@ def load_day_agy_usage_by_cid(day: str) -> dict[str, dict[str, int]]:
                 continue
             inp = int(c.get("input") or (int(c.get("fresh", 0) or 0) + int(c.get("cached", 0) or 0)))
             tot = int(c.get("total") or (inp + int(c.get("output", 0) or 0)))
-            acc = by_cid.setdefault(cid, {"calls": 0, "first_ctx_tokens": 0, "peak_ctx_tokens": 0, "total_tokens": 0})
+            acc = by_cid.setdefault(cid, {
+                "calls": 0, "first_ctx_tokens": 0, "peak_ctx_tokens": 0, "total_tokens": 0,
+                "fresh_input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0,
+            })
             if acc["calls"] == 0:
                 acc["first_ctx_tokens"] = inp
             acc["calls"] += 1
             if inp > acc["peak_ctx_tokens"]:
                 acc["peak_ctx_tokens"] = inp
             acc["total_tokens"] += tot
+            acc["fresh_input_tokens"] += int(c.get("fresh") or 0)
+            acc["cache_read_tokens"] += int(c.get("cached") or 0)
+            acc["output_tokens"] += int(c.get("output") or 0)
         return by_cid
     except Exception:
         return {}
@@ -655,6 +672,9 @@ def _session_trace_stats(
         "first_ctx_tokens": None,
         "peak_ctx_tokens": None,
         "total_tokens": None,
+        "fresh_input_tokens": None,
+        "cache_read_tokens": None,
+        "output_tokens": None,
     }
     if not session_id or not _inc.CORE_DB.is_file():
         return out
@@ -681,6 +701,8 @@ def _session_trace_stats(
         out["first_ctx_tokens"] = u["first_ctx_tokens"]
         out["peak_ctx_tokens"] = u["peak_ctx_tokens"]
         out["total_tokens"] = u["total_tokens"]
+        for key in ("fresh_input_tokens", "cache_read_tokens", "output_tokens"):
+            out[key] = u.get(key)
 
     tpath: Path | None = None
     if cid:
@@ -759,6 +781,7 @@ def record_run_metrics(
     effective_change: bool | None = None,
     agy_usage_by_cid: dict[str, dict[str, int]] | None = None,
     metrics_path: Path | None = None,
+    obs_path: str | None = None,
 ) -> dict[str, Any]:
     """Upsert one incremental efficiency row for (day, project, stage, session_id)."""
     stats = _session_trace_stats(session_id, agy_usage_by_cid=agy_usage_by_cid)
@@ -777,6 +800,21 @@ def record_run_metrics(
         "effective_change": effective_change,
         **stats,
     }
+    if obs_path:
+        try:
+            p = Path(obs_path)
+            obs = json.loads(p.read_text(encoding="utf-8"))
+            if "owner_deltas" in obs:
+                ids = {i for session in obs["owner_deltas"]["sessions"] for i in session["owner_input_ids"]}
+            else:
+                ids = {c["id"] for c in (obs.get("incremental") or {}).get("candidates", [])}
+            row["indexed_evidence"] = len(ids)
+            ledger = p.with_name("workbench.json")
+            row["decisions_recorded"] = (sum(key in ids and entry.get("status") == "done"
+                                             for key, entry in json.loads(ledger.read_text()).items())
+                                         if ledger.is_file() else None)
+        except (OSError, ValueError, KeyError):
+            pass
     mp = metrics_path or _inc.METRICS_FILE
     mp.parent.mkdir(parents=True, exist_ok=True)
     dedup_key = (day, project, stage, session_id or "")
@@ -808,6 +846,21 @@ def record_run_metrics(
 
 
 def load_recent_metrics(*, days: int = 7, metrics_path: Path | None = None) -> list[dict[str, Any]]:
+    if obs_path:
+        try:
+            p = Path(obs_path)
+            obs = json.loads(p.read_text(encoding="utf-8"))
+            if "owner_deltas" in obs:
+                ids = {i for session in obs["owner_deltas"]["sessions"] for i in session["owner_input_ids"]}
+            else:
+                ids = {c["id"] for c in (obs.get("incremental") or {}).get("candidates", [])}
+            row["indexed_evidence"] = len(ids)
+            ledger = p.with_name("workbench.json")
+            row["decisions_recorded"] = (sum(key in ids and entry.get("status") == "done"
+                                             for key, entry in json.loads(ledger.read_text()).items())
+                                         if ledger.is_file() else None)
+        except (OSError, ValueError, KeyError):
+            pass
     mp = metrics_path or _inc.METRICS_FILE
     if not mp.is_file():
         return []

@@ -27,7 +27,7 @@ class SlackBindings:
         # Restore the underlying session value if a hot-reloaded route drops an override.
         previous = cfg.pop('_route_presentation_base', {})
         baseline = {}
-        for key in ('context_profile', 'turn_diff', 'public', 'semi_public', 'allow_member_calibration', 'announce_tool_reuse'):
+        for key in ('context_profile', 'turn_diff', 'public', 'semi_public', 'allow_member_calibration', 'announce_tool_reuse', 'dreaming_point_reads'):
             if key in previous:
                 cell = previous[key]
                 if cell['present']:

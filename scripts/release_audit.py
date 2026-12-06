@@ -54,6 +54,7 @@ PUBLIC_FILES = (
     'Dockerfile',
     'docker-compose.yml',
     'scripts/release_audit.py',
+    'scripts/verify_publish_artifacts.py',
     'bin/cortex-task-mcp.py',
     'scripts/export_public_snapshot.py',
     'tests/cortex/conftest.py',
@@ -257,8 +258,8 @@ def verify_wheel(root, path, exclude_qq=False):
     return findings
 
 
-def verify_tarball(root, path, *, npm=False):
-    kind = 'npm' if npm else 'source_tar'
+def verify_tarball(root, path, *, npm=False, sdist=False):
+    kind = 'npm' if npm else 'sdist' if sdist else 'source_tar'
     files, findings = archive_members(path, kind)
     if npm:
         package = root / 'packages/dsh-plugin-azimuthd'
@@ -283,6 +284,10 @@ def verify_tarball(root, path, *, npm=False):
         version = tomllib.loads((root/'pyproject.toml').read_text())['project']['version']
         prefix = f'azimuthd-{version}/'
         expected = {prefix + name: data for name, data in public_contents(root).items()}
+        if sdist:
+            # Hatchling adds this file; the publisher validates Name and Version.
+            metadata = prefix + 'PKG-INFO'
+            expected[metadata] = files.get(metadata, b"")
     for name, data in files.items():
         findings.extend(privacy_findings(Path(name), data))
     findings.extend(same_members(expected, files, kind))
@@ -311,6 +316,7 @@ if __name__ == '__main__':
     parser.add_argument('--exclude-qq', action='store_true')
     parser.add_argument("--wheel", type=Path, help="Also verify packaged data against this source tree")
     parser.add_argument('--tarball', type=Path, help='Verify a source archive against the public tree')
+    parser.add_argument("--sdist", type=Path, help="Verify a Python source distribution against the public tree")
     parser.add_argument('--npm', type=Path, help='Verify a DSH npm archive against the public tree')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--candidate', type=Path,
@@ -324,6 +330,8 @@ if __name__ == '__main__':
         issues.extend(verify_wheel(root, args.wheel, args.exclude_qq))
     if args.tarball:
         issues.extend(verify_tarball(root, args.tarball))
+    if args.sdist:
+        issues.extend(verify_tarball(root, args.sdist, sdist=True))
     if args.npm:
         issues.extend(verify_tarball(root, args.npm, npm=True))
     if args.json:

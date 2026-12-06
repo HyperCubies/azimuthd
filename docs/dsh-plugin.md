@@ -6,13 +6,12 @@ Use Node **>=24.9**, pnpm on PATH, and a DSH version matching
 `>=0.2.2-rc.5 <0.3.0-0`. Install into your selected profile:
 
 ```sh
-# Install from the GitHub Release v0.2.0 tarball:
-dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.2.0.tgz
-# Or once published on npm:
 dsh plugin --profile tui add dsh-plugin-azimuthd
 ```
 
-Install the matching Python release wheel on the DSH host before applying
+If npm is unavailable, download the plugin tarball from [GitHub Releases](https://github.com/iceglint/azimuthd/releases) and pass its absolute path to `dsh plugin --profile tui add`.
+
+Install the Python CLI on the DSH host with `python -m pip install azimuthd` before applying
 setup; the plugin calls `azimuthctl` on PATH. In the chosen profile, ask DSH to
 preview setup. To apply, explicitly provide an absolute data directory and
 request apply. Export `CORTEX_CONFIG` pointing to the generated config before

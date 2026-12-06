@@ -93,7 +93,7 @@ test('setup honors frozen argv, never writes on preview, verifies real file mode
     'azimuthctl',
     `const fs=require('node:fs');const a=process.argv.slice(2),val=k=>a[a.indexOf(k)+1];
 const d=val('--data-dir'), exe=val('--dsh-executable')
-if(a[0]==='doctor'){const cfg=JSON.parse(fs.readFileSync(val('--config')));console.log(JSON.stringify({ok:!!cfg.harnesses,version:'0.2.0',checks:[]}));}
+if(a[0]==='doctor'){const cfg=JSON.parse(fs.readFileSync(val('--config')));console.log(JSON.stringify({ok:!!cfg.harnesses,version:'test-cli',checks:[]}));}
 else if(a[0]==='init'){
  if(a.filter(x=>x==='--platform').length!==2 || val('--harness')!=='dsh'||val('--policy-pack')!=='execution-closure'||!a.includes('--enable-dreaming'))process.exit(2);
  if(!a.includes('--dry-run')){fs.mkdirSync(d,{mode:0o700});for(const [name,data] of Object.entries({'config.json':{harnesses:{dsh:{executable:exe}},dsh_executable:exe,dreaming_config:d+'/dreaming.json'},'routes.json':{defaults:{policy_packs:[val('--policy-pack')]}},'dreaming.json':{}}))fs.writeFileSync(d+'/'+name,JSON.stringify(data),{mode:0o600})}
@@ -108,8 +108,7 @@ else if(a[0]==='init'){
   }
   const dry = await setup({}, opts, signal)
   assert.equal(dry.initPreview.dry_run, true)
-  const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url)))
-  assert.ok(dry.install.includes(`/download/v${version}/azimuthd-${version}-py3-none-any.whl[slack]`))
+  assert.equal(dry.install, "python3 -m pip install 'azimuthd[slack]'")
   await assert.rejects(stat(opts.dataDir), { code: 'ENOENT' })
   await assert.rejects(setup({}, { apply: true }, signal), /explicit dataDir/)
   const result = await setup({}, { ...opts, apply: true }, signal)

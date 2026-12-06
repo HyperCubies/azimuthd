@@ -255,7 +255,13 @@ class Dispatcher:
         write_started = asyncio.Event()
         sid = session.session_id
         try:
-            await self.pool.run(session,{'box':asdict(box)},factory=self.factory,config=self.config,
+            payload = {'box': asdict(box)}
+            routes = getattr(self.bindings, 'routes', None)
+            if session.target.platform == 'slack' and routes is not None:
+                # C2C and timers can queue directly on an existing session without
+                # refreshing SlackBindings. Resolve the latest policy at dispatch.
+                payload['slack_context_policy'] = routes.slack_context_policy(session.target.channel)
+            await self.pool.run(session,payload,factory=self.factory,config=self.config,
                                 submitted=submitted,write_started=write_started)
         except (Exception, asyncio.CancelledError) as exc:
             if not (write_started.is_set() or submitted.is_set()):

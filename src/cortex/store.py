@@ -12,6 +12,7 @@ import time
 import uuid
 
 from .contracts import (InputBox, InputItem, Part, Session, Target, session_from_dict)
+from .calibration.isolation import input_actor
 from .provider_refusal import CONTENT_REFUSAL_CODES, content_safety_refusal_kind
 
 
@@ -547,21 +548,26 @@ class Store:
             pending = self.db.execute("SELECT * FROM inbox WHERE session_id=? AND state IN ('queued','preparing') AND turn_id IS NULL "
                                    'ORDER BY created,rowid', (session_id,)).fetchall()
             rows = []
-            personalized = bool(self.session(session_id).config.get('profile_preferences_file'))
+            session = self.session(session_id)
+            personalized = bool(session.config.get('profile_preferences_file'))
+            principal = None
             for row in pending:
                 if (row["actor"] or "").startswith(("cortex:event", "cortex:wakeup", "companion:")):
                     from .events.settlement import authorize_input
                     if not authorize_input(self, row):continue
                 if row['state'] == 'preparing' or row['control']: break
-                if personalized and rows and (row['actor'], row['kind']) != (rows[0]['actor'], rows[0]['kind']):
-                    break
+                if personalized:
+                    actor = self._inbox_calibration_actor(row)
+                    if rows and actor != principal:
+                        break
+                    principal = actor
                 rows.append(row)
             if not rows:
                 return None
             box_id, turn_id = uid(), uid()
-            destination = next((r['target'] for r in reversed(rows) if r['target']), dumps(asdict(self.session(session_id).target)))
+            destination = next((r['target'] for r in reversed(rows) if r['target']), dumps(asdict(session.target)))
             self.db.execute('INSERT INTO turns(turn_id,session_id,box_id,state,native_session_id,started,target) VALUES(?,?,?,?,?,?,?)',
-                            (turn_id, session_id, box_id, 'running', self.session(session_id).native_session_id, time.time(), destination))
+                            (turn_id, session_id, box_id, 'running', session.native_session_id, time.time(), destination))
             # Bound inputs are staged for this turn's native prompt, never queued:
             # only a probe that watched the native can prove them consumed. The
             # 'turn_input' disposition keeps their deterministic-failure boundary
@@ -621,6 +627,40 @@ class Store:
         return bool(row) and (row['state'] == 'queued' and row['mode'] == 'steer'
                               and not row['control'] and row['deferred_turn_id'] != turn_id)
 
+    @staticmethod
+    def _inbox_calibration_actor(row):
+        # Match InputItem's normalized kind, including legacy scheduled users.
+        kind = row['kind']
+        if kind == 'user':
+            context = json.loads(row['source_context']) if row['source_context'] else {}
+            kind = _input_kind(kind, row['source_key'], row['actor'], context)
+        return input_actor(kind, row['actor'])
+
+    @classmethod
+    def steer_calibration_boundary(cls, db, session_id, turn_id, config):
+        """Read the turn's principal from its bound FIFO head, without writing.
+
+        Used by both staging and reconciliation. No anchor means no evidence
+        of a calibration barrier; an anchor with actor None is a neutral turn.
+        """
+        if not config.get('profile_preferences_file'):
+            return None
+        anchor = db.execute(
+            "SELECT kind,actor,source_key,source_context FROM inbox "
+            "WHERE session_id=? AND turn_id=? ORDER BY created,rowid LIMIT 1",
+            (session_id, turn_id),
+        ).fetchone()
+        if anchor is None:
+            return None
+        principal = cls._inbox_calibration_actor(anchor)
+        return lambda row: cls._inbox_calibration_actor(row) != principal
+
+    @classmethod
+    def _steer_matches(cls, row, turn_id, default, expected, calibration_boundary):
+        return (cls._steer_prefix_eligible(row, turn_id)
+                and (json.loads(row['target']) if row['target'] else default) == expected
+                and (calibration_boundary is None or not calibration_boundary(row)))
+
     def stage_steers(self, turn_id):
         # The common idle tick must not join the single SQLite writer queue.
         # The snapshot is only a negative hint; eligibility is re-read inside tx().
@@ -632,24 +672,26 @@ class Store:
                                (turn['session_id'], turn_id, turn_id)).fetchone()
         if not self._steer_prefix_eligible(head, turn_id):
             return ()
-        if head['target'] and turn['target'] and json.loads(head['target']) != json.loads(turn['target']):
+        session = self.session(turn['session_id'])
+        default = asdict(session.target)
+        expected = json.loads(turn['target']) if turn['target'] else default
+        boundary = self.steer_calibration_boundary(self.db, session.session_id, turn_id, session.config)
+        if not self._steer_matches(head, turn_id, default, expected, boundary):
             return ()
         with self.tx():
             turn=self.db.execute("SELECT * FROM turns WHERE turn_id=? AND state='running'",(turn_id,)).fetchone()
             if turn is None:return ()
             queued=self.db.execute(self._STEER_PREFIX,(turn['session_id'],turn_id,turn_id)).fetchall()
-            cfg = self.session(turn['session_id']).config
-            principal = self.db.execute(
-                "SELECT kind,actor FROM inbox WHERE turn_id=? ORDER BY created,rowid LIMIT 1",
-                (turn_id,)).fetchone() if cfg.get('profile_preferences_file') else None
-            rows=[];expected=turn['target'] or dumps(asdict(self.session(turn['session_id']).target))
+            session = self.session(turn['session_id'])
+            default = asdict(session.target)
+            expected = json.loads(turn['target']) if turn['target'] else default
+            boundary = self.steer_calibration_boundary(self.db, session.session_id, turn_id, session.config)
+            rows = []
             for row in queued:
                 if (row["actor"] or "").startswith(("cortex:event", "cortex:wakeup", "companion:")):
                     from .events.settlement import authorize_input
                     if not authorize_input(self, row):continue
-                destination=row['target'] or dumps(asdict(self.session(turn['session_id']).target))
-                if not self._steer_prefix_eligible(row, turn_id) or json.loads(destination)!=json.loads(expected):break
-                if principal and (row['kind'], row['actor']) != (principal['kind'], principal['actor']):
+                if not self._steer_matches(row, turn_id, default, expected, boundary):
                     break
                 rows.append(row)
             self.db.executemany("UPDATE inbox SET state='staged',box_id=?,turn_id=?,disposition=NULL,error=NULL,"

@@ -117,8 +117,8 @@ def verify(root, *, parent=None):
 
 
 def author_identity(args):
-    name = (args.author_name or os.getenv('CORTEX_RELEASE_AUTHOR_NAME', '')).strip()
-    email = (args.author_email or os.getenv('CORTEX_RELEASE_AUTHOR_EMAIL', '')).strip()
+    name = (args.author_name or os.getenv('CORTEX_RELEASE_AUTHOR_NAME', 'iceglint')).strip()
+    email = (args.author_email or os.getenv('CORTEX_RELEASE_AUTHOR_EMAIL', '24519404+iceglint@users.noreply.github.com')).strip()
     local, sep, domain = email.rpartition('@')
     if (not name or any(c in name for c in '<>\r\n') or not sep or not local or not domain
             or domain.casefold().rstrip('.').endswith('.invalid')
@@ -247,8 +247,8 @@ def main():
     history.add_argument('--init-orphan-git', action='store_true')
     history.add_argument('--parent-repo', type=Path, help='local repository containing already published main')
     parser.add_argument('--commit-message', help='required for an incremental milestone')
-    parser.add_argument('--author-name', help='release identity; defaults to CORTEX_RELEASE_AUTHOR_NAME')
-    parser.add_argument('--author-email', help='release identity; defaults to CORTEX_RELEASE_AUTHOR_EMAIL')
+    parser.add_argument('--author-name', help='release identity; default: CORTEX_RELEASE_AUTHOR_NAME or iceglint')
+    parser.add_argument('--author-email', help='release identity; default: CORTEX_RELEASE_AUTHOR_EMAIL or iceglint noreply')
     parser.add_argument('--verify', action='store_true', help='also accept an existing snapshot for read-only verification')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args()

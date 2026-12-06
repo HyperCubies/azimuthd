@@ -17,7 +17,11 @@ from ..contracts import session_from_dict
 
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(
+        description=__doc__,
+        epilog=('Read without changing the session: cortex-context status [--session SID]. '
+                'After task delivery: cortex-context reset --mode task_close --completed TEXT '
+                '(takes effect on the next turn).'))
     parser.add_argument('operation',choices=('status','reset','preview','rebuild','history','distill','recover-incident'))
     parser.add_argument('--session',default=os.environ.get('CORTEX_SESSION_ID'))
     parser.add_argument('--db',type=Path,default=CORE_DB_DEFAULT)

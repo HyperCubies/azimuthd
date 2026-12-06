@@ -4,9 +4,10 @@
 
 ## 1. Run an offline turn
 
-Install the release wheel (`azimuthd-0.2.0-py3-none-any.whl` from GitHub Releases) or `python -m pip install azimuthd` once published on PyPI. Run:
+Install Python 3.11+ and run the commands below from a writable directory. You can also install the wheel from [GitHub Releases](https://github.com/iceglint/azimuthd/releases), or clone the repository and run `python -m pip install .` in the checkout.
 
 ```sh
+python -m pip install azimuthd
 azimuthctl init --data-dir ./demo --dry-run --json
 azimuthctl init --data-dir ./demo
 azimuthctl doctor --config ./demo/config.json
@@ -30,6 +31,8 @@ This entrypoint does not run the managed router, workers or incident bridge.
 The API and demo use separate stores, since each has its own Outbox consumer.
 
 ## 2. Use DSH instead of Mock
+
+Install the terminal plugin with `dsh plugin --profile tui add dsh-plugin-azimuthd`; see the [plugin guide](dsh-plugin.md) for a release tarball alternative.
 
 Install DSH in your own terminal. The default headless DSH backend requires
 `DEEPSEEK_API_KEY`; web login alone is not sufficient. Set the variable in the

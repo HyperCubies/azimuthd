@@ -19,6 +19,10 @@ import time
 from typing import Any
 
 
+from .misc_prescan import scan_misc
+from .project_evidence import candidate_diff, candidate_index
+from .workbench import add_ledger_cli, add_page_args, run_ledger, text_page, tsv_page
+
 from .git_activity import active_worktrees as _active_worktrees, git_head_and_delta as _git_head_and_delta, mtime_snapshot
 from .incremental import (  # noqa: E402
     VALID_VERDICT_STATUSES,
@@ -76,6 +80,7 @@ AUTHORITY_SOURCE = setting("project_authority")
 PROJECTS = setting("projects")
 DOCUMENT_PROJECT = setting("document_project")
 STORAGE_PROJECT = setting("storage_project")
+MISC_PROJECT = setting("unclassified_project")
 
 
 def _load_state() -> dict[str, Any]:
@@ -103,8 +108,10 @@ def _project_active_worktrees(project: str) -> list[str]:
     return []
 
 
-def _running_workspace_turns(workspace: str) -> list[str]:
+def _running_workspace_turns(workspace: str, *, strict: bool = False) -> list[str]:
     if not CORE_DB.is_file():
+        if strict:
+            raise FileNotFoundError(CORE_DB)
         return []
     con: sqlite3.Connection | None = None
     try:
@@ -115,12 +122,14 @@ def _running_workspace_turns(workspace: str) -> list[str]:
             FROM turns t
             JOIN sessions s ON s.session_id = t.session_id
             WHERE json_extract(s.data, '$.workspace') = ?
-              AND t.state = 'running'
+              AND t.state IN ('running','presenting')
             """,
             (workspace,),
         ).fetchall()
         return [r[0] for r in rows]
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        if strict:
+            raise ValueError("active Core state unavailable") from exc
         return []
     finally:
         if con is not None:
@@ -204,11 +213,27 @@ def inspect_project(
         if include_deep_scan
         else None
     )
+    misc_repos, misc_completed = [], {}
+    if include_deep_scan and project == MISC_PROJECT:
+        misc_repos, repo_candidates, misc_completed = scan_misc(
+            project=project, mode=mode, day=day or now_sh().date().isoformat(),
+            sessions=(session_deltas or {}).get("sessions") or [], marks=pending_marks,
+            previous=proj_state.get("misc_completed", {}),
+            running_turns=lambda ws: _running_workspace_turns(ws, strict=True),
+            persist=persist_cache,
+        )
+        seen_marks = {c["key"] for c in repo_candidates if c["kind"].startswith("mark:")}
+        combined = [c for c in inc_pkg["candidates"] if c["key"] not in seen_marks] + repo_candidates
+        inc_pkg["candidates"] = [{**c, "id": f"C{idx}"} for idx, c in enumerate(combined, 1)]
+        inc_pkg["candidate_counts"]["active"] = len(combined)
     return {
         "project": project,
+        "misc_repos": misc_repos,
+        "misc_completed": misc_completed,
         "title": spec["title"],
         "mode": mode,
         "inspect_root": str(inspect_root) if inspect_root else None,
+        "git_repo": str(git_repo) if git_repo else None,
         "archived_dir": spec.get("archived_dir"),
         "delivery_mode": spec.get("delivery_mode"),
         "dreaming_channel": DREAMING_CHANNEL_ID,
@@ -246,6 +271,10 @@ def _build_prompt(day: str, obs: dict[str, Any], *, obs_path: Path, dry_run: boo
         f"沿用授权 {AUTHORITY_SOURCE}；固定 {DREAMING_MODEL}，fallback=off。",
         f"- HEAD：{span}；检查根：{obs.get('inspect_root') or '-'}。",
         *project_summary(inc_pkg, obs_path, dry_run=dry_run),
+        *(["- 逐仓预扫用 project-dream obs --file 同一观测包 --section misc-repos；未定位/待验项显式登记，不能当作已扫。"
+           "仅可按已授权仓自己的交付契约处理，聚合任务不授予写权。"] if obs.get("project") == MISC_PROJECT else []),
+        "- 重型改动按跨模块耦合、归档回链、长文重组后的独立验证切线，不按行数；仅既有 Stage 2 路由。",
+
     ])
 
 
@@ -318,6 +347,12 @@ def cmd_mark_complete(args: argparse.Namespace) -> int:
         prev_head = pstate.get("last_dreamed_head")
         pstate["prev_dreamed_head"] = prev_head
         pstate["last_dreamed_head"] = head
+        if args.project == MISC_PROJECT:
+            runs = (pstate.get("runs_by_day") or {}).get(args.day or now_sh().date().isoformat()) or []
+            current = next((run for run in reversed(runs) if run.get("request_key") == pstate.get("last_request_key")), None)
+            if current and current.get("obs_path"):
+                frozen = json.loads(Path(current["obs_path"]).read_text(encoding="utf-8"))
+                pstate.setdefault("misc_completed", {}).update(frozen.get("misc_completed") or {})
         pstate["last_dreamed_at"] = now_sh().isoformat(timespec="seconds")
         if args.project == STORAGE_PROJECT:
             avail_map: dict[str, int] = {}
@@ -389,7 +424,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                    for name in names}
         windows = collect_session_deltas(
             mode="project", since_ts=start, project_cursors=cursors,
-            now=now.timestamp(), slack_visibility=read_slack_channel_visibility(),
+            now=now.timestamp(), slack_visibility=read_slack_channel_visibility(), all_sessions_for=MISC_PROJECT,
         )
         results: list[dict[str, Any]] = []
         quota_gate: dict[str, Any] | None = None
@@ -433,13 +468,16 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 or bool(obs_light.get("unfrozen_deferred_verdicts"))
             )
             precomputed_obs: dict[str, Any] | None = None
-            if not base_due and mode == "weekly_sweep" and "inspect_root" in PROJECTS[name]:
+            if not base_due and (name == MISC_PROJECT or (mode == "weekly_sweep" and "inspect_root" in PROJECTS[name])):
                 precomputed_obs = inspect_project(
                     name, state, include_deep_scan=True, session_deltas=window,
                     mode=mode, day=day, persist_cache=not args.dry_run, storage_delta=storage_delta,
                 )
                 sweep_active = int(((precomputed_obs.get("incremental") or {}).get("candidate_counts") or {}).get("active", 0))
-                due = sweep_active > 0
+                due = sweep_active > 0 or any(
+                    row["status"] not in ("scanned", "reused") for row in precomputed_obs.get("misc_repos", []))
+                if name == MISC_PROJECT and not due and not args.dry_run:
+                    proj_state.setdefault("misc_completed", {}).update(precomputed_obs["misc_completed"])
             else:
                 due = base_due
 
@@ -754,6 +792,7 @@ def _record_day_metrics(
                 stage2_units_dispatched=len(s2_units),
                 effective_change=str(st_entry.get("last_dreamed_at") or st_entry.get("last_completed_at") or "").startswith(day),
                 agy_usage_by_cid=agy_usage,
+                obs_path=run.get("obs_path"),
             ))
         for u in s2_units:
             if not isinstance(u, dict):
@@ -875,25 +914,37 @@ def cmd_dispatch_refactor(args: argparse.Namespace) -> int:
     raw_files: list[str] = []
     for item in args.files:
         raw_files.extend(p.strip() for p in item.split(",") if p.strip())
+    model = spec["model"]
+    req_key = f"project-dream-s2:{args.project}:{day}:{args.unit_id}"
+    thread_title = f"Dreaming Refactor · {spec['short_label']} · {args.unit_id} ({day})"
+    frozen = load_stage2_units(day, args.project)["units"].get(args.unit_id) or {}
+    if not args.dry_run and frozen.get("status") in ("dispatched", "done"):
+        print(json.dumps({"ok": True, "reused": True, **frozen}, ensure_ascii=False, indent=2))
+        return 0
+    if not args.dry_run and frozen.get("status") == "reserved" and frozen.get("request"):
+        return _dispatch_stage2_reserved(day, args.project, args.unit_id, frozen["request"], args.wait_seconds)
+
     spec_path = Path(args.spec_file)
     if not spec_path.is_file():
         raise SystemExit(f"Spec file not found: {spec_path}")
     spec_text = spec_path.read_text(encoding="utf-8")
-    model = spec["model"]
-
-    gate = dreaming_quota_gate(model)
-    if not gate.get("allowed", True):
-        print(json.dumps({"ok": False, "dispatched": False, "skipped": gate.get("blocked_by") or "quota_exhausted"}, ensure_ascii=False, indent=2))
+    if _stage2_quota_blocked(model):
         return 0
 
-    req_key = f"project-dream-s2:{args.project}:{day}:{args.unit_id}"
-    thread_title = f"Dreaming Refactor · {spec['short_label']} · {args.unit_id} ({day})"
+    from .packaging import _norm_rel_files
+    norm_files = _norm_rel_files(raw_files, Path(spec["repo"]))
+    if not norm_files:
+        print(json.dumps({"ok": False, "error": "empty_files"}, ensure_ascii=False, indent=2))
+        return 1
+    prompt = build_stage2_refactor_prompt(
+        day=day, project=args.project, short_label=spec["short_label"],
+        unit_id=args.unit_id, title=args.title, files=norm_files, spec_text=spec_text,
+        verify_cmd=args.verify_cmd, delivery_hint=spec["delivery_hint"], model=model,
+        authority_source=AUTHORITY_SOURCE,
+    )
+    request = dict(request_key=req_key, prompt=prompt, thread_ts=None, new_thread_title=thread_title,
+                   channel_id=DREAMING_CHANNEL_ID, desired_model=model)
     if args.dry_run:
-        from .packaging import _norm_rel_files
-        norm_files = _norm_rel_files(raw_files, Path(spec["repo"]))
-        if not norm_files:
-            print(json.dumps({"ok": False, "error": "empty_files"}, ensure_ascii=False, indent=2))
-            return 1
         existing_units = load_stage2_units(day, args.project).get("units") or {}
         conflicts = [
             {"unit_id": oid, "status": o.get("status"), "overlap_files": sorted(set(norm_files) & set(o.get("files") or []))}
@@ -903,19 +954,6 @@ def cmd_dispatch_refactor(args: argparse.Namespace) -> int:
         if conflicts:
             print(json.dumps({"ok": False, "error": "file_overlap", "conflicts": conflicts}, ensure_ascii=False, indent=2))
             return 1
-        prompt = build_stage2_refactor_prompt(
-            day=day,
-            project=args.project,
-            short_label=spec["short_label"],
-            unit_id=args.unit_id,
-            title=args.title,
-            files=norm_files,
-            spec_text=spec_text,
-            verify_cmd=args.verify_cmd,
-            delivery_hint=spec["delivery_hint"],
-            model=model,
-            authority_source=AUTHORITY_SOURCE,
-        )
         print(json.dumps({
             "ok": True, "dry_run": True, "dispatched": False, "request_key": req_key,
             "new_thread_title": thread_title, "model": model, "fallback_harnesses": [],
@@ -924,15 +962,9 @@ def cmd_dispatch_refactor(args: argparse.Namespace) -> int:
         return 0
 
     ok_res, res_info = reserve_stage2_unit(
-        day=day,
-        project=args.project,
-        unit_id=args.unit_id,
-        title=args.title,
-        files=raw_files,
-        verify_cmd=args.verify_cmd,
-        spec_file=str(spec_path.resolve()),
-        model=model,
-        repo_root=Path(spec["repo"]),
+        day=day, project=args.project, unit_id=args.unit_id, title=args.title, files=norm_files,
+        verify_cmd=args.verify_cmd, spec_file=str(spec_path.resolve()), model=model,
+        repo_root=Path(spec["repo"]), request=request,
     )
     if not ok_res:
         print(json.dumps(res_info, ensure_ascii=False, indent=2))
@@ -941,33 +973,26 @@ def cmd_dispatch_refactor(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": True, "reused": True, **res_info["unit"]}, ensure_ascii=False, indent=2))
         return 0
 
-    unit = res_info["unit"]
-    prompt = build_stage2_refactor_prompt(
-        day=day,
-        project=args.project,
-        short_label=spec["short_label"],
-        unit_id=args.unit_id,
-        title=args.title,
-        files=unit["files"],
-        spec_text=spec_text,
-        verify_cmd=args.verify_cmd,
-        delivery_hint=spec["delivery_hint"],
-        model=model,
-        authority_source=AUTHORITY_SOURCE,
-    )
-    dispatched = dispatch_dreaming_turn(
-        request_key=req_key,
-        prompt=prompt,
-        thread_ts=None,
-        new_thread_title=thread_title,
-        channel_id=DREAMING_CHANNEL_ID,
-        desired_model=model,
-        wait_seconds=args.wait_seconds,
-    )
-    updated = update_stage2_unit(day, args.project, args.unit_id, {
-        "status": "dispatched",
-        "request_key": req_key,
-        "thread_title": thread_title,
+    return _dispatch_stage2_reserved(day, args.project, args.unit_id, res_info["unit"]["request"], args.wait_seconds)
+
+
+def _stage2_quota_blocked(model):
+    gate = dreaming_quota_gate(model)
+    if gate.get("allowed", True):
+        return False
+    print(json.dumps({"ok": False, "dispatched": False, "skipped": gate.get("blocked_by") or "quota_exhausted"},
+                     ensure_ascii=False, indent=2))
+    return True
+
+
+def _dispatch_stage2_reserved(day, project, unit_id, request, wait_seconds):
+    if _stage2_quota_blocked(request["desired_model"]):
+        return 0
+    dispatched = dispatch_dreaming_turn(**request, wait_seconds=wait_seconds)
+    updated = update_stage2_unit(day, project, unit_id, {
+        "status": "dispatched" if dispatched["ok"] else "reserved",
+        "request_key": request["request_key"],
+        "thread_title": request["new_thread_title"],
         "delivery_id": dispatched["delivery_id"],
         "delivery_state": dispatched["delivery_state"],
         "thread_ts": dispatched.get("thread_ts"),
@@ -1041,7 +1066,15 @@ def main(argv: list[str] | None = None) -> int:
     p_tk.add_argument("--wait-seconds", type=float, default=10.0)
     p_obs = sub.add_parser("obs", help="读取已落盘观测包的指定切片")
     p_obs.add_argument("--file", type=Path, required=True)
-    p_obs.add_argument("--section", choices=("candidates", "sessions", "map", "all"), default="all")
+    p_obs.add_argument("--section", choices=("candidates", "sessions", "map", "misc-repos", "cross-thread", "all"), default="all")
+    p_obs.add_argument("--format", choices=("json", "tsv"))
+    p_obs.add_argument("--id", help="Point read a repo ID, cross-thread key or session ID")
+    add_page_args(p_obs)
+    diff = sub.add_parser("candidate-diff", help="Read a candidate and its revision-anchored patch")
+    diff.add_argument("--file", type=Path, required=True)
+    diff.add_argument("--id", required=True)
+    add_page_args(diff)
+    add_ledger_cli(sub)
     p_delta = sub.add_parser("sessions", help="按已派发的时间窗分页查询项目增量会话")
     p_delta.add_argument("--project", choices=(*PROJECTS, DOCUMENT_PROJECT), required=True)
     p_delta.add_argument("--since-ts", type=float, required=True)
@@ -1073,7 +1106,7 @@ def main(argv: list[str] | None = None) -> int:
     p_vc.add_argument("--project", choices=ALL_VERDICT_PROJECTS, required=True)
     p_vc.add_argument("--key", required=True)
 
-    p_dr = sub.add_parser("dispatch-refactor", help="Stage 1 拆分多文件重型代码重构至独立短上下文 Stage 2 线程（含文件互斥锁与配额门禁）")
+    p_dr = sub.add_parser("dispatch-refactor", help="按改动耦合把重型改码、归档或长文重组交既有项目 Stage 2（含文件互斥及配额门禁）")
     p_dr.add_argument("--project", choices=tuple(STAGE2_SPECS), required=True)
     p_dr.add_argument("--unit-id", required=True, help="简短唯一重构单元标识（如 merge-retry-helper）")
     p_dr.add_argument("--title", required=True, help="重构简短标题")
@@ -1116,7 +1149,46 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_tick(args)
     if args.cmd == "obs":
         selected = observation_slice(json.loads(args.file.read_text(encoding="utf-8")), args.section)
-        print(selected if isinstance(selected, str) else json.dumps(selected, ensure_ascii=False, indent=2))
+        if args.id and args.section in ("misc-repos", "sessions", "cross-thread"):
+            if args.section == "cross-thread":
+                selected = (selected or {})[args.id]
+            else:
+                items = selected if args.section == "misc-repos" else selected.get("sessions", [])
+                key = "id" if args.section == "misc-repos" else "session_id"
+                selected = next(row for row in items if row[key] == args.id)
+            print(text_page(json.dumps(selected, ensure_ascii=False, indent=2), args.offset, args.budget))
+            return 0
+        if args.section == "candidates" and args.format != "json":
+            print(candidate_index(selected, offset=args.offset, budget=args.budget))
+        elif args.section == "misc-repos" and args.format != "json":
+            print(tsv_page([(r["id"], r["status"], r.get("repo"), r.get("workspace"), r.get("candidates"))
+                            for r in selected], ("id", "status", "repo", "workspace", "candidates"),
+                           offset=args.offset, budget=args.budget, point_read="obs --section misc-repos --id ID"))
+        elif args.section == "sessions" and args.format != "json":
+            rows = [(s["session_id"], s.get("channel"), s.get("workspace"), s.get("completed_turns"))
+                    for s in (selected or {}).get("sessions", [])]
+            if (selected or {}).get("total_count", 0) > len(rows):
+                print(f"# frozen_initial_rows={len(rows)} full_total={selected['total_count']}; use sessions CLI for later rows")
+            print(tsv_page(rows, ("session_id", "channel", "workspace", "turns"), offset=args.offset,
+                           budget=args.budget, point_read="obs --section sessions --id ID"))
+        elif args.section == "cross-thread" and args.format != "json":
+            if selected is None:
+                print("# cross-thread evidence unavailable")
+            else:
+                print(tsv_page([(k, len(v) if isinstance(v, (list, dict)) else v) for k, v in selected.items()],
+                               ("key", "count_or_value"), offset=args.offset, budget=args.budget,
+                               point_read="obs --section cross-thread --id KEY"))
+        elif args.section == "map" and args.format != "json":
+            print(text_page(selected, args.offset, args.budget))
+        else:
+            print(selected if isinstance(selected, str) else json.dumps(selected, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "candidate-diff":
+        obs = json.loads(args.file.read_text(encoding="utf-8"))
+        print(text_page(candidate_diff(obs, args.id), args.offset, args.budget))
+        return 0
+    if args.cmd == "workbench":
+        run_ledger(args)
         return 0
     if args.cmd == "sessions":
         print(json.dumps(collect_session_deltas(
