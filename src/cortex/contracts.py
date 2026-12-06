@@ -199,6 +199,13 @@ class ControlNotice(ControlRequest):
 
 
 @dataclass(frozen=True, kw_only=True)
+class CalibrationCommand(ControlRequest):
+    action: str = 'start'
+    text: str = ''
+    operation: str = field(default='calibrate', init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
 class GoalCommand(ControlRequest):
     action: str = 'status'
     text: str = ''

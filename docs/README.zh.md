@@ -9,6 +9,9 @@
 - 进阶运维：[模型目录与降级排序](cortex/model-order-catalog.md)、[执行状态与阶段交接](cortex/codex-efficiency-w1.md)。
 - 维护者参考：[开发流程（英文）](development-workflow.md)、[发布规范（英文）](RELEASE-SPEC.md)。
 
-托管 IM 支持 DSH、OpenAI Codex 和 AGY；参见[自定义端点](custom-providers.zh.md)与[语音转写](voice.zh.md)。
+- [表达偏好校准（英文）](audience-calibration.md)：CLI 和 Slack 可选的个人校准。
+
+托管 IM 支持 DSH、OpenAI Codex、AGY 和 Claude Code；参见[自定义端点](custom-providers.zh.md)与[语音转写](voice.zh.md)。
 
 - [部署安全与资源上限配置（英文）](operational-security.md)
+- [Claude Code 执行后端](claude-code-harness.zh.md)

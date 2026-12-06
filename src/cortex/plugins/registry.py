@@ -1,4 +1,5 @@
 from pathlib import Path
+import azimuthd_tools
 
 from .isolation import PolicyEvaluator
 from .manifest import Manifest
@@ -20,12 +21,19 @@ class Registry:
                 self.commands[command] = p
 
     @classmethod
-    def scan(cls, plugins_dir, policy=None):
-        root = Path(plugins_dir)
-        if not root.is_dir():
-            raise ValueError("missing host plugins directory")
+    def scan(cls, plugins_dir=None, policy=None, *, include_bundled=True):
+        roots = []
+        if include_bundled:
+                # Installed wheels unpack this directory alongside the Python modules.
+                roots.append(Path(azimuthd_tools.__file__).with_name("bundled"))
+        if plugins_dir is not None:
+                root = Path(plugins_dir)
+                if not root.is_dir():
+                    raise ValueError("missing host plugins directory")
+                roots.append(root)
         return cls(
-            (Manifest.load(p) for p in sorted(root.glob("*/plugin.json"))), policy
+            (Manifest.load(p) for root in roots for p in sorted(root.glob("*/plugin.json"))),
+            policy,
         )
 
     def authorize(self, command, args, *, controller_id, access_tier):

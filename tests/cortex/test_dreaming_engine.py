@@ -403,3 +403,36 @@ assert list(state['runs_by_day']) == ['2026-12-02']
 assert not state.get('pending_dispatch')
 """
     subprocess.run([sys.executable, "-c", call, str(tmp_path)], check=True)
+
+
+def test_git_probe_limits_subdirectory_to_its_own_tree(tmp_path):
+    def git(*args):
+        subprocess.run(["git", "-C", tmp_path, "-c", "user.name=Test",
+                        "-c", "user.email=test@example.org", *args], check=True)
+
+    git("init", "-q")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    inside = workspace / "inside.txt"
+    inside.write_text("first")
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    outside = sibling / "outside.txt"
+    outside.write_text("first")
+    git("add", ".")
+    git("commit", "-qm", "initial")
+    job = DreamJobSpec(id="subtree", template="workspace-tidy", path=workspace)
+    initial = PROBES["git"].inspect(job, {})
+    assert initial.has_changes and [item["path"] for item in initial.items] == ["inside.txt"]
+    assert initial.items[0]["age_seconds"] is not None
+
+    outside.write_text("second")
+    git("commit", "-qam", "outside only")
+    external = PROBES["git"].inspect(job, initial.cursor)
+    assert not external.has_changes and external.items == []
+
+    inside.write_text("second")
+    git("commit", "-qam", "inside only")
+    internal = PROBES["git"].inspect(job, initial.cursor)
+    assert internal.has_changes and [item["path"] for item in internal.items] == ["inside.txt"]
+    assert internal.items[0]["age_seconds"] is not None

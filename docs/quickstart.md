@@ -4,7 +4,7 @@
 
 ## 1. Run an offline turn
 
-Install the release wheel (`azimuthd-0.1.0-py3-none-any.whl` from GitHub Releases) or `python -m pip install azimuthd` once published on PyPI. Run:
+Install the release wheel (`azimuthd-0.2.0-py3-none-any.whl` from GitHub Releases) or `python -m pip install azimuthd` once published on PyPI. Run:
 
 ```sh
 azimuthctl init --data-dir ./demo --dry-run --json
@@ -47,7 +47,7 @@ The last command actually calls DSH using its configured provider; it is not
 an offline mock and may incur model usage. The local owner terminal is trusted.
 Use a workspace you intend DSH to access. See also [the DSH plugin](dsh-plugin.md).
 
-Managed IM deployments can use DSH, OpenAI Codex or AGY. See
+Managed IM deployments can use DSH, OpenAI Codex, AGY or Claude Code. See
 [custom endpoints](custom-providers.md) and [voice setup](voice.md).
 
 **WSL2:** Keep state (SQLite and Unix sockets) on the Linux filesystem (e.g.

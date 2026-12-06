@@ -2,7 +2,8 @@ def register(sub):
     actions = sub.add_parser("plugins").add_subparsers(dest="action", required=True)
     for name in ("list", "sync", "verify"):
         p = actions.add_parser(name)
-        p.add_argument("--plugins-dir", required=True)
+        p.add_argument("--plugins-dir")
+        p.add_argument("--no-bundled", action="store_true", help="exclude official built-in CLI tools")
         p.add_argument("--policy")
         p.add_argument("--workspace", required=name != "list")
         p.add_argument(
@@ -21,7 +22,8 @@ def _command(args):
     from .projection import sync, verify
     from .registry import Registry
 
-    registry = Registry.scan(args.plugins_dir, PolicyEvaluator.load(args.policy))
+    registry = Registry.scan(args.plugins_dir, PolicyEvaluator.load(args.policy),
+                             include_bundled=not args.no_bundled)
     catalog = registry.catalog(zip(args.controller_id, args.access_tier, strict=True))
     if args.action == "list":
         return catalog

@@ -12,6 +12,7 @@ from cortex_harness.agy_models import AGY_FAST_MODEL, AGY_REVIEW_MODEL
 from cortex_harness.availability import default_agy_model
 from cortex_harness.app_server import AsyncJsonlAppServer
 from cortex_harness.common import environment, load_env_value, native_key
+from cortex_harness.claude_config import claude_config
 from cortex_harness.dsh_provider import (
     DEFAULT_DSH_PROVIDER,
     configured_base_url,
@@ -20,12 +21,15 @@ from cortex_harness.dsh_provider import (
 from cortex_harness.custom_provider import base_url as custom_base_url, codex_catalog_routes, definition, upstream_model_id
 from cortex_harness.dsh_provider import providers
 MODEL_NAME=re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]*')
+CLAUDE_MODEL_NAME = re.compile(MODEL_NAME.pattern + r'(?:\[1m\])?')
 
 
 def baseline(base):
     cfg = base.config
     backend = cfg.get('preferred_harness', base.harness)
     route = dict(cfg.get('harnesses', {}).get(backend, {}))
+    if backend == 'claude':
+        route = {k: v for k, v in route.items() if k in ('model', 'effort', 'executable')}
     if backend == base.harness:
         for field in ('model', 'effort'):
             if cfg.get(field) is not None:
@@ -266,6 +270,12 @@ async def catalogs(session):
         notes.append('DSH live catalog unavailable: ' + type(exc).__name__)
     for model in DSH_MODELS:
         choices.setdefault(model, {'backend': 'dsh', 'model': model})
+    claude = (claude_config(cfg) if session.harness == 'claude'
+              else cfg.get('harnesses', {}).get('claude'))
+    model = (claude.get('model') or 'default') if isinstance(claude, dict) else None
+    if isinstance(model, str) and CLAUDE_MODEL_NAME.fullmatch(model):
+        # A compatible endpoint can share a model name with another harness.
+        choices['claude/' + model] = {'backend': 'claude', 'model': model}
     return choices, notes
 
 
@@ -315,7 +325,7 @@ MODEL_ALIASES = {
     'orch-argon': 'gemini-pro-orchestrator-argon',
     'orchestrator-argon': 'gemini-pro-orchestrator-argon',
 }
-SUPPORTED_HARNESSES = ('codex', 'agy', 'dsh')
+SUPPORTED_HARNESSES = ('codex', 'agy', 'dsh', 'claude')
 DSH_MODELS = ('deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner')
 
 
@@ -474,6 +484,15 @@ def is_direct_dsh_choice(value):
     return _match_dsh_model(req_model) is not None
 
 
+def is_direct_claude_choice(value):
+    if isinstance(value, dict):
+        return value.get('backend') == 'claude'
+    if not isinstance(value, str):
+        return False
+    value = value.strip().lower()
+    return value == 'claude' or value.startswith(('claude/', 'claude:'))
+
+
 def default_harness_choice(store, session, target, harness):
     if harness not in SUPPORTED_HARNESSES:
         raise ValueError('invalid_harness')
@@ -497,6 +516,8 @@ def default_harness_choice(store, session, target, harness):
         route.setdefault('model', 'deepseek-flash')
     elif harness == 'codex':
         route.setdefault('model', (cfg.get('model') if session.harness == 'codex' else None) or 'gpt-6.1-sol')
+    elif harness == 'claude':
+        route.setdefault('model', 'default')  # Claude CLI resolves its native default.
     route['backend'] = harness
     return route
 
@@ -545,6 +566,10 @@ async def resolve_spawn_choice(store, session, *, target=None, model=None, harne
             harness, model = model.lower(), None
     if harness is not None and harness not in SUPPORTED_HARNESSES:
         raise ValueError('invalid_harness')
+    if harness == 'claude' and model is not None:
+        if not CLAUDE_MODEL_NAME.fullmatch(model):
+            raise ValueError('invalid_model_name')
+        return {**default_harness_choice(store, session, target, harness), 'model': model}
     if model is not None and MODEL_NAME.fullmatch(model) is None:
         raise ValueError('invalid_model_name')
     if model is None and harness is None:

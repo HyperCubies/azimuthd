@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "azimuthd"
-version = "0.1.0"
+version = "0.2.0"
 description = "Azimuthd: one multi-IM, multi-harness agent execution and delivery system"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -36,6 +36,7 @@ Releases = "https://github.com/HyperCubies/azimuthd/releases"
 
 [project.optional-dependencies]
 cli = []
+docs = ["PyMuPDF>=1.24,<2"]
 rendering = ["markdown-it-py>=4,<5", "Pillow>=12,<13"]
 slack = ["azimuthd[rendering]", "slack-sdk>=3.45,<4", "emoji>=2,<3"]
 qq = ["azimuthd[rendering]", "websockets>=14,<17"]
@@ -71,6 +72,23 @@ cli = "cortex.adapters.mock_cli:CLI"
 [project.scripts]
 azimuthctl = "cortex.cli:main"
 azimuth-task = "cortex.task_cli:main"
+azimuth-qq-gateway = "cortex_qq.local_gateway:main"
+code-view = "azimuthd_tools.entrypoints:code_view"
+azimuth-code-view = "azimuthd_tools.entrypoints:code_view"
+data-peek = "azimuthd_tools.entrypoints:data_peek"
+azimuth-data-peek = "azimuthd_tools.entrypoints:data_peek"
+run-compact = "azimuthd_tools.entrypoints:run_compact"
+azimuth-run-compact = "azimuthd_tools.entrypoints:run_compact"
+ro-sql = "azimuthd_tools.entrypoints:ro_sql"
+azimuth-ro-sql = "azimuthd_tools.entrypoints:ro_sql"
+safe-rm = "azimuthd_tools.entrypoints:safe_rm"
+azimuth-safe-rm = "azimuthd_tools.entrypoints:safe_rm"
+doc-view = "azimuthd_tools.entrypoints:doc_view"
+azimuth-doc-view = "azimuthd_tools.entrypoints:doc_view"
+trace-view = "azimuthd_tools.entrypoints:trace_view"
+azimuth-trace-view = "azimuthd_tools.entrypoints:trace_view"
+trace-search = "azimuthd_tools.entrypoints:trace_search"
+azimuth-trace-search = "azimuthd_tools.entrypoints:trace_search"
 # Keep the installed command aliases for existing deployments.
 cortexctl = "cortex.cli:main"
 cortex-task = "cortex.task_cli:main"
@@ -80,7 +98,7 @@ exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.pyo"]
 
 [tool.hatch.build.targets.wheel]
 # Canonical implementations only; no legacy namespace forwarding.
-packages = ["src/cortex_router", "src/cortex_input", "src/cortex", "src/cortex_harness", "src/cortex_qq", "src/cortex_slack"]
+packages = ["src/cortex_router", "src/cortex_input", "src/cortex", "src/cortex_harness", "src/cortex_qq", "src/cortex_slack", "src/azimuthd_tools"]
 
 [tool.pytest.ini_options]
 addopts = "-q"

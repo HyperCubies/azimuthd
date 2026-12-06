@@ -280,7 +280,7 @@ CODEX_EXECUTION_GUIDANCE = (
 CODEX_PRIVATE_TOOLS = setting('CORTEX_CODEX_PRIVATE_TOOLS', '')
 
 
-def _build_base_blocks(session, *, generation: str) -> list[PromptBlock]:
+def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBlock]:
     from .context import admitted_text
 
     cfg = session.config
@@ -326,6 +326,7 @@ def _build_base_blocks(session, *, generation: str) -> list[PromptBlock]:
                 include_sources=False,
                 restricted=bool(cfg.get('public') or cfg.get('semi_public')),
                 channel_only=minimal,
+                actor=actor,
             )
         except Exception as exc:
             raise CortexError('preference_context_unavailable', str(exc), category='context') from exc
@@ -340,6 +341,8 @@ def _build_base_blocks(session, *, generation: str) -> list[PromptBlock]:
         pref_text = pack['text'] if include_prefs else ''
         pref_version = json.dumps([pack['profile'], pack['revision'], _text_version(pref_text)],
                                   ensure_ascii=False, separators=(',', ':'))
+        if pack.get('actor'):
+            pref_version = json.dumps([pref_version, pack['actor']], ensure_ascii=False)
         blocks.append(
             PromptBlock(
                 id='profile_preferences',
@@ -362,6 +365,8 @@ def _build_base_blocks(session, *, generation: str) -> list[PromptBlock]:
                     'inherit_outlet_tags': pack.get('inherit_outlet_tags', True),
                     'isolated_context': bool(pack.get('isolated_context', False)),
                     'sources_stripped': True,
+                    **({'announce_tool_reuse': pack['announce_tool_reuse']} if 'announce_tool_reuse' in pack else {}),
+                    **({'actor': pack['actor']} if pack.get('actor') else {}),
                     **_static_metadata('profile_preferences', pref_text, pref_version if include_prefs else 'empty'),
                     **({} if include_prefs else {'revocation_text': (
                         'Profile preferences — current complete snapshot: no active preferences. '
@@ -428,11 +433,11 @@ def _build_base_blocks(session, *, generation: str) -> list[PromptBlock]:
             )
         )
     elif not (cfg.get('public') or cfg.get('semi_public')):
-        from .capability_recall import DEFAULT_TOOLS_ROOT
+        from .capability_recall import DEFAULT_TOOLS_ROOT, workspace_capability_card
         guide = cfg.get('infrastructure_guide', DEFAULT_TOOLS_ROOT / 'README.md')
-        guide_path = Path(guide)
-        if guide_path.is_file():
-            from .capability_recall import shared_tools_index, workspace_capability_card
+        guide_path = Path(guide) if guide else None
+        if guide_path and guide_path.is_file():
+            from .capability_recall import shared_tools_index
 
             guidance = admitted_text('cortex.infrastructure', 'context.md', generation=generation)
             infra_text = (
@@ -454,26 +459,15 @@ def _build_base_blocks(session, *, generation: str) -> list[PromptBlock]:
             # The catalog and workspaces evolve independently. A new script
             # should refresh its catalog, not resend unchanged host guidance.
             tools_idx = shared_tools_index(guide_path.parent, controller_id=f'{session.target.platform}:{session.target.channel}')
-            ws = getattr(session, 'workspace', None)
-            workspace_entries: list[str] = []
-            if ws:
-                ws_readme = Path(ws) / 'docs/README.md'
-                if ws_readme.is_file():
-                    workspace_entries.append('当前工作区项目文档目录：' + str(ws_readme))
-                if ws_card := workspace_capability_card(ws):
-                    workspace_entries.append(ws_card)
-            for key, label, source, body in (
-                ('infrastructure_tools', 'SHARED-TOOLS-INDEX', str(guide), tools_idx),
-                ('infrastructure_workspace', 'WORKSPACE-CAPABILITIES', str(ws or ''), '\n'.join(workspace_entries)),
-            ):
-                if body:
-                    text = f'[{label}]\n{body}\n[/{label}]'
-                    blocks.append(PromptBlock(
-                        id=key, role='user', source=source, text=text,
-                        reason='private infrastructure capability catalog',
-                        metadata=_static_metadata(key, text),
-                        variants={'continuation': f'[{label} unchanged; reuse the earlier catalog.]'},
-                    ))
+            if tools_idx:
+                label = 'SHARED-TOOLS-INDEX'
+                text = f'[{label}]\n{tools_idx}\n[/{label}]'
+                blocks.append(PromptBlock(
+                    id='infrastructure_tools', role='user', source=str(guide), text=text,
+                    reason='private infrastructure capability catalog',
+                    metadata=_static_metadata('infrastructure_tools', text),
+                    variants={'continuation': f'[{label} unchanged; reuse the earlier catalog.]'},
+                ))
         else:
             blocks.append(
                 PromptBlock(
@@ -485,6 +479,22 @@ def _build_base_blocks(session, *, generation: str) -> list[PromptBlock]:
                     reason='infrastructure guide file not present',
                 )
             )
+        if workspace:
+            entries = []
+            readme = Path(workspace) / 'docs/README.md'
+            if readme.is_file():
+                entries.append(f'Workspace documentation: {readme}')
+            if card := workspace_capability_card(workspace, include_ssh=bool(guide_path and guide_path.is_file())):
+                entries.append(card)
+            if entries:
+                key, label = 'infrastructure_workspace', 'WORKSPACE-CAPABILITIES'
+                text = f'[{label}]\n' + '\n'.join(entries) + f'\n[/{label}]'
+                blocks.append(PromptBlock(
+                    id=key, role='user', source=str(workspace), text=text,
+                    reason='private workspace capability catalog',
+                    metadata=_static_metadata(key, text),
+                    variants={'continuation': f'[{label} unchanged; reuse the earlier catalog.]'},
+                ))
     else:
         blocks.append(
             PromptBlock(
@@ -733,14 +743,14 @@ def make_task_api_block(
     )
 
 
-def build_plan_sync(session, *, generation: str | None = None, admission: dict[str, Any] | None = None) -> PromptPlan:
+def build_plan_sync(session, *, generation: str | None = None, admission: dict[str, Any] | None = None, actor=None) -> PromptPlan:
     from .context import _active_generation
 
     gen = _active_generation(generation)
     if is_isolated_review(session):
         return PromptPlan(session.session_id, session.target.platform, session.target.channel, session.harness,
                           gen, tuple(_review_blocks(admission)))
-    blocks = _build_base_blocks(session, generation=gen)
+    blocks = _build_base_blocks(session, generation=gen, actor=actor)
     spec = session.config.get('context_sync_provider')
     if spec:
         from .components import load
@@ -791,7 +801,8 @@ async def build_plan_async(
                           gen, tuple(_review_blocks(admission, task_api_variant)))
     if box is not None and any(item.source_context.get('caller_service') for item in box.items):
         session = replace(session, config={**session.config, 'companion': True})
-    blocks = _build_base_blocks(session, generation=gen)
+    from .calibration.isolation import turn_actor
+    blocks = _build_base_blocks(session, generation=gen, actor=turn_actor(box))
     spec = session.config.get('context_provider')
     if spec:
         from .components import load

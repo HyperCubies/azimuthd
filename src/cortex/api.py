@@ -8,6 +8,7 @@ from dataclasses import asdict
 import json
 import re
 import os
+from . import __version__
 from pathlib import Path
 import time
 from typing import Literal
@@ -470,7 +471,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     async def health(liveness: bool = False):
         loops={name:not job.done() for name,job in getattr(app.state,'background',{}).items() if job is not None}
         draining=getattr(app.state,'stopping',False)
-        identity = {'draining':draining,'service':'cortex','version':'0.1.0','pid':os.getpid(),
+        identity = {'draining':draining,'service':'cortex','version':__version__,'pid':os.getpid(),
                     'loaded_generation':loaded_generation,'background_loops':loops}
         if liveness:
             # The Watchdog needs a fresh PID and loop status, not the ledger.

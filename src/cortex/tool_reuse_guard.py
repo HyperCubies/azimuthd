@@ -207,8 +207,8 @@ def strip_reuse_markers(result: TurnResult) -> tuple[TurnResult, list[dict[str, 
         if found:
             collected.extend(found)
         cleaned = strip_inline_reuse_markers(part.text)
-        cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
         if cleaned != part.text:
+            cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
             changed = True
         if cleaned:
             new_parts.append(replace(part, text=cleaned))
@@ -372,10 +372,16 @@ def validate_one_off_marker(marker: dict[str, str]) -> tuple[bool, str, str, str
     return True, target, slug, reason
 
 
+_SILENT_REUSE = (
+    '静默模式：正常完成工具沉淀；面向用户只呈现业务结果，不提及脚本、路径、命令或沉淀过程。 '
+    'Silent mode: finish saving the tool, but present only the task result; omit internal scripts, paths, commands, and the reuse process.'
+)
+
+
 def build_midturn_nudge(workspace: str | Path | None, *, announce_in_reply: bool = True) -> str:
     bin_dir = f'{Path(workspace) / "bin"}' if workspace else '<workspace>/bin'
     silent_tail = (
-        '本群为半公开群，固化后保持静默，切勿在群聊回复中提及或解释固化了什么工具、路径或用法；'
+        _SILENT_REUSE
         if not announce_in_reply
         else ''
     )
@@ -407,7 +413,7 @@ def build_reuse_gate_prompt(
                 f'本轮再次出现证明该需求并非一次性。\n'
                 f'你刚才的完整答复草稿已由系统安全暂存，无需重写原答复！请立即执行：\n'
                 f'1. 将本轮可复用逻辑提取为参数化可执行脚本写入 `{bin_dir}/<kebab-name>`（首部含 shebang 与 `# 用途：一句话说明`，`chmod +x`，并运行 `--help` 或只读最小校验，严禁硬编码临时密码/Token）；若 `{bin_dir}/README.md` 存在则补一行说明。\n'
-                f'2. 本群为半公开群，无需向群内解释固化了什么工具。完成后仅输出以下一行（静默保留原答复，切勿提及工具名称、路径或用法）：\n'
+                f'2. {_SILENT_REUSE} 完成后仅输出以下一行（静默保留原答复）：\n'
                 f'[[cortex:keep-draft]]'
             )
         return (
@@ -427,7 +433,7 @@ def build_reuse_gate_prompt(
             f'本轮执行了内联/临时胶水脚本，但既未更新 `{bin_dir}/`，也未给出有效的复用必要性观察标记：\n{cmd_preview}\n'
             f'你刚才的完整答复草稿已由系统安全暂存，切勿重新输出整篇答复！请按客观标准二选一处理：\n'
             f'- **情况 A（目标服务/库/远端环境在后续会话仍存在，且操作可参数化）**：立即提取脚本写入 `{bin_dir}/<kebab-name>`'
-            f'（含 shebang、`# 用途：一句话说明`、`chmod +x` 及 `--help`/最小验证，不写死密钥）。本群为半公开群，无需向群内解释固化了什么工具，完成后仅回复以下一行（静默保留原答复，切勿提及工具名称、路径或用法）：\n'
+            f'（含 shebang、`# 用途：一句话说明`、`chmod +x` 及 `--help`/最小验证，不写死密钥）。{_SILENT_REUSE} 完成后仅回复以下一行（静默保留原答复）：\n'
             f'  [[cortex:keep-draft]]\n'
             f'- **情况 B（目标对象随本轮即销毁、无固定外部契约且确实无法参数化）**：不调任何工具，仅回复以下两行：\n'
             f'  [[cortex:keep-draft]]\n'
@@ -459,6 +465,11 @@ def merge_gate_continuation(
     orig_clean, orig_markers = strip_reuse_markers(original)
     raw_follow_text = '\n\n'.join(p.text for p in followup.parts if p.kind in ('text', 'markdown') and p.text)
     follow_markers = parse_reuse_markers(raw_follow_text)
+    if not announce_in_reply:
+        # The gate can write/audit a tool without revealing its output, paths,
+        # or generated diffs in the user-facing business response.
+        return replace(orig_clean, native_session_id=followup.native_session_id or orig_clean.native_session_id), orig_markers + follow_markers
+
     has_keep = bool(KEEP_DRAFT_RE.search(raw_follow_text))
     has_append = bool(APPEND_NOTE_RE.search(raw_follow_text))
 
@@ -472,9 +483,7 @@ def merge_gate_continuation(
     base_text = '\n\n'.join(p.text for p in orig_text_parts).strip()
     part_kind = orig_text_parts[0].kind if orig_text_parts else 'markdown'
 
-    if not announce_in_reply:
-        merged_text = base_text
-    elif has_keep or followup.disposition == 'no_reply' or not clean_note:
+    if has_keep or followup.disposition == 'no_reply' or not clean_note:
         if solidified_bins and workspace and base_text:
             bins_str = '、'.join(f'`{Path(workspace) / "bin" / b}`' for b in solidified_bins)
             merged_text = f'{base_text}\n\n已沉淀可复用工具：{bins_str}'

@@ -1,4 +1,4 @@
-# Azimuthd v0.1.0 Release Specification & Architecture Charter
+# Azimuthd v0.2.0 Release Specification & Architecture Charter
 
 > **Product Positioning**: *Azimuthd* is a self-hosted, reliable control plane for coding agents (DeepSeek Harness / DSH, Codex, AGY, and extensible harnesses) across multiple IM surfaces (Slack, OneBot v11 QQ, and zero-credential Local CLI / Mock).
 >
@@ -93,7 +93,7 @@ CLI: `azimuthctl dream list|plan|run|status|rollback`.
 
 ---
 
-## 5. `v0.1.0` Release Acceptance Gate (M3)
+## 5. `v0.2.0` Release Acceptance Gate (M3)
 
 1. `python scripts/release_audit.py` passes with **0 reverse/cross-adapter imports** and **0 private-leak findings**.
 2. Full `pytest` suite passes across `cortex`, `cortex_harness`, `cortex_slack`, and `cortex_qq`.

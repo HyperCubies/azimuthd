@@ -21,15 +21,19 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 ADAPTERS = {'cortex_slack', 'cortex_qq'}
-CORE = {'cortex', 'cortex_harness', 'cortex_input', 'cortex_router'}
+CORE = {'azimuthd_tools', 'cortex', 'cortex_harness', 'cortex_input', 'cortex_router'}
 PUBLIC_TREES = ('src', 'packages', 'deploy', 'docs', '.github')
 PUBLIC_TESTS = (
+    'test_claude_harness.py',
     'test_onboarding_and_mock.py',
+    'test_qq_local_gateway.py',
+    'test_calibration.py',
     'test_task_mcp_startup.py',
     'test_public_snapshot.py',
     'test_policy_packs.py',
     'test_events_sdk.py',
     'test_plugins_sdk.py',
+    'test_bundled_cli_and_presets.py',
     'test_dreaming_engine.py',
     'test_release_audit.py',
     'test_release_security_boundaries.py',
@@ -37,6 +41,7 @@ PUBLIC_TESTS = (
     'test_slack_listener_boundary.py',
 )
 PUBLIC_FILES = (
+    'bin/azimuth-claude-smoke',
     '.gitignore',
     '.dockerignore',
     'pyproject.toml',

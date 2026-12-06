@@ -9,11 +9,11 @@ from pathlib import Path
 
 from ..contracts import (CortexError, Part, Session, Target, ControlResult, ControlRequest,
     IngressContext, IngressResult, MessageRequest, ModelCommand, CatalogQuery,
-    SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand)
+    SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand)
 from ..store import dumps
 from .commands import ControlExecutor, interrupt_worker
 from .messages import MessageIntake
-from ..model_selection import read_catalog
+from ..model_selection import SUPPORTED_HARNESSES, read_catalog
 from ..runtime.control import process_birth
 
 _CONTROL_LOCKS={}
@@ -24,7 +24,7 @@ def request_from_dict(value):
     value.pop('result', None)
     operation = value.pop('operation')
     types = {'catalog': CatalogQuery, 'model': ModelCommand, 'set_model': SetModelChoice,
-             'spawn': SpawnSession, 'interrupt': InterruptTurn, 'barrier': QueueBarrier, 'notice':ControlNotice,'goal':GoalCommand}
+             'spawn': SpawnSession, 'interrupt': InterruptTurn, 'barrier': QueueBarrier, 'notice':ControlNotice,'goal':GoalCommand,'calibrate':CalibrationCommand}
     cls = types.get(operation)
     if cls is None:
         raise CortexError('unknown_control_operation', operation, category='command')
@@ -210,16 +210,20 @@ class Ingress:
             result = None
         # Resolve catalogs without holding SQLite's write reservation. Reuse
         # that exact result for the subsequent atomic mutation + receipt.
-        from ..model_selection import is_direct_dsh_choice
+        from ..model_selection import is_direct_claude_choice, is_direct_dsh_choice
+
+        def direct(value):
+            return is_direct_dsh_choice(value) or is_direct_claude_choice(value)
+
         atomic=isinstance(request,(ModelCommand,SetModelChoice,SpawnSession))
         needs_catalog=((isinstance(request,ModelCommand) and request.argument not in ('','reset')
-                and not is_direct_dsh_choice(request.argument)) or
+                and not direct(request.argument)) or
             (isinstance(request,SetModelChoice) and not request.reset
-                and not is_direct_dsh_choice(request.choice)) or
+                and not direct(request.choice)) or
             (isinstance(request,SpawnSession) and (
-                (request.model_override and not is_direct_dsh_choice(request.model_override)) or (
-                request.model_name and request.model_name.lower() not in ('codex','agy','dsh')
-                and not is_direct_dsh_choice(request.model_name)))))
+                (request.model_override and not direct(request.model_override)) or (
+                request.model_name and request.model_name.lower() not in SUPPORTED_HARNESSES
+                and not direct(request.model_name)))))
         if needs_catalog:
             catalog=await read_catalog(session,self.catalog)
             executor.catalog=lambda _:catalog

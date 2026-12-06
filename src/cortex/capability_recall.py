@@ -317,7 +317,11 @@ def workspace_capability_card(workspace: str | Path | None, *, include_ssh: bool
         return cached[1]
 
     ws_prefix = ws.name.casefold()
-    sections: list[str] = [f'当前工作区已沉淀能力卡片（`{ws}`，执行同类操作前优先直接复用）：']
+    sections: list[str] = [
+        f'当前工作区已沉淀能力卡片（`{ws}`）：',
+        '优先复用 .cortex/plugins/ 和 bin/；可参数化且会重复作用于持久对象的本地操作，默认沉淀到 bin/。',
+        'Reuse .cortex/plugins/ and bin/ first; extract repeatable, parameterizable local operations on lasting targets into bin/.',
+    ]
     if bin_files:
         bin_files_ordered = sorted(
             bin_files,

@@ -4,10 +4,10 @@ from dataclasses import asdict, replace
 import json
 
 from ..contracts import (CortexError, Target, ControlResult, CatalogQuery, ModelCommand,
-                         SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand)
-from ..model_selection import (dialogue_choice, DSH_MODELS, SUPPORTED_HARNESSES, _match_dsh_model, baseline,
+                         SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand)
+from ..model_selection import (CLAUDE_MODEL_NAME, dialogue_choice, DSH_MODELS, SUPPORTED_HARNESSES, _match_dsh_model, baseline,
                                default_choice, default_harness_choice, dsh_catalog,
-                               is_direct_dsh_choice, apply_choice, read_catalog,
+                               is_direct_claude_choice, is_direct_dsh_choice, apply_choice, read_catalog, resolve_spawn_choice,
                                channel_base, model_matches, model_shorthands)
 from ..sessions import derive_session
 from ..store import dumps, uid
@@ -44,6 +44,9 @@ class ControlExecutor:
             raise CortexError('workspace_binding_mismatch', category='routing')
         if isinstance(request, ControlNotice):
             return ControlResult(True,'adapter_reply',{'text':request.text})
+        if isinstance(request, CalibrationCommand):
+            from ..calibration.slack_flow import control
+            return await control(self.store, session, request, self.context)
         if isinstance(request, GoalCommand):
             from ..goals import control
             return await control(self.store,session,request,self.context)
@@ -62,12 +65,18 @@ class ControlExecutor:
                 if choice and is_direct_dsh_choice(choice):
                     canonical = _match_dsh_model(choice['model'])
                     choice = {k: v for k, v in {**choice, 'backend': 'dsh', 'model': canonical}.items() if k != 'display_name'}
+                elif isinstance(choice, dict) and is_direct_claude_choice(choice):
+                    model = choice.get('model')
+                    if not isinstance(model, str) or not CLAUDE_MODEL_NAME.fullmatch(model):
+                        return ControlResult(False, 'invalid_model_name')
+                    choice = {k: v for k, v in choice.items() if k != 'display_name'}
                 else:
                     choices, notes = await read_catalog(session, self.catalog)
                     choices = {**choices, **{k: v for k, v in dsh_catalog().items() if k not in choices}}
-                    if not choice or choice.get('model') not in choices:
+                    key = (choice or {}).get('model')
+                    if key not in choices:
                         return ControlResult(False, 'model_unavailable', {'notes': notes})
-                    expected = choices[choice['model']]
+                    expected = choices[key]
                     if choice.get('backend') and choice['backend'] != expected['backend']:
                         return ControlResult(False, 'model_backend_mismatch')
                     choice = {k: v for k, v in {**expected, **choice}.items() if k != 'display_name'}
@@ -106,6 +115,13 @@ class ControlExecutor:
                         break
                 if req_harness is None and req_model.lower() in SUPPORTED_HARNESSES:
                     selected = {**default_harness_choice(self.store, session, request.target, req_model.lower()), **(selected or {})}
+                elif req_harness == 'claude':
+                    try:
+                        expected = await resolve_spawn_choice(self.store, session, target=request.target,
+                                                              harness='claude', model=req_model)
+                    except ValueError as exc:
+                        return ControlResult(False, str(exc))
+                    selected = {**expected, **(selected or {})}
                 elif req_harness in (None, 'dsh') and _match_dsh_model(req_model) is not None:
                     canonical = _match_dsh_model(req_model)
                     selected = {'backend': 'dsh', 'model': canonical, **(selected or {})}
@@ -187,6 +203,13 @@ class ControlExecutor:
             canonical = _match_dsh_model(req_model)
             choice = {'backend': 'dsh', 'model': canonical}
             choices, notes = {**dsh_catalog(), canonical: choice}, []
+            data.update(models=choices, aliases=model_shorthands(choices), notes=notes)
+        elif is_direct_claude_choice(argument):
+            try:
+                choice = await resolve_spawn_choice(self.store, base, target=request.target, model=argument)
+            except ValueError as exc:
+                return ControlResult(False, str(exc))
+            choices, notes = {'claude/' + choice['model']: choice}, []
             data.update(models=choices, aliases=model_shorthands(choices), notes=notes)
         else:
             choices, notes = await read_catalog(session, self.catalog)

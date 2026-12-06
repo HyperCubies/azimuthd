@@ -333,7 +333,7 @@ def _image_parts_from_message_row(row: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
 
-def parse_onebot_parts(event: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str], str]:
+def parse_onebot_parts(event: dict[str, Any], *, keep_image_file: bool = False) -> tuple[list[dict[str, Any]], list[str], str]:
     """Parse a raw OneBot v11 message event into (parts, at_list, fallback_text)."""
     parts: list[dict[str, Any]] = []
     at_list: list[str] = []
@@ -414,11 +414,12 @@ def parse_onebot_parts(event: dict[str, Any]) -> tuple[list[dict[str, Any]], lis
 
             if kind == "image":
                 image_url = _http_value(data.get("url"), data.get("file"), data.get("file_url"))
-                if image_url:
+                image_file = data.get("file") if keep_image_file else None
+                if image_url or image_file:
                     parts.append({
                         "type": "image_url",
-                        "url": image_url,
-                        "image_url": {"url": image_url},
+                        **({"url": image_url, "image_url": {"url": image_url}} if image_url else {}),
+                        **({"file_id": str(image_file)} if image_file else {}),
                     })
                 continue
 
@@ -474,6 +475,8 @@ def extract_real_seq(event: dict[str, Any], onebot_implementation: str | None = 
 
 class OneBotWsIngress:
     """Direct OneBot v11 WebSocket consumer recording into QQ Gateway (/api/inbound/record)."""
+
+    keep_image_file = False
 
     def __init__(
         self,
@@ -1123,7 +1126,7 @@ class OneBotWsIngress:
             return
 
         message_type = str(event.get("message_type") or "").lower()
-        raw_parts, at_list, msg_text = parse_onebot_parts(event)
+        raw_parts, at_list, msg_text = parse_onebot_parts(event, keep_image_file=self.keep_image_file)
         sender_identity = extract_sender_identity(event)
 
         if message_type == "group":

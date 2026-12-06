@@ -5,8 +5,8 @@
 准备 Node **≥24.9**、PATH 上的 pnpm，以及符合 `>=0.2.2-rc.5 <0.3.0-0` 的 DSH。把下面的 `tui` 换成你使用的 profile：
 
 ```sh
-# 从 GitHub Release v0.1.0 下载 tarball 后，以绝对路径安装：
-dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.1.0.tgz
+# 从 GitHub Release v0.2.0 下载 tarball 后，以绝对路径安装：
+dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.2.0.tgz
 # 上架 npm 后，也可按包名安装：
 dsh plugin --profile tui add dsh-plugin-azimuthd
 ```

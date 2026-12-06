@@ -86,8 +86,10 @@ def normalize_tool_activity(event, previous=None):
         command = tool_input
     # Old Codex workers provided the exact invocation as title, before the
     # semantic contract existed. Never apply this fallback to an ACP summary.
-    if command is None and not merged_raw and str(tool_name).lower() in {'commandexecution', 'bash', 'shell'}:
-        command = _command(event.get('title'))
+    title_hint = event.get('title')
+    if (command is None and not merged_raw and title_hint != tool_name
+            and str(tool_name).lower() in {'commandexecution', 'bash', 'shell'}):
+        command = _command(title_hint)
     if command is None and native_kind=='commandExecution' and not native:
         command = _command(data.get('title') or merged_raw.get('title') or event.get('title'))
     command = _first(command, previous.get('command'))

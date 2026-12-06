@@ -14,7 +14,7 @@ def candidate(payload,cfg):
         and bool(event.get('channel') and event.get('user') and event.get('ts') and payload.get('event_id'))
         and (cfg.get('allow_joined_channels') or event['channel']==cfg.get('channel_id'))
         and (event.get('text') is None or isinstance(event['text'],str))
-        and (event['type']!='message' or event.get('channel_type') in ('channel','group')))
+        and (event['type']!='message' or event.get('channel_type') in ('channel','group','im')))
 
 
 def public_member(web,event):
@@ -56,7 +56,7 @@ class SlackIngress:
                 if route.get('enabled') is False:
                     return None
             from .ops.reply_modes import effective_mode
-            if event['type']=='message' and effective_mode(event['channel'],cfg.get('reply_modes_file',Path(self.bindings.path).parent/'reply-modes-v2.json'))!='all':return None
+            if event['type']=='message' and event.get('channel_type') != 'im' and effective_mode(event['channel'],cfg.get('reply_modes_file',Path(self.bindings.path).parent/'reply-modes-v2.json'))!='all':return None
             if cfg.get('allowed_user_ids') and event['user'] not in cfg['allowed_user_ids']:
                 if cfg.get('public_channel_members_enabled') is not True:return None
                 if not await asyncio.to_thread(public_member,self.web,event):return None
@@ -89,13 +89,24 @@ class SlackIngress:
         parts=local_media(event)+tuple(Part('image' if f.get('mimetype','').startswith('image/') else 'audio' if f.get('mimetype','').startswith('audio/') else 'file',path=f['local_path'],name=f.get('name','')) for f in event.get('files',[]) if f.get('local_path'))
         text=str(event.get('text') or '')
         if self.bot_user_id:text=text.replace('<@'+self.bot_user_id+'>','').strip()
-        from .commands import parse,receive
+        from .commands import calibration, parse, receive
         command=parse(text);root=event.get('thread_ts') or str(ts)
         target=Target('slack',str(channel),root)
         source_context={**(source_context or {}),'scope':'thread','scope_thread':root,'is_top_level':not bool(event.get('thread_ts'))}
-        if command and command.name in ('m','model','interrupt','stop','goal','h','help','login'):
+        if command and command.name in ('m','model','interrupt','stop','goal','h','help','login','calibrate'):
             item=await receive(self,command,target=target,ts=str(ts),actor=event.get('user'),parts=parts,references=references,mode=mode,source_context=source_context)
+        elif event.get('thread_ts') and text and not parts and not references and not command:
+            from cortex.calibration.slack_flow import has_draft
+            if has_draft(self.store, target, event.get('user')):
+                context = IngressContext(source_key='slack:'+str(channel)+':'+str(ts), actor=event.get('user'),
+                    source_context=source_context, presenter='cortex_slack.commands:present')
+                item = await calibration(self, target, context, 'reply', text)
+                self.watch(item)
+                return item
+            item = None
         else:
+            item = None
+        if item is None and not (command and command.name in ('m','model','interrupt','stop','goal','h','help','login','calibrate')):
             context=IngressContext(source_key='slack:'+str(channel)+':'+str(ts),actor=event.get('user'),source_context=source_context or {})
             selected=None
             if not event.get('thread_ts'):

@@ -4,6 +4,8 @@
 
 [English](README.md) · [快速开始](docs/quickstart.zh.md) · [架构](docs/architecture.zh.md) · [中文文档目录](docs/README.zh.md) · [Agent 指南（英文）](llms.txt)
 
+[v0.2.0 更新内容](docs/release-notes-v0.2.0.md)
+
 Azimuthd 是可自托管的编码 Agent 控制面：从 **Slack**、**QQ（OneBot v11 / NapCat）**
 或**本地 CLI** 接入，把任务路由给 **DeepSeek Harness（DSH）** 或 **OpenAI Codex**。
 它用 SQLite 持久化 Inbox/Outbox 并记录交付回执，用 Policy Packs 配置执行策略，
@@ -13,7 +15,7 @@ Azimuthd 是可自托管的编码 Agent 控制面：从 **Slack**、**QQ（OneBo
 flowchart LR
     IM["本地 CLI / Slack / OneBot"] --> I["持久输入队列"]
     I --> C["Azimuthd 路由和提示组装"]
-    C --> H["Mock / DSH / Codex / AGY"]
+    C --> H["Mock / DSH / Codex / AGY / Claude Code"]
     H --> O["SQLite 交付队列和回执"]
     O --> IM
     D["DSH 终端薄插件"] -->|"azimuthctl 与 Task API"| C
@@ -24,7 +26,7 @@ flowchart LR
 在 Linux 上准备 Python 3.11+，进入可写目录：
 
 ```sh
-python -m pip install https://github.com/HyperCubies/azimuthd/releases/download/v0.1.0/azimuthd-0.1.0-py3-none-any.whl
+python -m pip install https://github.com/HyperCubies/azimuthd/releases/download/v0.2.0/azimuthd-0.2.0-py3-none-any.whl
 # 待发布到 PyPI 后亦可：python -m pip install azimuthd
 azimuthctl init --data-dir ./demo
 azimuthctl chat --config ./demo/config.json --once ping
@@ -46,7 +48,7 @@ azimuthctl chat --config ./demo/config.json --once ping
 
 ```text
 先读 https://raw.githubusercontent.com/HyperCubies/azimuthd/main/llms.txt。
-在新建虚拟环境里安装 GitHub Releases 的 v0.1.0 Python wheel。
+在新建虚拟环境里安装 GitHub Releases 的 v0.2.0 Python wheel。
 用全新的 ./demo 目录，按 llms.txt 跑离线 init、doctor 和 chat，展示回复和
 已确认的交付回执；如失败，请指出具体命令。未经我明确指定目标，不修改已有配置、
 不安装 DSH profile 插件、不连接真实 Slack / QQ 账号。
@@ -57,8 +59,8 @@ azimuthctl chat --config ./demo/config.json --once ping
 使用 Node >=24.9、DSH >=0.2.2-rc.5 且 <0.3.0，并选择常用 profile：
 
 ```sh
-# 从 GitHub Releases v0.1.0 下载 dsh-plugin-azimuthd-0.1.0.tgz 后安装：
-dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.1.0.tgz
+# 从 GitHub Releases v0.2.0 下载 dsh-plugin-azimuthd-0.2.0.tgz 后安装：
+dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.2.0.tgz
 # 待发布到 npm 后亦可：dsh plugin --profile tui add dsh-plugin-azimuthd
 ```
 
@@ -78,4 +80,4 @@ dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.1.0.tgz
 
 Apache-2.0，见 [LICENSE（英文原文）](LICENSE)。
 
-托管 IM 支持 DSH、OpenAI Codex 和 AGY；参见[自定义端点](docs/custom-providers.zh.md)与[语音转写](docs/voice.zh.md)。
+托管 IM 支持 DSH、OpenAI Codex、AGY 和 Claude Code；参见[自定义端点](docs/custom-providers.zh.md)与[语音转写](docs/voice.zh.md)。

@@ -27,10 +27,66 @@ TEMPLATES = {
 }
 
 
+PRESETS = {
+    "session-digest": (
+        "session",
+        "Summarize decisions, pitfalls and open tasks since the cursor in completed private sessions.",
+        "Use the selected session IDs and turn references to read only their incremental evidence "
+        "(for example with trace-view). Update a concise periodic note such as docs/session-digest.md.",
+    ),
+    "workspace-tidy": (
+        "git",
+        "Check changed documents, stale drafts and duplicate scripts in a Git workspace.",
+        "Check local links (cortex.dreaming.link_audit can help) and identify obsolete drafts or duplicate "
+        "tools. Use mtime as a clue, not a deletion rule. Propose archival after checking active references; "
+        "do not delete active files.",
+    ),
+    "preference-grooming": (
+        "session",
+        "Review recurring communication and work habits from completed private sessions.",
+        "Read the incremental session or pending buffer evidence. Propose merging repeated preferences "
+        "into concise hot cards with source and rationale in cold records. Preview a diff and preserve "
+        "rollback before any authorized write. Never change safety constraints or other users' profiles.",
+    ),
+    "group-memory": (
+        "group_history",
+        "Update member and topic notes from a configured group JSONL or SQLite history.",
+        "Use only this group's new messages. Keep facts, one-time events and inferences separate, correct "
+        "expired information, and cite the underlying messages. Do not merge people across groups.",
+    ),
+    "tool-reuse-harvest": (
+        "session",
+        "Optional: review repeated scratch scripts and improve reusable workspace tools.",
+        "Review incremental source evidence and inspect bin/. Prefer existing tools; only extract stable, "
+        "parameterizable operations into executable workspace tools with usage notes and a minimal check. "
+        "Respect the current announce_tool_reuse policy; keep internal paths out of silent replies.",
+    ),
+}
+TEMPLATES.update({key: (probe, f"{summary} {instruction}")
+                  for key, (probe, summary, instruction) in PRESETS.items()})
+STARTER = tuple(key for key in PRESETS if key != "tool-reuse-harvest")
+
+
+def preset_catalog():
+    return {
+        "starter": list(STARTER),
+        "presets": [{"id": key, "probe": probe, "summary": summary, "in_starter": key in STARTER}
+                    for key, (probe, summary, _) in PRESETS.items()],
+    }
+
+
+def preset_config(name, *, core_db, workspace, group_history):
+    keys = STARTER if name == "starter" else (name,)
+    paths = {"session": core_db, "git": workspace, "group_history": group_history}
+    return DreamConfig.model_validate({"jobs": [
+        {"id": key, "template": key, "path": paths[PRESETS[key][0]]} for key in keys
+    ]}).model_dump(mode="json", exclude_none=True)
+
+
 class DreamJobSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: JobId
-    template: Literal["preference", "project", "group_memory"]
+    template: str
     path: Path
     probe: Literal["buffer", "git", "session", "group_history"] | None = None
     table: Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")] | None = None
@@ -52,6 +108,8 @@ class DreamJobSpec(BaseModel):
 
     @model_validator(mode="after")
     def coherence(self):
+        if self.template not in TEMPLATES:
+            raise ValueError("unknown Dreaming template")
         if self.session_id and not self.core_db and self.probe_kind != "session":
             raise ValueError("session activity checks require core_db")
         if self.target is not None:

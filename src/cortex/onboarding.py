@@ -22,7 +22,7 @@ from .routes import validate_routes_payload
 
 API_URL = 'http://127.0.0.1:18184'
 PLATFORMS = ('mock', 'cli', 'slack', 'qq')
-HARNESSES = ('mock', 'dsh', 'codex', 'agy')
+HARNESSES = ('mock', 'dsh', 'codex', 'agy', 'claude')
 
 
 def _absolute(path):
@@ -68,7 +68,7 @@ def _url(url):
 
 def _selection(values):
     if not values:
-        return 'default'
+        return ['general']
     values = list(dict.fromkeys(values))
     if len(values) == 1 and values[0] in ('default', 'all', 'none'):
         return values[0]
@@ -78,10 +78,29 @@ def _selection(values):
     return values
 
 
+def _bundled_catalog():
+    from .plugins.registry import Registry
+
+    return Registry.scan().catalog([("local", "private")])
+
+
 def initialize(args):
+    from .plugins import projection
+    if args.dream_preset and not args.enable_dreaming:
+        raise ValueError('--dream-preset requires --enable-dreaming')
+
     data = _absolute(args.data_dir or os.environ.get('CORTEX_DATA_DIR') or './cortex-data')
     workspace = _absolute(args.workspace or data / 'workspace')
     path, routes = data / 'config.json', data / 'routes.json'
+    pref = data / 'profile-preferences.json'
+    from .preferences import profiles
+    saved = profiles.load(pref) if pref.exists() and not pref.is_symlink() else None
+    team = args.team_id or (saved or {}).get('team_id') or 'local'
+    owner = args.owner_user_id or (saved or {}).get('owner_user_id') or 'owner'
+    prefs_cfg = {'profile_preferences_file': str(pref), 'team_id': team, 'owner_user_id': owner}
+    snapshot = {'schema_version': 1, 'revision': 1, 'team_id': team, 'owner_user_id': owner,
+                'profiles': {}, 'global': [], 'tags': {}, 'channels': {}}
+    profiles.validate(snapshot)
     dream = data / 'dreaming.json' if args.enable_dreaming else None
     platforms = list(dict.fromkeys(args.platform or ['mock']))
     harness = args.harness or ('dsh' if args.dsh_executable else 'mock')
@@ -95,10 +114,12 @@ def initialize(args):
     config = {
         'data_dir': str(data), 'db': db, 'routes_path': str(routes), 'api_url': api,
         'preferred_harness': harness, 'harnesses': {harness: {}},
+        'bundled_plugin_projection': not args.no_bundled,
         # Compatibility with the existing Core service configuration.
         'state_dir': str(data), 'db_path': db, 'routes_file': str(routes),
         'api_base_url': api,
         'admin_token_file': str(data / 'admin.token'),
+        **prefs_cfg,
         'host': '127.0.0.1',
         'port': (parsed.port or 80) if parsed.scheme == 'http' and parsed.hostname == '127.0.0.1' else 18184,
     }
@@ -119,8 +140,13 @@ def initialize(args):
     validate_routes_payload(routing)
     files = {routes: routing, path: config}
     if dream:
-        # Enabling the subsystem does not schedule a job without an explicit source.
-        files = {dream: {'jobs': []}, **files}
+        from .dreaming.schema import preset_config
+        # References never include a runner or install a schedule.
+        jobs = preset_config(args.dream_preset, core_db=data / 'core.sqlite3',
+                             workspace=workspace, group_history=data / 'group-history.jsonl'
+                             ) if args.dream_preset else {'jobs': []}
+        files = {dream: jobs, **files}
+    catalog = None if args.no_bundled else _bundled_catalog()
     def preflight():
         if data.is_symlink() or (data.exists() and not data.is_dir()):
             raise ValueError('data directory must be a real directory')
@@ -133,6 +159,10 @@ def initialize(args):
                     if not args.force:
                         raise FileExistsError(f'{file} exists; use --force to replace generated files')
                     check_file(file, uid)
+        if pref.exists() or pref.is_symlink():
+            uid = require_service_user(data)
+            check_file(pref, uid)
+            profiles.load(pref, prefs_cfg)
         if workspace.exists() and not workspace.is_dir():
             raise ValueError('workspace must be a directory')
 
@@ -143,24 +173,41 @@ def initialize(args):
         with config_lock(path):
             preflight()
             workspace.mkdir(parents=True, exist_ok=True)
+            if catalog is not None:
+                dest = projection.directory(workspace)
+                if dest.exists():
+                    if not projection.verify(workspace, catalog):
+                        raise ValueError('existing plugin projection differs; use --no-bundled to preserve it, '
+                                         'or explicitly refresh it with azimuthctl plugins sync')
+                else:
+                    projection.sync(workspace, catalog)
             from .events.registration import ensure_credential
             ensure_credential(data / 'admin.token', require_service_user(data))
+            profiles.initialize(pref, snapshot, prefs_cfg)
+            pref.chmod(0o600)
             for file, content in files.items():
                 if file.exists():
                     file.chmod(0o600)
                 write_json(file, content)
                 file.chmod(0o600)
     opt = '--config ' + shlex.quote(str(path))
-    next_steps = [f'cortexctl doctor {opt}']
+    next_steps = [f'cortexctl doctor {opt}', f'Optional: azimuthctl calibrate {opt}']
+    if 'qq' in platforms:
+        next_steps.append(f'Configure the OneBot bridge and QQ routes, then run azimuth-qq-gateway {opt}')
+    if dream and not args.dream_preset:
+        example = shlex.quote(str(data / 'dreaming.example.json'))
+        next_steps.append(f'azimuthctl dream init --preset starter --output {example}'
+                          f' --workspace {shlex.quote(str(workspace))}')
+
     if set(platforms) & {'mock', 'cli'}:
         command = f'cortexctl chat {opt}'
-        next_steps.append(command + (' --harness mock' if harness not in ('mock', 'dsh') else '') + ' --once ping')
+        next_steps.append(command + (' --harness mock' if harness not in ('mock', 'dsh', 'claude') else '') + ' --once ping')
     return {
         'ok': True, 'dry_run': args.dry_run, 'data_dir': str(data), 'config_path': str(path),
-        'routes_path': str(routes), 'dreaming_config_path': str(dream) if dream else None,
+        'routes_path': str(routes), 'dreaming_config_path': str(dream) if dream else None, 'profile_preferences_file': str(pref),
         'workspace': str(workspace), 'preferred_harness': harness, 'dsh_executable': dsh,
         'platforms': platforms, 'policy_packs': policy, 'dreaming_enabled': bool(dream),
-        'created_files': [] if args.dry_run else [str(p) for p in files],
+        'created_files': [] if args.dry_run else [str(p) for p in (*files, *((pref,) if not saved else ()))],
         'next_steps': next_steps,
     }
 
@@ -211,7 +258,7 @@ def diagnose(args):
         add('api_health', 'fail', 'invalid API URL or health response')
 
     if cfg is None:
-        for id in ('config_permissions', 'routes_schema', 'harness_executable', 'policy_packs', 'dreaming_config'):
+        for id in ('config_permissions', 'routes_schema', 'harness_executable', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file'):
             unavailable(id)
     else:
         def permissions():
@@ -231,6 +278,15 @@ def diagnose(args):
 
         route_data = None
         check('config_permissions', permissions)
+        def preference_health():
+            from .preferences import profiles
+            if not cfg.get('profile_preferences_file'):
+                return 'not configured (optional for existing deployments)'
+            pref_path = _absolute(path.parent / cfg['profile_preferences_file'])
+            check_file(pref_path, require_service_user(data))
+            profiles.load(pref_path, cfg)
+            return 'profile schema, owner and team verified'
+        check('profile_preferences_file', preference_health)
         try:
             route_data = read_routes()
             add('routes_schema', 'pass', f'schema {route_data["schema_version"]}')
@@ -242,10 +298,14 @@ def diagnose(args):
             resolvers = {'dsh': resolve_dsh_executable, 'codex': resolve_codex_executable, 'agy': resolve_agy_executable}
             if preferred == 'mock':
                 return 'built-in mock harness'
-            if preferred not in resolvers:
+            if preferred == 'claude':
+                from cortex_harness.claude_config import claude_command, claude_config
+                command = claude_command(claude_config(cfg))
+            elif preferred not in resolvers:
                 raise ValueError(f'unsupported harness: {preferred}')
-            spec = (cfg.get('harnesses') or {}).get(preferred) or {}
-            command = spec.get('executable') or resolvers[preferred](cfg)
+            else:
+                spec = (cfg.get('harnesses') or {}).get(preferred) or {}
+                command = spec.get('executable') or resolvers[preferred](cfg)
             if not shutil.which(command):
                 raise ValueError(f'{preferred} executable is not on PATH or is not executable: {command}')
             return command
@@ -282,6 +342,20 @@ def diagnose(args):
         except (OSError, TypeError, ValueError):
             add('custom_provider_transport', 'warn', 'Could not inspect a custom provider definition')
 
+        if preferred == 'claude':
+            def claude_auth():
+                from cortex_harness.claude_config import (
+                    claude_config, claude_environment, claude_keys, require_claude_auth,
+                )
+                options = claude_config(cfg)
+                env = claude_environment(options)
+                if claude_keys(env):
+                    route = 'custom Anthropic-compatible endpoint' if env.get('ANTHROPIC_BASE_URL') else 'Anthropic endpoint'
+                    return f'{route}: credential source configured (no live API call)'
+                require_claude_auth(options, env)
+                return 'Claude CLI reports a local login (no live API call)'
+
+            check('claude_auth', claude_auth)
         if route_data is None:
             add('policy_packs', 'warn', 'requires a valid routes file')
         else:
@@ -300,6 +374,17 @@ def diagnose(args):
                 return 'route policy selections resolve to bundled packs'
 
             check('policy_packs', packs)
+        if cfg.get('bundled_plugin_projection'):
+            from .plugins.projection import verify
+
+            def plugins():
+                workspace = (route_data or {}).get('defaults', {}).get('workspace')
+                if not workspace or not verify(path.parent / workspace, _bundled_catalog()):
+                    raise ValueError('bundled plugin projection missing or different; check workspace plugin cards')
+                return 'bundled plugin index and cards verified'
+            check('plugin_projection', plugins)
+        else:
+            add('plugin_projection', 'pass', 'not managed by init')
         if dream:
             from .dreaming.schema import DreamConfig
             check('dreaming_config', lambda: f'{len(DreamConfig.load(dream).jobs)} configured jobs')
@@ -307,7 +392,7 @@ def diagnose(args):
             add('dreaming_config', 'pass', 'not configured (optional)')
 
     order = ('python_version', 'config_file', 'config_permissions', 'routes_schema', 'harness_executable',
-             'dsh_credentials', 'custom_provider_transport', 'api_health', 'policy_packs', 'dreaming_config')
+             'dsh_credentials', 'custom_provider_transport', 'claude_auth', 'api_health', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file')
     checks.sort(key=lambda c: order.index(c['id']))
     return dict(ok=all(c['status'] != 'fail' for c in checks), version=__version__,
                 config_path=str(path), data_dir=str(data) if data else None, api_url=api,
@@ -322,7 +407,12 @@ def register(sub):
     init.add_argument('--harness', choices=HARNESSES)
     init.add_argument('--dsh-executable')
     init.add_argument('--policy-pack', action='append')
+    from .dreaming.schema import PRESETS
+    init.add_argument('--team-id', help='Identity of the profile registry workspace (default: local)')
+    init.add_argument('--owner-user-id', help='Owner identity for the profile registry (default: owner)')
     init.add_argument('--enable-dreaming', action='store_true')
+    init.add_argument('--dream-preset', choices=('starter', *PRESETS))
+    init.add_argument('--no-bundled', action='store_true', help='do not project the official local CLI tools')
     init.add_argument('--api-url', default=API_URL)
     init.add_argument('--dry-run', action='store_true')
     init.add_argument('--force', action='store_true')
@@ -337,3 +427,5 @@ def register(sub):
 
     from .voice.cli import register as register_voice
     register_voice(sub)
+    from .calibration.cli import register as register_calibrate
+    register_calibrate(sub)

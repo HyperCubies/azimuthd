@@ -22,6 +22,13 @@ _SUMMARIES = {
 }
 
 
+_LEGACY_DEFAULTS = tuple(_SUMMARIES)
+_SUMMARIES.update({
+    "general": "Evidence, judgment and usable delivery for any kind of work.",
+    "developer": "Software and experimental work practices, explicitly enabled.",
+})
+
+
 def list_policy_packs():
     packs = []
     for key, summary in _SUMMARIES.items():
@@ -31,7 +38,7 @@ def list_policy_packs():
                 key,
                 key.replace("-", " ").title(),
                 summary,
-                True,
+                key in _LEGACY_DEFAULTS,
                 "controller_stable",
                 content,
             )
@@ -50,7 +57,7 @@ def _ids(values):
 
 def resolve_policy_packs(config):
     """Return ordered IDs. The default set is opt-in; explicit selections win."""
-    defaults = list(_SUMMARIES)
+    defaults = list(_LEGACY_DEFAULTS)
     if "policy_packs" not in config:
         return (
             ["engineering-playbook"]
@@ -61,7 +68,7 @@ def resolve_policy_packs(config):
     if value == "default":
         return defaults
     if value == "all":
-        return list(_SUMMARIES)
+        return defaults
     if value == "none":
         return []
     if isinstance(value, dict):
@@ -94,6 +101,8 @@ _ANCHORS = {
     "epistemic-probing": ("verify the path and resolve consequential forks", "核实路径，澄清关键分歧"),
     "constraint-hierarchy": ("separate invariants from adjustable choices", "区分硬约束与可调选择"),
     "engineering-playbook": ("follow generic engineering standards", "沿用通用工程规范"),
+    "general": ("check evidence, respect scope, verify the usable result", "核实事实、守住范围、验证可用结果"),
+    "developer": ("check software and experimental work against real behavior", "用真实行为验证研发工作"),
 }
 
 

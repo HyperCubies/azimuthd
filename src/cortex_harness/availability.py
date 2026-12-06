@@ -503,7 +503,7 @@ def _write_agy_prompt_parts(work: Path, raw_prompt: bytes, *,
 async def run_agy_structured(prompt, *, system_prompt='', schema=None,
                              model=AGY_FAST_MODEL,
                              executable=DEFAULT_EXECUTABLES['agy'],
-                             cwd=None, timeout=90, images=(), env=None, temp_root=None):
+                             cwd=None, timeout=90, images=(), env=None, temp_root=None, no_tools=False):
     """Run a single-shot read-only, tool-denied structured JSON call via native AGY.
 
     Always executes in a clean isolated temporary directory outside any workspace
@@ -516,6 +516,8 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
     work = Path(temp_dir.name)
     try:
         raw_prompt = prompt.encode('utf-8')
+        if no_tools and (images or len(raw_prompt) > AGY_INLINE_PROMPT_BYTES):
+            raise ValueError('AGY text-only input exceeds its inline transport limit')
         if len(raw_prompt) > AGY_INLINE_PROMPT_BYTES:
             part_paths = _write_agy_prompt_parts(work, raw_prompt)
             no_tool_guard = (
@@ -556,6 +558,11 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
             parts.append(prompt)
         full_prompt = '\n\n'.join(parts)
         deny = ['command(*)', 'edit(*)', 'write(*)', 'web_fetch(*)', 'web_search(*)']
+        if no_tools:
+            deny.extend(f'{action}(*)' for action in (
+                'read_file', 'write_file', 'read_url', 'execute_url', 'download_url',
+                'unsandboxed', 'mcp',
+            ))
         if images:
             img_dir = work / 'images'
             img_dir.mkdir(exist_ok=True, mode=0o700)
@@ -569,6 +576,17 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
         settings = json.dumps({'permissions': {'deny': deny}})
         cmd = [str(executable), '--model', str(model), '--input-format', 'text',
                '--output-format', 'json', '--disable-slash-commands', '--settings', settings]
+        if no_tools:
+            agent = work / '.agents/agents/calibration.md'
+            agent.parent.mkdir(parents=True)
+            agent.write_text(
+                '---\nname: calibration\ndescription: Text-only preference calibration\n'
+                'tools: []\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: off\n'
+                'mcpServers: []\nskills: []\nplugins: []\n---\n'
+                'Answer with one JSON object. Do not use tools.\n',
+                encoding='utf-8',
+            )
+            cmd += ['--sandbox', '--agent', 'calibration']
         if schema is not None:
             cmd.extend(['--json-schema', json.dumps(schema, ensure_ascii=False)])
         proc_env = {k: v for k, v in (env or os.environ).items()
@@ -928,12 +946,15 @@ async def run_codex_ephemeral_json(
     rpc_timeout_cap: float = 45.0,
     unexpected_tool_error: str = 'unexpected_ephemeral_tool_call',
     dynamic_reader=None,
+    config_overrides=None,
 ):
     """Run one ephemeral read-only Codex JSON turn with unified fence stripping and error mapping."""
     from cortex.contracts import CortexError
     from cortex_harness.app_server import AsyncJsonlAppServer, decline_server_request
 
     cmd = codex_isolated_command(codex_executable, native_state)
+    for key, value in (config_overrides or {}).items():
+        cmd.extend(['-c', f'{key}={json.dumps(value)}'])
     work_cwd = Path(cwd)
     thread = turn_id = None
     reader_spec, read_input = dynamic_reader if dynamic_reader else (None, None)

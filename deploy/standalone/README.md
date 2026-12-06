@@ -56,3 +56,11 @@ the Python entry point group `cortex.platforms`. Core services activate hooks
 only when needed. `RouteTable.session_policy(platform, channel)` checks the
 route, the platform's defaults, then global defaults. An explicit empty list
 is not treated as a missing setting.
+
+### Optional Dreaming schedule
+
+The `dreaming.cron.example` and `dreaming-preview.{service,timer}.example`
+files show how to schedule a local **dry run**. Edit paths before installing
+anything. Nothing in onboarding copies or enables these files. Real runs
+also require a configured job and an authorized runner/Task API lease; do not
+write a task token into a cron table or unit.

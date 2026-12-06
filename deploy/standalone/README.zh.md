@@ -26,3 +26,10 @@ Slack 和 QQ 沿用现有频道／群组配置结构。本地平台也使用同�
 ```
 
 适配器可直接注册 `PlatformAdapter` 对象，也可通过 Python 入口点组 `cortex.platforms` 暴露。Core 按需启用平台扩展；`RouteTable.session_policy(platform, channel)` 按路由、平台、全局的顺序查找策略。显式空列表不等于未设置。
+
+### 可选 Dreaming 定时示例
+
+`dreaming.cron.example` 和 `dreaming-preview.{service,timer}.example` 仅展示
+本地定时**干跑**。安装前需改成实际路径；初始化不会复制或启用它们。
+真实派发需要配置任务并满足执行器授权（Task API 还需有效租约），不要在
+cron 或 unit 中写入 task token。

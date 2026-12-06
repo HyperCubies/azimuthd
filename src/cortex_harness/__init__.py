@@ -24,7 +24,8 @@ def _uses_scoped_history(session):
 def default_factories():
     import importlib
     return {name: getattr(importlib.import_module('.' + name, __name__), symbol)
-            for name, symbol in {'codex': 'CodexHarness', 'agy': 'AgyHarness', 'dsh': 'DshHarness'}.items()}
+            for name, symbol in {'codex': 'CodexHarness', 'agy': 'AgyHarness', 'dsh': 'DshHarness',
+                                 'claude': 'ClaudeHarness'}.items()}
 
 
 
@@ -697,4 +698,4 @@ def create_harness(session, **kwargs):
     return FallbackHarness(session, **kwargs)
 
 
-__all__ = ['create_harness', 'FallbackHarness', 'CodexHarness', 'AgyHarness', 'DshHarness']
+__all__ = ['create_harness', 'FallbackHarness', 'CodexHarness', 'AgyHarness', 'DshHarness', 'ClaudeHarness']

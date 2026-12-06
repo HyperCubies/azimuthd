@@ -5,7 +5,14 @@
 `interrupt(turn_id)`, then `close()` when retiring the worker. The runtime must
 keep the interrupt decision authoritative if native completion races it.
 
+Claude Code is an opt-in Linux harness (`claude`). See the
+[setup and permission modes](../../docs/claude-code-harness.md).
+
 Native input-consumption evidence is separate from submission:
+
+- Claude Code starts one headless stream per Core turn, retaining native history
+  with `--resume`. Provider output or a successful result acknowledges the
+  submitted input; initialization alone does not.
 
 - Codex v2 `clientUserMessageId` maps to native user-message `clientId` items,
   including terminal items; start/steer RPC success is not consumption.

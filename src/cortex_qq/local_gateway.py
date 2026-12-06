@@ -1,0 +1,762 @@
+"""Optional BYO OneBot v11 gateway. No Core / hosted gateway startup changes."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+import hmac
+import inspect
+import ipaddress
+import json
+import logging
+from pathlib import Path
+import re
+import secrets
+import time
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import JSONResponse, Response
+import httpx
+import uvicorn
+import websockets
+
+from .endpoints import onebot_http_url, onebot_ws_url
+from .local_gateway_media import GatewayError, Media, http_url, image_type, limited, origin, voice_wav
+from .local_gateway_store import Inbox
+from .onebot_ws import OneBotWsIngress, parse_onebot_parts
+
+log = logging.getLogger(__name__)
+MEDIA_LIMIT = 16 * 1024 * 1024
+MEDIA_TIMEOUT = 15
+JSON_LIMIT = 1024 * 1024
+MEDIA_PARTS = {"image", "image_url", "qq_record", "voice", "attachment"}
+CQ_CODE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)((?:,[^\]\r\n]*)?)\]")
+
+
+def identifier(value, *, signed=False):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise GatewayError(422, "invalid_id")
+    text = str(value)
+    if not re.fullmatch(r"-?[0-9]{1,19}" if signed else r"[0-9]{1,19}", text):
+        raise GatewayError(422, "invalid_id")
+    number = int(text)
+    if number == 0 or not -(2**63) <= number < 2**63:
+        raise GatewayError(422, "invalid_id")
+    return str(number)
+
+
+def normalize_chat(raw):
+    if isinstance(raw, str) and raw.startswith("private:"):
+        return "private:" + identifier(raw.removeprefix("private:"))
+    return identifier(raw)
+
+
+def message_id(raw, *, archive=False):
+    if archive and isinstance(raw, str) and raw.startswith("qq-notice:"):
+        return string(raw)
+    return identifier(raw, signed=True)
+
+
+def normalize_message(event):
+    raw = event.get("message")
+    if not isinstance(raw, str):
+        return event
+
+    def decode(value):
+        return value.replace("&#91;", "[").replace("&#93;", "]").replace("&amp;", "&")
+
+    segments, end = [], 0
+    for match in CQ_CODE.finditer(raw):
+        if match.start() > end:
+            segments.append({"type": "text", "data": {"text": decode(raw[end:match.start()])}})
+        data = {}
+        for item in match[2].split(",")[1:]:
+            key, sep, value = item.partition("=")
+            if sep:
+                data[key] = decode(value.replace("&#44;", ","))
+        segments.append({"type": match[1], "data": data})
+        end = match.end()
+    if end < len(raw):
+        segments.append({"type": "text", "data": {"text": decode(raw[end:])}})
+    return {**event, "message": segments}
+
+
+def string(raw):
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 256:
+        raise GatewayError(422, "invalid_string")
+    return raw
+
+
+def list_of_strings(raw):
+    if not isinstance(raw, list) or any(not isinstance(v, str) for v in raw):
+        raise GatewayError(422, "invalid_list")
+    return sorted(set(raw))
+
+
+def auth(token):
+    return {"Authorization": "Bearer " + token} if token else {}
+
+
+def loopback(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def object_file(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} must contain a JSON object")
+    return data
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path
+    onebot_http: str
+    onebot_ws: str
+    onebot_token: str = field(default="", repr=False)
+    gateway_token: str = field(default="", repr=False)
+    host: str = "127.0.0.1"
+    port: int = 9088
+    base_url: str = "http://127.0.0.1:9088"
+    bot_user_id: str = ""
+    groups: dict = field(default_factory=dict)
+    private_users: frozenset = frozenset()
+    media_roots: tuple = ()
+    media_origins: frozenset = frozenset()
+    media_limit: int = MEDIA_LIMIT
+    media_timeout: float = MEDIA_TIMEOUT
+
+    @classmethod
+    def load(cls, file):
+        file = file.absolute()
+
+        def path(value):
+            return file.parent / Path(value).expanduser()
+
+        root = object_file(file)
+        qq = root.get("providers", {}).get("qq", {})
+        settings = qq.get("local_gateway", {})
+        data = path(root.get("data_dir") or root.get("state_dir") or ".")
+        routes_file = path(root.get("routes_file") or root.get("routes_path") or data / "routes.json")
+        routes = object_file(routes_file) if routes_file.exists() else {}
+        groups = routes.get("platforms", {}).get("qq", routes.get("qq", {})).get("groups", {})
+        groups = {identifier(k): {
+            "archive_only": v.get("archive_only") is True,
+            **({"archive_expected_self_id": identifier(v.get("archive_expected_self_id"))}
+               if v.get("archive_only") is True else {}),
+        } for k, v in groups.items() if v.get("enabled", True) or v.get("archive_only") is True}
+
+        def token_at(value):
+            if not value:
+                return ""
+            token = path(value).read_text(encoding="utf-8").strip()
+            if not token or any(not 33 <= ord(c) <= 126 for c in token):
+                raise ValueError("invalid token file contents")
+            return token
+
+        host = settings.get("host", "127.0.0.1")
+        port = settings.get("port", 9088)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("Gateway port must be an integer from 1 to 65535")
+        host = str(ipaddress.ip_address(host))
+        gateway_token = token_at(settings.get("token_file"))
+        if not loopback(host) and not gateway_token:
+            raise ValueError("non-loopback Gateway binds require local_gateway.token_file")
+        if not loopback(host) and not qq.get("base_url"):
+            raise ValueError("set providers.qq.base_url to the client-facing URL for a non-loopback bind")
+        display_host = f"[{host}]" if ":" in host else host
+        base = http_url(qq.get("base_url") or f"http://{display_host}:{port}", base=True)
+        if base.path != "/":
+            raise ValueError("the client-facing Gateway base URL must not include a path")
+        onebot_http = http_url(settings.get("onebot_http_url") or qq.get("napcat_base_url") or onebot_http_url(), base=True)
+        ws = settings.get("onebot_ws_url") or qq.get("onebot_ws_url") or onebot_ws_url()
+        parsed_ws = urlsplit(ws)
+        if (parsed_ws.scheme not in {"ws", "wss"} or not parsed_ws.hostname
+                or parsed_ws.username is not None or parsed_ws.query or parsed_ws.fragment
+                or "\\" in ws or any(ord(c) <= 32 for c in ws)):
+            raise ValueError("use a ws(s) URL without credentials, query or fragment")
+        _ = parsed_ws.port
+        roots = tuple(path(v).resolve(strict=True) for v in settings.get("media_roots", []))
+        if any(not p.is_dir() or p == Path("/") for p in roots):
+            raise ValueError("media_roots must be dedicated directories, not the filesystem root")
+        origins = set()
+        for value in settings.get("media_origins", []):
+            url = http_url(value, base=True)
+            if url.path != "/":
+                raise ValueError("media_origins accepts scheme://host[:port], not a path")
+            origins.add(origin(url))
+        return cls(
+            data_dir=path(settings.get("data_dir") or data / "qq-gateway"),
+            onebot_http=str(onebot_http).rstrip("/"), onebot_ws=ws,
+            onebot_token=token_at(settings.get("onebot_token_file") or qq.get("onebot_token_file")),
+            gateway_token=gateway_token, host=host, port=port, base_url=str(base).rstrip("/"),
+            groups=groups, bot_user_id=str(qq.get("bot_user_id") or qq.get("bot_qq_id") or ""),
+            private_users=frozenset(identifier(v) for v in settings.get("private_users", [])),
+            media_roots=roots, media_origins=frozenset(origins),
+        )
+
+
+class OneBot:
+    ACTIONS = {"get_group_list", "send_group_msg", "get_msg", "get_record",
+               "get_image", "get_group_member_info", "get_forward_msg"}
+
+    def __init__(self, client, settings):
+        self.client, self.settings = client, settings
+
+    async def call(self, action, params=None, *, limit=JSON_LIMIT):
+        if action not in self.ACTIONS:
+            raise ValueError("not a supported OneBot action")
+        try:
+            async with asyncio.timeout(self.settings.media_timeout):
+                async with self.client.stream(
+                    "POST", f"{self.settings.onebot_http}/{action}", json=params or {},
+                    headers={**auth(self.settings.onebot_token), "Accept-Encoding": "identity"},
+                ) as response:
+                    if response.status_code in {401, 403}:
+                        raise GatewayError(502, "onebot_auth_failed")
+                    if response.status_code != 200:
+                        raise GatewayError(502, "onebot_http_failed")
+                    payload = json.loads(await limited(response, limit))
+        except (httpx.TimeoutException, TimeoutError) as exc:
+            raise GatewayError(504, "onebot_timeout") from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise GatewayError(502, "onebot_response_invalid") from exc
+        if not isinstance(payload, dict):
+            raise GatewayError(502, "onebot_response_invalid")
+        if payload.get("status") == "failed" and type(payload.get("retcode")) is int and payload["retcode"]:
+            raise GatewayError(502, "onebot_rejected")
+        if payload.get("status") != "ok" or payload.get("retcode") != 0:
+            raise GatewayError(502, "onebot_response_invalid")
+        return payload.get("data")
+
+
+class Source(OneBotWsIngress):
+    """Reuse the listener's parsing, ordered retries and WS reconnect lifecycle."""
+    keep_image_file = True
+
+    def __init__(self, settings, client, onebot):
+        self.settings, self.onebot = settings, onebot
+        super().__init__(
+            ws_url=settings.onebot_ws, qqbot_url=settings.base_url, napcat_url=settings.onebot_http,
+            access_token=settings.onebot_token, onebot_implementation="onebot",
+            bot_user_ids={settings.bot_user_id} if settings.bot_user_id else None,
+            http_client=client, connect_fn=self._connect,
+        )
+        self.archive_groups = {
+            int(key): value for key, value in settings.groups.items() if value.get("archive_only")
+        }
+
+    @staticmethod
+    def _connect(*args, **kwargs):
+        if "proxy" in inspect.signature(websockets.connect).parameters:
+            kwargs["proxy"] = None
+        return websockets.connect(*args, **kwargs)
+
+    async def _napcat_post(self, action, payload):
+        return await self.onebot.call(action, payload)
+
+    async def _enrich_native_text_parts(self, parts, message_id):
+        # Standard OneBot provides binary get_record, not bridge-specific ASR.
+        return parts
+
+    async def _get_group_member_role(self, *, role_hint, group_id, sender_id):
+        if role_hint or group_id is None or sender_id is None:
+            return role_hint
+        try:
+            data = await self.onebot.call("get_group_member_info", {"group_id": group_id, "user_id": sender_id})
+            return data.get("role", "") if isinstance(data, dict) else ""
+        except GatewayError:
+            return ""
+
+    async def handle_event(self, event):
+        if not isinstance(event, dict) or (
+            self.settings.bot_user_id and event.get("self_id") is not None
+            and str(event["self_id"]) != self.settings.bot_user_id
+        ):
+            return
+        if event.get("post_type") in {"message", "message_sent"}:
+            try:
+                if event.get("message_type") == "group" and identifier(event.get("group_id")) not in self.settings.groups:
+                    return
+                message_id(event.get("message_id"))
+            except GatewayError:
+                return
+        await super().handle_event(normalize_message(event))
+
+
+def public_row(row):
+    if row is None:
+        return None
+    # URLs/file locators from the bridge are private inputs to the media proxy.
+    # A client must not fall back to downloading these values directly.
+    metadata = dict(row["metadata"])
+    if "parts" in metadata:
+        metadata["parts"] = [
+            {k: v for k, v in part.items()
+             if k not in {"url", "image_url", "file_id", "record_locator", "local_audio",
+                          "local_path", "path", "file", "qq_image"}}
+            if part.get("type") in MEDIA_PARTS else part for part in metadata["parts"]
+        ]
+    content = row["content"]
+    if isinstance(content, list):
+        content = [{k: v for k, v in part.items() if k in {"type", "text"}}
+                   for part in content if isinstance(part, dict)]
+        for part in content:
+            if part.get("type") in MEDIA_PARTS:
+                part.update(type="text", text="[图片]" if part.get("type") in {"image", "image_url"} else "[附件]")
+    return {**row, "metadata": metadata, "content": content}
+
+
+async def body(request, limit=JSON_LIMIT):
+    data = bytearray()
+    try:
+        async with asyncio.timeout(15):
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > limit:
+                    raise GatewayError(413, "request_too_large")
+                data.extend(chunk)
+    except TimeoutError as exc:
+        raise GatewayError(408, "request_timeout") from exc
+    try:
+        result = json.loads(data)
+    except (ValueError, UnicodeError) as exc:
+        raise GatewayError(400, "invalid_json") from exc
+    if not isinstance(result, dict):
+        raise GatewayError(422, "invalid_request")
+    return result
+
+
+def row_for(input_row, *, archive=False):
+    meta = input_row.get("metadata", {})
+    if (not isinstance(meta, dict) or not isinstance(meta.get("parts", []), list)
+            or any(not isinstance(p, dict) for p in meta.get("parts", []))
+            or not isinstance(meta.get("at_list", []), list)):
+        raise GatewayError(422, "invalid_metadata")
+    when = input_row.get("timestamp", time.time())
+    if type(when) not in {int, float} or not 0 < when < float("inf"):
+        raise GatewayError(422, "invalid_timestamp")
+    content = input_row.get("content", "")
+    if not isinstance(content, (str, list)):
+        raise GatewayError(422, "invalid_content")
+    chat = normalize_chat(input_row.get("chat_id"))
+    return {
+        "chat_id": chat, "message_id": message_id(input_row.get("message_id"), archive=archive),
+        "sender_id": str(input_row.get("sender_id") or ""), "sender_name": str(input_row.get("sender_name") or ""),
+        "timestamp": when, "content": content, "metadata": meta,
+        "message_type": input_row.get("message_type") or ("private" if chat.startswith("private:") else "group"),
+    }
+
+
+def media_part(row, index, kind):
+    parts = [p for p in row["metadata"].get("parts", []) if p.get("type") in MEDIA_PARTS]
+    if not 1 <= index <= len(parts):
+        raise GatewayError(404, "media_not_found")
+    part = parts[index - 1]
+    kinds = {"record": {"qq_record", "voice"}, "image": {"image", "image_url"}}
+    if part.get("type") not in kinds[kind]:
+        raise GatewayError(404, "media_not_found")
+    return part
+
+
+async def materialize(onebot, media, row, index, kind):
+    part = media_part(row, index, kind)
+    name = part.get("record_locator" if kind == "record" else "file_id")
+    if not name and not part.get("url"):
+        raw = await onebot.call("get_msg", {"message_id": int(row["message_id"])})
+        if (not isinstance(raw, dict) or str(raw.get("message_id")) != row["message_id"]
+                or str(raw.get("group_id", row["chat_id"])) != row["chat_id"]
+                or raw.get("message_type") != "group"):
+            raise GatewayError(404, "message_not_found")
+        parsed, _, _ = parse_onebot_parts(normalize_message(raw), keep_image_file=True)
+        part = media_part({"metadata": {"parts": parsed}}, index, kind)
+        name = part.get("record_locator" if kind == "record" else "file_id")
+    # Only standard opaque basenames go to an action. Never pass paths/URLs
+    # through to a bridge action that might apply its own unsafe resolution.
+    if isinstance(name, str) and re.fullmatch(r"[\w.{}() -]{1,255}", name) and name not in {".", ".."}:
+        try:
+            data = await onebot.call(
+                "get_record" if kind == "record" else "get_image",
+                {"file": name, **({"out_format": "wav"} if kind == "record" else {})},
+            )
+        except GatewayError as exc:
+            if exc.code != "onebot_rejected" or not part.get("url"):
+                raise
+        else:
+            source = (data.get("url") or data.get("file")) if isinstance(data, dict) else None
+            if isinstance(source, str) and source:
+                try:
+                    return await media.read(source)
+                except GatewayError as exc:
+                    if exc.code not in {"media_path_not_allowed", "media_path_not_found"} or not part.get("url"):
+                        raise
+    source = part.get("url") or name
+    if not isinstance(source, str) or not source:
+        raise GatewayError(404, "media_not_found")
+    return await media.read(source)
+
+
+async def segments(raw, media):
+    if isinstance(raw, str):
+        raw = [{"type": "text", "text": raw}]
+    if not isinstance(raw, list) or not raw:
+        raise GatewayError(422, "invalid_message")
+    result, total_bytes = [], 0
+    for part in raw:
+        if not isinstance(part, dict):
+            raise GatewayError(422, "invalid_segment")
+        kind = part.get("type")
+        data = part.get("data") if isinstance(part.get("data"), dict) else part
+        if kind == "text" and isinstance(data.get("text"), str):
+            payload = {"text": data["text"]}
+        elif kind == "at":
+            payload = {"qq": identifier(data.get("qq") or data.get("user_id"))}
+        elif kind == "reply":
+            payload = {"id": identifier(data.get("id") or data.get("message_id"), signed=True)}
+        elif kind in {"face", "qq_face"}:
+            kind = "face"
+            face = str(data.get("id", ""))
+            if not re.fullmatch(r"[0-9]{1,9}", face):
+                raise GatewayError(422, "invalid_face_id")
+            payload = {"id": face}
+        elif kind in {"image", "image_url", "image_base64", "record", "voice", "record_base64"}:
+            if kind.endswith("_base64"):
+                value = "base64://" + string_base64(part.get("data"))
+            else:
+                value = data.get("file") or data.get("url")
+                if not value and isinstance(data.get("image_url"), dict):
+                    value = data["image_url"].get("url")
+            if not isinstance(value, str) or not value:
+                raise GatewayError(422, "invalid_media")
+            if value.startswith("base64://"):
+                try:
+                    binary = base64.b64decode(value.removeprefix("base64://"), validate=True)
+                except ValueError as exc:
+                    raise GatewayError(422, "invalid_base64") from exc
+            else:
+                binary = await media.read(value)
+            total_bytes += len(binary)
+            if total_bytes > media.limit:
+                raise GatewayError(413, "media_too_large")
+            kind = "image" if kind.startswith("image") else "record"
+            payload = {"file": "base64://" + base64.b64encode(binary).decode("ascii")}
+        else:
+            raise GatewayError(422, "unsupported_segment")
+        result.append({"type": kind, "data": payload})
+    return result
+
+
+def string_base64(value):
+    if not isinstance(value, str) or not value:
+        raise GatewayError(422, "invalid_base64")
+    return value
+
+
+def create_app(settings: Settings):
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.inbox = await asyncio.to_thread(Inbox, settings.data_dir)
+        app.state.updated = asyncio.Event()
+        app.state.group_lock = asyncio.Lock()
+        app.state.group_refresh = float("-inf")
+        async with (
+            httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=settings.media_timeout) as upstream,
+            httpx.AsyncClient(trust_env=False, follow_redirects=False,
+                              limits=httpx.Limits(max_keepalive_connections=0)) as downloads,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=settings.base_url,
+                headers=auth(settings.gateway_token),
+            ) as internal,
+        ):
+            app.state.onebot = OneBot(upstream, settings)
+            app.state.media = Media(downloads, settings.media_roots, settings.media_origins,
+                                    settings.media_limit, settings.media_timeout)
+            app.state.source = Source(settings, internal, app.state.onebot)
+            stop = asyncio.Event()
+            source_task = asyncio.create_task(app.state.source.run(stop), name="local-onebot-source")
+            try:
+                yield
+            finally:
+                stop.set()
+                await source_task
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    # Image resolver callers accept a URL only. Use a short-lived, per-media
+    # capability so they never have to put the Gateway/OneBot token in that URL.
+    capability_key = secrets.token_bytes(32)
+
+    def signature(chat, mid, index, expires):
+        return hmac.digest(capability_key, f"{chat}:{mid}:{index}:{expires}".encode(), "sha256").hex()
+
+    client_host = http_url(settings.base_url).host
+    accepted_hosts = {client_host, settings.host}
+    if loopback(settings.host):
+        accepted_hosts.update({"localhost", "127.0.0.1", "::1"})
+
+    @app.middleware("http")
+    async def protect(request, call_next):
+        try:
+            hostname = urlsplit("//" + request.headers.get("host", "")).hostname
+        except ValueError:
+            hostname = None
+        if hostname not in accepted_hosts:
+            return JSONResponse({"detail": "invalid_host"}, status_code=400)
+        if request.method == "POST" and request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
+            return JSONResponse({"detail": "json_required"}, status_code=415)
+        if request.url.path != "/health" and not (
+            request.method == "GET" and request.url.path == "/api/controller-bridge/image"
+        ):
+            received = request.headers.get("authorization", "").encode("latin-1")
+            if settings.gateway_token and not secrets.compare_digest(received, auth(settings.gateway_token)["Authorization"].encode()):
+                return JSONResponse({"detail": "gateway_unauthorized"}, status_code=401,
+                                    headers={"WWW-Authenticate": "Bearer"})
+        return await call_next(request)
+
+    @app.exception_handler(GatewayError)
+    async def gateway_error(_request, exc):
+        return JSONResponse({"detail": exc.code}, status_code=exc.status)
+
+    @app.exception_handler(KeyError)
+    async def unknown_consumer(_request, _exc):
+        return JSONResponse({"detail": "consumer_not_found"}, status_code=404)
+
+    @app.get("/health")
+    async def health():
+        source = app.state.source
+        return {"status": "ok", "onebot_ws_connected": source.connected,
+                "recording_degraded": bool(source._recording_failures)}
+
+    @app.get("/api/groups")
+    async def groups():
+        async with app.state.group_lock:
+            if time.monotonic() - app.state.group_refresh >= 30:
+                try:
+                    rows = await app.state.onebot.call("get_group_list")
+                    if not isinstance(rows, list):
+                        raise GatewayError(502, "onebot_group_list_invalid")
+                    discovery = {
+                        identifier(r.get("group_id")): {"group_name": str(r.get("group_name", "")),
+                                                       "member_count": r.get("member_count")}
+                        for r in rows if isinstance(r, dict)
+                    }
+                    await asyncio.to_thread(app.state.inbox.groups, discovery)
+                except GatewayError:
+                    # Do not replace good cached membership with an outage.
+                    pass
+                app.state.group_refresh = time.monotonic()
+        saved = await asyncio.to_thread(app.state.inbox.groups)
+        return {"status": "ok", "groups": {
+            gid: {**saved.get(gid, {}), "controller_owned": gid in settings.groups,
+                  "archive_only": settings.groups.get(gid, {}).get("archive_only", False)}
+            for gid in sorted(saved.keys() | settings.groups.keys())
+        }}
+
+    @app.get("/api/inbound/channels")
+    async def channels():
+        return {"channels": [*sorted(settings.groups), *[f"private:{user}" for user in sorted(settings.private_users)]]}
+
+    async def record(request, archive):
+        row = row_for(await body(request), archive=archive)
+        status = await asyncio.to_thread(app.state.inbox.record, row, archive=archive)
+        if status == "recorded" and not archive:
+            app.state.updated.set()
+            app.state.updated = asyncio.Event()
+        return {"status": status, "archive_only": archive}
+
+    @app.post("/api/inbound/record")
+    async def record_live(request: Request):
+        return await record(request, False)
+
+    @app.post("/api/inbound/archive")
+    async def record_archive(request: Request):
+        return await record(request, True)
+
+    @app.post("/api/reliable/subscribe")
+    async def subscribe(request: Request):
+        payload = await body(request)
+        identity = string(payload.get("consumer_id"))
+        modes = list_of_strings(payload.get("modes") or ["all"])
+        if not set(modes) <= {"all", "at", "admin_at"}:
+            raise GatewayError(422, "invalid_subscription_modes")
+        actors = list_of_strings(payload.get("actors", []))
+        if not actors and settings.bot_user_id:
+            actors = [settings.bot_user_id]
+        filters = json.dumps([modes, actors, list_of_strings(payload.get("admin_ids", []))])
+        if not await asyncio.to_thread(app.state.inbox.subscribe, identity, normalize_chat(payload.get("chat_id")),
+                                       string(payload.get("channel")), filters):
+            raise GatewayError(409, "consumer_binding_conflict")
+        return {"status": "ok", "consumer_id": identity}
+
+    @app.post("/api/reliable/poll")
+    async def poll(request: Request):
+        payload = await body(request)
+        identity = string(payload.get("consumer_id"))
+        timeout = payload.get("timeout", 0)
+        if type(timeout) not in {int, float} or not 0 <= timeout <= 60:
+            raise GatewayError(422, "invalid_poll_timeout")
+        deadline = time.monotonic() + timeout
+        while True:
+            updated = app.state.updated
+            current = await asyncio.to_thread(app.state.inbox.poll, identity)
+            if current:
+                position, row = current
+                return {"status": "event", "consumer_id": identity, "position": position,
+                        "message": public_row(row)}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(updated.wait(), remaining)
+            except TimeoutError:
+                break
+        return {"status": "timeout", "consumer_id": identity}
+
+    @app.post("/api/reliable/ack")
+    async def ack(request: Request):
+        payload = await body(request)
+        identity = string(payload.get("consumer_id"))
+        position = payload.get("position")
+        if type(position) is not int or not 0 < position < 2**63:
+            raise GatewayError(422, "invalid_position")
+        mid = identifier(payload.get("message_id"), signed=True)
+        if not await asyncio.to_thread(app.state.inbox.ack, identity, position, mid):
+            raise GatewayError(409, "ack_does_not_match_pending")
+        return {"status": "acknowledged", "consumer_id": identity, "acknowledged_position": position}
+
+    @app.post("/api/reliable/checkpoint")
+    async def checkpoint(request: Request):
+        payload = await body(request)
+        positions = await asyncio.to_thread(app.state.inbox.checkpoints, list_of_strings(payload.get("consumer_ids")))
+        expected = payload.get("expected_positions")
+        if expected is not None and expected != positions:
+            raise GatewayError(409, "checkpoint_mismatch")
+        return {"status": "ok", "positions": positions}
+
+    async def find(chat, mid):
+        return await asyncio.to_thread(app.state.inbox.message, normalize_chat(chat), message_id(mid, archive=True))
+
+    @app.get("/api/messages/get")
+    async def get_message(chat_id: str, message_id: str):
+        row = await find(chat_id, message_id)
+        return {"status": "ok", "message": public_row(row)} if row else {"status": "not_found"}
+
+    @app.get("/api/messages/query")
+    async def query(chat_id: str, offset: int = Query(0, ge=0, lt=2**63), limit: int = Query(50, ge=1, le=500),
+                    since: float | None = None, until: float | None = None):
+        rows = await asyncio.to_thread(app.state.inbox.history, normalize_chat(chat_id), limit + 1, offset, since, until)
+        return {"status": "ok", "messages": [public_row(row) for row in rows[:limit]],
+                "has_more": len(rows) > limit, "count": min(len(rows), limit)}
+
+    @app.get("/api/controller-bridge/context")
+    async def context(group_id: str, current_message_id: str, before: int = Query(10, ge=0, le=100)):
+        gid, mid = identifier(group_id), identifier(current_message_id, signed=True)
+        current = await find(gid, mid)
+        if current:
+            recent = await asyncio.to_thread(app.state.inbox.history, gid, before, before_mid=mid)
+            reply_to = current["metadata"].get("reply_to")
+            try:
+                reply = await find(gid, reply_to) if reply_to else None
+            except GatewayError:
+                reply = None
+        else:
+            recent, reply, reply_to = [], None, None
+        return {"schema": "qq-controller-context.v1", "group_id": int(gid), "current_message_id": int(mid),
+                "context_status": ("complete" if not reply_to or reply else "partial") if current else "unavailable",
+                "recent": [public_row(row) for row in reversed(recent)], "current": public_row(current),
+                "reply": {"message": public_row(reply)} if reply else None}
+
+    async def send(gid, raw):
+        group = int(identifier(gid))
+        wire = await segments(raw, app.state.media)
+        try:
+            data = await app.state.onebot.call("send_group_msg", {"group_id": group, "message": wire})
+            try:
+                mid = identifier(data.get("message_id") if isinstance(data, dict) else None, signed=True)
+            except GatewayError as exc:
+                raise GatewayError(502, "onebot_receipt_missing") from exc
+        except GatewayError as exc:
+            outcome = "failed" if exc.code in {"onebot_rejected", "onebot_auth_failed"} else "unknown"
+            return JSONResponse({"status": outcome, "outcome": outcome, "delivery_outcome": outcome,
+                                 "error_kind": exc.code}, status_code=exc.status)
+        return {"status": "ok", "outcome": "confirmed", "target": {"type": "group", "id": group},
+                "message_id": int(mid)}
+
+    @app.post("/api/outbound/send")
+    async def outbound(request: Request):
+        payload = await body(request, 2 * settings.media_limit + JSON_LIMIT)
+        target = payload.get("target")
+        if not isinstance(target, dict) or target.get("type") != "group":
+            raise GatewayError(422, "expected_group_target")
+        return await send(target.get("id"), payload.get("message"))
+
+    @app.post("/api/send_group")
+    async def send_group(request: Request):
+        payload = await body(request, 2 * settings.media_limit + JSON_LIMIT)
+        return await send(payload.get("group_id"), payload.get("message"))
+
+    async def lookup_media(gid, mid, index, kind):
+        if type(index) is not int or index < 1:
+            raise GatewayError(422, "invalid_media_index")
+        row = await find(identifier(gid), mid)
+        if row is None:
+            raise GatewayError(404, "message_not_found")
+        media_part(row, index, kind)
+        return row
+
+    @app.post("/api/controller-bridge/voice")
+    async def voice(request: Request):
+        payload = await body(request)
+        index = payload.get("media_index", 1)
+        row = await lookup_media(payload.get("group_id"), payload.get("source_message_id"), index, "record")
+        data = await materialize(app.state.onebot, app.state.media, row, index, "record")
+        wav = await voice_wav(data, settings.media_limit, settings.media_timeout, settings.data_dir)
+        return Response(wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/controller-bridge/attachments/resolve")
+    async def resolve(request: Request):
+        payload = await body(request)
+        if payload.get("kind") != "image":
+            raise GatewayError(415, "attachment_kind_unsupported")
+        index = payload.get("attachment_index", 1)
+        row = await lookup_media(payload.get("group_id"), payload.get("source_message_id"), index, "image")
+        gid, mid = row["chat_id"], row["message_id"]
+        expires = int(time.time()) + 300
+        tag = signature(gid, mid, index, expires)
+        return {"status": "ok", "url": f"{settings.base_url}/api/controller-bridge/image"
+                                       f"?group_id={gid}&message_id={mid}&index={index}&expires={expires}&sig={tag}"}
+
+    @app.get("/api/controller-bridge/image")
+    async def image(group_id: str, message_id: str, index: int, expires: int, sig: str):
+        if expires < time.time() or not secrets.compare_digest(
+            sig.encode(), signature(group_id, message_id, index, expires).encode()
+        ):
+            raise GatewayError(401, "invalid_media_capability")
+        row = await lookup_media(group_id, message_id, index, "image")
+        data = await materialize(app.state.onebot, app.state.media, row, index, "image")
+        return Response(data, media_type=image_type(data), headers={
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+        })
+
+    return app
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="azimuth-qq-gateway", description=__doc__)
+    parser.add_argument("--config", required=True, type=Path, help="Azimuthd config.json (reads adjacent routes.json)")
+    args = parser.parse_args(argv)
+    try:
+        settings = Settings.load(args.config)
+    except (OSError, ValueError, TypeError, AttributeError, GatewayError, httpx.InvalidURL) as exc:
+        parser.error(f"cannot load QQ Gateway configuration: {exc}")
+    if not loopback(settings.host):
+        log.warning("QQ Gateway is listening outside loopback; restrict network access and use TLS termination")
+    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, access_log=False, proxy_headers=False)
+
+
+if __name__ == "__main__":
+    main()

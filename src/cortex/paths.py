@@ -159,6 +159,10 @@ def resolve_dsh_executable(cfg: Mapping | None = None) -> str:
     return _tool(cfg, 'dsh', 'dsh_executable')
 
 
+def resolve_claude_executable(cfg: Mapping | None = None) -> str:
+    return _tool(cfg, 'claude', 'claude_executable')
+
+
 def resolve_dsh_home(cfg: Mapping | None = None) -> Path:
     explicit = _cfg_str(cfg, 'dsh_home')
     if not explicit and isinstance(cfg, Mapping) and isinstance(cfg.get('environment'), Mapping):

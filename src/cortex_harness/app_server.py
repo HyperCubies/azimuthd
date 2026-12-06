@@ -8,7 +8,7 @@ import signal
 from pathlib import Path
 from typing import Any
 
-__version__ = '0.1.0'
+from cortex import __version__
 from .linux_pidfd import pidfd_open, pidfd_send_signal
 
 

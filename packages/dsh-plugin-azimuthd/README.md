@@ -7,8 +7,8 @@ Connect a DSH profile to the independent Azimuthd control plane. The bundle adds
 Use Node ≥24.9, DSH 0.2.2-rc.5 or a compatible 0.2.x release, and pnpm on PATH. Select the profile you actually use:
 
 ```sh
-# Install from the GitHub Release v0.1.0 tarball:
-dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.1.0.tgz
+# Install from the GitHub Release v0.2.0 tarball:
+dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.2.0.tgz
 # Or once published on npm:
 dsh plugin --profile tui add dsh-plugin-azimuthd
 ```

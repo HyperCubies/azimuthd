@@ -36,7 +36,7 @@ export async function setup(config, args, signal) {
     !!match && (+match[1] > 3 || (+match[1] === 3 && +match[2] >= 11))
   const extras = [...new Set(platforms.filter((x) => x !== 'mock'))]
   const wheel =
-    'https://github.com/HyperCubies/azimuthd/releases/download/v0.1.0/azimuthd-0.1.0-py3-none-any.whl'
+    'https://github.com/HyperCubies/azimuthd/releases/download/v0.2.0/azimuthd-0.2.0-py3-none-any.whl'
   const pkg =
     wheel + (extras.length ? '[' + extras.join(',') + ']' : '')
   const argv = [

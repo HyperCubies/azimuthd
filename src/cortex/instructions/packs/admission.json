@@ -249,6 +249,126 @@
           }
         }
       ]
+    },
+    {
+      "path": "general.md",
+      "allowed_carriers": [
+        "controller_stable"
+      ],
+      "records": [
+        {
+          "id": "CORTEX-PACK-GENERAL",
+          "status": "active",
+          "carrier": "controller_stable",
+          "selector": {
+            "kind": "whole_file"
+          },
+          "source_refs": [
+            "docs/RELEASE-SPEC.md#21-modular-built-in-policy-packs-srccortexinstructionspacks"
+          ],
+          "situation": "An eligible private or semi-public prompt selects this pack; semi-public defaults come from the distribution, not the private profile.",
+          "consumer": "Prompt builder for participating sessions.",
+          "required_behavior": "Verify the usable result, respect scope, and explain the next decision.",
+          "omission_consequence": "The selected collaboration guidance is absent.",
+          "scope": "Only private or semi-public sessions selecting this pack; never public or isolated profiles.",
+          "authority_effect": "No new action authority; project constraints and explicit user instructions retain precedence.",
+          "narrower_carrier_insufficient": "The selected guidance must reach the executing worker.",
+          "lifetime": {
+            "kind": "until_invalidated",
+            "invalidation": "The selecting profile, route, or packaged generation changes."
+          }
+        }
+      ]
+    },
+    {
+      "path": "general.zh.md",
+      "allowed_carriers": [
+        "controller_stable"
+      ],
+      "records": [
+        {
+          "id": "CORTEX-PACK-GENERAL-ZH",
+          "status": "active",
+          "carrier": "controller_stable",
+          "selector": {
+            "kind": "whole_file"
+          },
+          "source_refs": [
+            "docs/RELEASE-SPEC.md#21-modular-built-in-policy-packs-srccortexinstructionspacks"
+          ],
+          "situation": "An eligible private or semi-public prompt selects this pack; semi-public defaults come from the distribution, not the private profile.",
+          "consumer": "Prompt builder for participating sessions.",
+          "required_behavior": "Verify the usable result, respect scope, and explain the next decision.",
+          "omission_consequence": "The selected collaboration guidance is absent.",
+          "scope": "Only private or semi-public sessions selecting this pack; never public or isolated profiles.",
+          "authority_effect": "No new action authority; project constraints and explicit user instructions retain precedence.",
+          "narrower_carrier_insufficient": "The selected guidance must reach the executing worker.",
+          "lifetime": {
+            "kind": "until_invalidated",
+            "invalidation": "The selecting profile, route, or packaged generation changes."
+          }
+        }
+      ]
+    },
+    {
+      "path": "developer.md",
+      "allowed_carriers": [
+        "controller_stable"
+      ],
+      "records": [
+        {
+          "id": "CORTEX-PACK-DEVELOPER",
+          "status": "active",
+          "carrier": "controller_stable",
+          "selector": {
+            "kind": "whole_file"
+          },
+          "source_refs": [
+            "docs/RELEASE-SPEC.md#21-modular-built-in-policy-packs-srccortexinstructionspacks"
+          ],
+          "situation": "An eligible private or semi-public prompt selects this pack; semi-public defaults come from the distribution, not the private profile.",
+          "consumer": "Prompt builder for participating sessions.",
+          "required_behavior": "Apply explicitly selected software and experiment practices.",
+          "omission_consequence": "The selected collaboration guidance is absent.",
+          "scope": "Only private or semi-public sessions selecting this pack; never public or isolated profiles.",
+          "authority_effect": "No new action authority; project constraints and explicit user instructions retain precedence.",
+          "narrower_carrier_insufficient": "The selected guidance must reach the executing worker.",
+          "lifetime": {
+            "kind": "until_invalidated",
+            "invalidation": "The selecting profile, route, or packaged generation changes."
+          }
+        }
+      ]
+    },
+    {
+      "path": "developer.zh.md",
+      "allowed_carriers": [
+        "controller_stable"
+      ],
+      "records": [
+        {
+          "id": "CORTEX-PACK-DEVELOPER-ZH",
+          "status": "active",
+          "carrier": "controller_stable",
+          "selector": {
+            "kind": "whole_file"
+          },
+          "source_refs": [
+            "docs/RELEASE-SPEC.md#21-modular-built-in-policy-packs-srccortexinstructionspacks"
+          ],
+          "situation": "An eligible private or semi-public prompt selects this pack; semi-public defaults come from the distribution, not the private profile.",
+          "consumer": "Prompt builder for participating sessions.",
+          "required_behavior": "Apply explicitly selected software and experiment practices.",
+          "omission_consequence": "The selected collaboration guidance is absent.",
+          "scope": "Only private or semi-public sessions selecting this pack; never public or isolated profiles.",
+          "authority_effect": "No new action authority; project constraints and explicit user instructions retain precedence.",
+          "narrower_carrier_insufficient": "The selected guidance must reach the executing worker.",
+          "lifetime": {
+            "kind": "until_invalidated",
+            "invalidation": "The selecting profile, route, or packaged generation changes."
+          }
+        }
+      ]
     }
   ]
 }

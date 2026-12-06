@@ -27,7 +27,7 @@ class SlackBindings:
         # Restore the underlying session value if a hot-reloaded route drops an override.
         previous = cfg.pop('_route_presentation_base', {})
         baseline = {}
-        for key in ('context_profile', 'turn_diff'):
+        for key in ('context_profile', 'turn_diff', 'public', 'semi_public', 'allow_member_calibration', 'announce_tool_reuse'):
             if key in previous:
                 cell = previous[key]
                 if cell['present']:
@@ -77,15 +77,16 @@ class SlackBindings:
         runtime = self.config()
         self._policy(cfg, session.target, runtime)
         for key in ('owner_user_id', 'owner_user_ids'):
-            if key in runtime:
-                cfg[key] = runtime[key]
+            if key in runtime or key in self.root:
+                cfg[key] = runtime.get(key, self.root.get(key))
             else:
                 cfg.pop(key, None)
         for key in ('model_capacity_recovery', 'transient_retry'):
             if key in runtime:
                 cfg[key] = runtime[key]
-        if 'profile_preferences_file' in runtime:
-            cfg['profile_preferences_file'] = runtime['profile_preferences_file']
+        for key in ('profile_preferences_file', 'team_id'):
+            if key in runtime or key in self.root:
+                cfg[key] = runtime.get(key, self.root.get(key))
         cfg['base_instructions_config'] = str(self.path)
         harnesses_cfg = dict(cfg.get('harnesses') or {})
         agy_route = dict(harnesses_cfg.get('agy') or {})
@@ -168,7 +169,7 @@ class SlackBindings:
             rows=self._read('SELECT native_id FROM harness_sessions WHERE conversation=? AND harness=?',(conv,backend));native=rows[0]['native_id'] if rows else None
         from cortex_slack.base_instructions import configured_base
         options={k:runtime[k] for k in ('model','effort','codex_home','codex_executable','team_id','owner_user_id','owner_user_ids','profile_preferences_file','voice_model','voice_timeout','file_fetching','model_capacity_recovery','transient_retry') if runtime.get(k) is not None}
-        for key in ('custom_providers', 'mcp_image_max_bytes', 'service_ingress_url', 'service_ingress_available', 'voice', 'data_dir', 'state_dir', 'voice_local_model',
+        for key in ('profile_preferences_file', 'team_id', 'owner_user_id', 'custom_providers', 'mcp_image_max_bytes', 'service_ingress_url', 'service_ingress_available', 'voice', 'data_dir', 'state_dir', 'voice_local_model',
                     'voice_model', 'voice_timeout', 'deepseek_api_key_file', 'dsh_api_key_file'):
             if key in self.root:
                 options.setdefault(key, self.root[key])

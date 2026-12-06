@@ -116,6 +116,10 @@ class Forks:
         if source.workspace != base.workspace:
             raise CortexError('fork_source_workspace_changed', category='routing')
         backend = point.choice['backend']
+        from cortex.calibration.isolation import mark_native, native_actor
+        personal_actor = native_actor(self.store, backend, point.native_id)
+        if personal_actor and personal_actor != row['actor']:
+            raise CortexError('fork_source_not_available', category='routing')
         hints = apply_choice(base, point.choice)
         selected = replace(hints, native_session_id=point.native_id)
         leases = tuple(r[0] for r in self.store.db.execute(
@@ -143,6 +147,7 @@ class Forks:
         else:
             raise CortexError('fork_native_backend_unavailable', category='harness')
         with self.store.tx():
+            mark_native(self.store, backend, child, personal_actor)
             delivery = Egress(self.store).send(point.session_id, 'slack-native-fork:' + event,
                 Target('slack', channel), (Part('text', text='🍴 从<' + link + '|这条消息>分叉'),),
                 request={'destination': 'new_thread', 'slack_native_fork': True})

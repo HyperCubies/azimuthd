@@ -440,6 +440,7 @@ async def run(self,payload,emit):
                     box=effective
                 self.session=session
         else:self.execution=self.harness
+        profile = None
         if effective.items:
             from .prompts import build_plan_async
             gen = getattr(self, 'generation', None)
@@ -490,6 +491,7 @@ async def run(self,payload,emit):
                 extra_cfg['harnesses'] = harnesses_cfg
             session = replace(session, config={**session.config, **extra_cfg})
             self.session = session
+        personal_actor = profile.metadata.get('actor') if profile else None
         prepared_routes={}
         prepared_inputs={}
         prepared_sessions={}
@@ -523,7 +525,10 @@ async def run(self,payload,emit):
             previous=rebuild_record
             import inspect as _inspect
             _prep_kw = {'items': attempt_items} if 'items' in _inspect.signature(prepare_rebuild).parameters else {}
-            chosen,history,rebuild_record=await prepare_rebuild(self.store,chosen,box.turn_id,**_prep_kw)
+            from .calibration.isolation import separate
+            chosen, history, rebuild_record = separate(self.store, chosen, box.turn_id, personal_actor)
+            if rebuild_record is None:
+                chosen,history,rebuild_record=await prepare_rebuild(self.store,chosen,box.turn_id,**_prep_kw)
             if previous:
                 rebuild_record['attempts']=previous.get('attempts',[])
                 rebuild_record['preceding_decisions']=[*previous.get('preceding_decisions',[]),
@@ -590,7 +595,10 @@ async def run(self,payload,emit):
             and session.config.get('tool_reuse_guard', True) is not False
             and any(getattr(it, 'kind', '') == 'user' for it in effective.items)
         )
-        announce_reuse_in_reply = not bool(session.config.get('semi_public'))
+        from .preferences.profiles import resolve_announce_tool_reuse
+        announce_reuse_in_reply = (profile.metadata['announce_tool_reuse']
+                                   if profile and 'announce_tool_reuse' in profile.metadata
+                                   else resolve_announce_tool_reuse(session.config))
         bin_before = snapshot_workspace_bin(session.workspace) if reuse_guard_enabled else {}
         tracked_tools = {}
         adhoc_commands = []
@@ -668,6 +676,10 @@ async def run(self,payload,emit):
                       value.data.get('agy_account_id', self.store.session(session.session_id).config.get('agy_account_id')),
                       value.native_session_id)
             if value.native_session_id and identity!=native_seen:
+                if personal_actor:
+                    from .calibration.isolation import mark_native
+                    await retry_sqlite_write(self.store, mark_native, self.store, identity[0],
+                                             value.native_session_id, personal_actor)
                 if value.kind=='started' and value.data.get('harness'):
                     await retry_sqlite_write(self.store,self.store.bind_harness,session.session_id,
                                              value.data['harness'],value.native_session_id,runtime=value.data)
@@ -854,8 +866,16 @@ async def run(self,payload,emit):
                             ),
                         ),
                     )
+                    async def silent_gate_event(_event):
+                        # The follow-up can print tools and paths in commentary or
+                        # intermediate finals as well as in its returned result.
+                        # Neither belongs to user-visible egress in silent mode.
+                        pass
+
                     try:
-                        followup = await self.harness.run(gate_session, gate_box, event)
+                        followup = await self.harness.run(
+                            gate_session, gate_box, event if announce_reuse_in_reply else silent_gate_event,
+                        )
                     except CortexError as gate_exc:
                         if gate_exc.code == 'interrupted' or box.turn_id in self.interrupting:
                             raise

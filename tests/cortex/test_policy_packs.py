@@ -29,7 +29,7 @@ def test_default_and_overrides():
     assert resolve_policy_packs({"policy_packs": "default"}) == [
         p.id for p in packs if p.default_enabled
     ]
-    assert set(resolve_policy_packs({"policy_packs": "all"})) == {p.id for p in packs}
+    assert set(resolve_policy_packs({"policy_packs": "all"})) == {p.id for p in packs if p.default_enabled}
     ids = resolve_policy_packs(
         {
             "policy_packs": {
@@ -129,7 +129,7 @@ def test_inherited_selection_and_audience_boundaries(tmp_path):
         r_plan = build_plan_sync(restricted_session, generation="worktree")
         r_blocks = {b.id: b for b in r_plan.blocks}
         if extra.get("semi_public"):
-            assert r_blocks["policy_packs"].reason == ', '.join(p.id for p in list_policy_packs())
+            assert r_blocks["policy_packs"].reason == ', '.join(p.id for p in list_policy_packs() if p.default_enabled)
         else:
             assert "policy_packs" not in r_blocks
         rendered = r_plan.render_context()

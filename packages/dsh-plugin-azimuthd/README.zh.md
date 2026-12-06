@@ -7,8 +7,8 @@
 使用 Node ≥24.9、DSH 0.2.2-rc.5 或兼容的 0.2.x 和 pnpm。把示例的 `tui` 换成你实际使用的 profile：
 
 ```sh
-# 从 GitHub Release v0.1.0 下载发布包后使用绝对路径安装：
-dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.1.0.tgz
+# 从 GitHub Release v0.2.0 下载发布包后使用绝对路径安装：
+dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.2.0.tgz
 # 待发布到 npm 后亦可按包名安装：
 dsh plugin --profile tui add dsh-plugin-azimuthd
 ```

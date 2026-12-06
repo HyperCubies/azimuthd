@@ -156,7 +156,7 @@ LIVE_INBOX_STATES = "('preparing','queued','staged','processing','unknown')"
 
 
 class Store:
-    schema_version = 9
+    schema_version = 10
 
     def __init__(self, path, *, timeout=15):
         self.path = str(path)
@@ -211,6 +211,11 @@ class Store:
                         "WHERE state='completed'")
         self.db.execute("CREATE INDEX IF NOT EXISTS sessions_qq_channel ON sessions(json_extract(data,'$.target.channel'),session_id) "
                         "WHERE json_extract(data,'$.target.platform')='qq'")
+        self.db.execute('''CREATE TABLE IF NOT EXISTS calibration_drafts(
+            channel TEXT NOT NULL, thread TEXT NOT NULL, actor TEXT NOT NULL,
+            state TEXT, source_key TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(channel,thread,actor))''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS calibration_native_actors(
+            harness TEXT NOT NULL, native_id TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(harness,native_id))''')
         from .events.schema import install
         install(self.db)
         self.db.execute('INSERT OR IGNORE INTO cortex_schema VALUES(?)', (self.schema_version,))
@@ -542,11 +547,14 @@ class Store:
             pending = self.db.execute("SELECT * FROM inbox WHERE session_id=? AND state IN ('queued','preparing') AND turn_id IS NULL "
                                    'ORDER BY created,rowid', (session_id,)).fetchall()
             rows = []
+            personalized = bool(self.session(session_id).config.get('profile_preferences_file'))
             for row in pending:
                 if (row["actor"] or "").startswith(("cortex:event", "cortex:wakeup", "companion:")):
                     from .events.settlement import authorize_input
                     if not authorize_input(self, row):continue
                 if row['state'] == 'preparing' or row['control']: break
+                if personalized and rows and (row['actor'], row['kind']) != (rows[0]['actor'], rows[0]['kind']):
+                    break
                 rows.append(row)
             if not rows:
                 return None
@@ -630,6 +638,10 @@ class Store:
             turn=self.db.execute("SELECT * FROM turns WHERE turn_id=? AND state='running'",(turn_id,)).fetchone()
             if turn is None:return ()
             queued=self.db.execute(self._STEER_PREFIX,(turn['session_id'],turn_id,turn_id)).fetchall()
+            cfg = self.session(turn['session_id']).config
+            principal = self.db.execute(
+                "SELECT kind,actor FROM inbox WHERE turn_id=? ORDER BY created,rowid LIMIT 1",
+                (turn_id,)).fetchone() if cfg.get('profile_preferences_file') else None
             rows=[];expected=turn['target'] or dumps(asdict(self.session(turn['session_id']).target))
             for row in queued:
                 if (row["actor"] or "").startswith(("cortex:event", "cortex:wakeup", "companion:")):
@@ -637,6 +649,8 @@ class Store:
                     if not authorize_input(self, row):continue
                 destination=row['target'] or dumps(asdict(self.session(turn['session_id']).target))
                 if not self._steer_prefix_eligible(row, turn_id) or json.loads(destination)!=json.loads(expected):break
+                if principal and (row['kind'], row['actor']) != (principal['kind'], principal['actor']):
+                    break
                 rows.append(row)
             self.db.executemany("UPDATE inbox SET state='staged',box_id=?,turn_id=?,disposition=NULL,error=NULL,"
                                 "deferred_turn_id=NULL WHERE item_id=?",

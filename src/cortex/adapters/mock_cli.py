@@ -62,8 +62,8 @@ def bind(store, table, config, override):
     route, defaults = table.route(platform, CHANNEL), table.defaults
     harness = (override or route.get('preferred_harness') or defaults.get('preferred_harness')
                or config.get('preferred_harness') or 'mock')
-    if harness not in ('mock', 'dsh'):
-        raise ValueError(f'chat does not support {harness}; pass --harness mock or dsh')
+    if harness not in ('mock', 'dsh', 'claude'):
+        raise ValueError(f'chat does not support {harness}; pass --harness mock, dsh or claude')
     session_id = f'{platform}:{CHANNEL}'
     try:
         previous = store.session(session_id)
@@ -72,7 +72,8 @@ def bind(store, table, config, override):
     workspace = str(Path(route['workspace']).expanduser().resolve())
     native = (previous.native_session_id
               if previous and previous.workspace == workspace and previous.harness == harness else None)
-    cfg = {**defaults, **route}
+    cfg = {**{k: config[k] for k in ('profile_preferences_file', 'team_id', 'owner_user_id') if k in config},
+           **defaults, **route}
     cfg.pop('policy_packs', None)
     cfg.update(table.session_policy(platform, CHANNEL))
     session = Session(session_id, target, workspace, harness, native, cfg)
@@ -84,7 +85,8 @@ async def turn(store, table, config, override, text, stream=None):
     session = bind(store, table, config, override)
     if store.active_turn(session.session_id):
         raise ValueError('a local turn is already active in this state directory')
-    plan = build_plan_sync(session)
+    actor = session.config.get('owner_user_id')
+    plan = build_plan_sync(session, actor=actor)
     runtime = replace(session, config={**config, **session.config, 'prompt_plan': plan.to_dict()})
     if session.harness == 'dsh':
         settings = runtime.config
@@ -93,10 +95,13 @@ async def turn(store, table, config, override, text, stream=None):
             settings.setdefault('dsh_executable', executable)
         from cortex_harness.dsh import DshHarness
         harness = DshHarness()
+    elif session.harness == 'claude':
+        from cortex_harness.claude import ClaudeHarness
+        harness = ClaudeHarness()
     else:
         harness = MockHarness()
     part = Part('text', text=text)
-    store.ingest(session.session_id, uid(), (part,), target=session.target)
+    store.ingest(session.session_id, uid(), (part,), target=session.target, actor=actor)
     box = store.take_box(session.session_id)
     if not box:
         raise RuntimeError('local input could not be claimed')
@@ -112,7 +117,7 @@ async def turn(store, table, config, override, text, stream=None):
         store.fail_turn(box.turn_id, exc.to_dict(), unknown=exc.uncertain)
         raise RuntimeError(str(exc)) from exc
     except (Exception, asyncio.CancelledError) as exc:
-        store.fail_turn(box.turn_id, {'code': 'local_turn_failed', 'detail': str(exc)}, unknown=session.harness == 'dsh')
+        store.fail_turn(box.turn_id, {'code': 'local_turn_failed', 'detail': str(exc)}, unknown=session.harness != 'mock')
         raise
     finally:
         await harness.close()
@@ -165,6 +170,6 @@ def register(sub):
     parser = sub.add_parser('chat', help='Run a local text turn through Cortex')
     parser.add_argument('--config', type=Path)
     parser.add_argument('--once')
-    parser.add_argument('--harness', choices=('mock', 'dsh'))
+    parser.add_argument('--harness', choices=('mock', 'dsh', 'claude'))
     parser.add_argument('--json', action='store_true')
     parser.set_defaults(handler=chat)

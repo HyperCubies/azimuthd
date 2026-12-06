@@ -273,6 +273,7 @@ def environment(session, *, shared_python_env: Path | None = SHARED_PYTHON_ENV):
         env['PATH'] = ':'.join(ordered)
     public = bool(session.config.get('public'))
     env['CORTEX_PUBLIC_SESSION'] = '1' if public else '0'
+    env['CORTEX_SEMI_PUBLIC_SESSION'] = '1' if session.config.get('semi_public') else '0'
     env.pop('CORTEX_PLUGIN_WORKSPACE', None)
     env.pop("CORTEX_PUBLISHED_INGRESS", None)
     existing_path = [p for p in env.get('PATH', '').split(':') if p and p not in (PUBLIC_PLUGINS, PRIVATE_PLUGINS)]

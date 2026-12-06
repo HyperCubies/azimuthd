@@ -167,11 +167,16 @@ class RouteTable:
         """Resolved context and presentation settings; explicit false/[] are meaningful."""
         defaults = self.defaults
         sources = (self.route(platform, channel) or {}, defaults.get(platform) or {}, defaults)
+        keys = ('policy_packs', 'context_profile', 'turn_diff', 'announce_tool_reuse')
+        if platform == 'slack':
+            keys += ('public', 'semi_public', 'allow_member_calibration')
         result = {}
         for source in reversed(sources):
             if isinstance(source, dict):
-                result.update({key: source[key] for key in ('policy_packs', 'context_profile', 'turn_diff')
-                               if key in source})
+                result.update({key: source[key] for key in keys if key in source})
+        for flag in ('public', 'semi_public', 'announce_tool_reuse', 'allow_member_calibration'):
+            if flag in result and type(result[flag]) is not bool:
+                raise ValueError(f'{flag} must be boolean')
         return result
 
     def slack_config(self) -> dict[str, Any]:

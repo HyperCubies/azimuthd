@@ -257,7 +257,10 @@ def _job_target_view(route: dict, data: dict) -> dict:
 def _format_job_status(job: dict, route: dict, data: dict) -> dict:
     jstate = job.get('state', 'queued')
     if jstate == 'deployed':
-        consumption = {'state': 'completed', 'disposition': 'fast_path_deployed'}
+        disposition = ('escalation_deployed'
+                       if (job.get('result') or {}).get('verification_mode') == 'escalation_runtime_verified'
+                       else 'fast_path_deployed')
+        consumption = {'state': 'completed', 'disposition': disposition}
     elif jstate == 'escalated':
         consumption = {
             'state': 'escalated',
@@ -1086,6 +1089,58 @@ def process_target_queue(
     return {'ok': True, 'state': 'idle', 'processed': processed}
 
 
+def reconcile_escalated_deployment(registry_path: Path, target_name: str, job_id: str, *, ref: str,
+                                   config_path: Path = DEFAULT_CONFIG) -> dict:
+    """Close one escalated job after a separately verified manual rollout, without redeploying."""
+    data = read_registry(registry_path)
+    route = data['targets'].get(target_name)
+    if not is_fast_path_target(route):
+        raise ValueError(f'target {target_name!r} is not configured for local queue execution')
+    cfg = json.loads(Path(config_path).read_text(encoding='utf-8'))
+    runtime = Path(route['runtime']).resolve()
+    if runtime != Path(cfg['checkout']).resolve():
+        raise ValueError('runtime does not match deployment config')
+    qdir = queue_dir_for(registry_path)
+    slug = _safe_target_slug(target_name)
+    qfile = qdir / f'{slug}.json'
+    from .cli import verify_units
+
+    with (qdir / f'{slug}.runner.lock').open('a+b') as runner, \
+            (Path(cfg['state_dir']) / 'deploy.lock').open('a+b') as rollout, \
+            (qdir / f'{slug}.queue.lock').open('a+b') as queue:
+        fcntl.flock(runner.fileno(), fcntl.LOCK_EX)
+        fcntl.flock(rollout.fileno(), fcntl.LOCK_EX)
+        commit = revision(runtime, ref)
+        if revision(runtime, 'HEAD') != commit:
+            raise ValueError('runtime HEAD is not the requested deployed revision')
+        units = verify_units(cfg, commit, timeout=0)
+        if not units or any(not row.get('ok') or row.get('status') == 'draining_to_target' for row in units.values()):
+            raise ValueError('runtime health is incomplete or draining')
+
+        fcntl.flock(queue.fileno(), fcntl.LOCK_EX)
+        qdata = _read_queue_unlocked(qfile, target_name)
+        job = next((j for j in qdata['jobs'] if j['job_id'] == job_id), None)
+        if not job:
+            raise ValueError('integration job not found for this target')
+        prior = job.get('result') or {}
+        if job['state'] == 'deployed' and prior.get('target_commit') == commit:
+            return _format_job_status(job, route, data)
+        if job['state'] != 'escalated':
+            raise ValueError('only an escalated job can be reconciled')
+        if git(runtime, 'merge-base', '--is-ancestor', job['commit'], commit, check=False).returncode:
+            raise ValueError('submitted revision is not in the running revision')
+        job.update(state='deployed', updated_at=time.time(), result={
+            'escalation_delivery_id': prior.get('escalation_delivery_id'),
+            'expected_base': prior.get('expected_base'),
+            'target_commit': commit,
+            'verification_mode': 'escalation_runtime_verified',
+            'verified_unit_count': len(units),
+            'draining_units': [],
+        })
+        write_json(qfile, qdata)
+        return _format_job_status(job, route, data)
+
+
 def _service_user_systemd_flags() -> list[str]:
     import pwd
     uid = os.getuid()
@@ -1303,6 +1358,11 @@ def main(argv=None):
     deploy.add_argument('--expected-base', required=True)
     deploy.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
     deploy.add_argument('--dry-run', action='store_true')
+    reconcile = commands.add_parser('reconcile', help='close an escalated job after verifying its running deployment')
+    reconcile.add_argument('--target', required=True)
+    reconcile.add_argument('--job-id', required=True)
+    reconcile.add_argument('--ref', required=True)
+    reconcile.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
     rq = commands.add_parser('run-queue', help='process queued submissions deterministically without LLM tokens')
     rq.add_argument('--target', required=True)
     rq.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
@@ -1343,6 +1403,11 @@ def main(argv=None):
                 if rc == 0 and has_queued_jobs(args.registry, args.target):
                     trigger_queue_runner(args.registry, args.target, config_path=args.config)
                 return rc
+        elif args.command == 'reconcile':
+            result = reconcile_escalated_deployment(args.registry, args.target, args.job_id, ref=args.ref,
+                                                     config_path=args.config)
+            if has_queued_jobs(args.registry, args.target):
+                trigger_queue_runner(args.registry, args.target, config_path=args.config)
         elif args.command == 'run-queue':
             result = process_target_queue(args.registry, args.target, config_path=args.config, queue_dir=args.queue_dir)
         elif args.command == 'submit':

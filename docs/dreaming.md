@@ -30,3 +30,31 @@ Paths are relative to the config file. The example expects a Git checkout at
 read-only. See [the subsystem reference](cortex/unified-subsystems.md#dreaming)
 for runner setup, status, settlement and rollback. A planned job is not scheduled
 by initialization. Rolling back a cursor cannot undo external side effects.
+
+## Reference presets
+
+Run `azimuthctl dream presets` to see the five recipes. `starter` selects
+`session-digest`, `workspace-tidy`, `preference-grooming`, and `group-memory`.
+Select `tool-reuse-harvest` separately if wanted.
+
+```sh
+azimuthctl init --enable-dreaming --dream-preset starter
+azimuthctl dream plan --config cortex-data/dreaming.json session-digest
+azimuthctl dream run --config cortex-data/dreaming.json session-digest --dry-run
+```
+
+Without `--dream-preset`, onboarding still generates an empty job list.
+Generate another file with `azimuthctl dream init --preset starter --output
+dreaming.json`. Its default sources are relative to the output file: `core.sqlite3`,
+`workspace`, and `group-history.jsonl`. Use `--core-db`, `--workspace` and
+`--group-history` to set them. The session-based presets use completed private
+turns; preference grooming can instead use a configured `buffer` source.
+Missing reference sources (including a workspace with no Git commits) have no
+delta; an existing malformed source is an error. Git checks committed changes only within the configured workspace (which can be
+a subdirectory), reports workspace-relative paths, and treats mtime as advisory. Configure group history for exactly the intended group.
+
+Neither initialization nor dry runs dispatch a model or install cron/systemd
+jobs. The generated jobs have no API target or runner. Before opting in to
+real execution, verify the source and target, configure a runner with authorized
+access, and simulate a run. See the inactive cron/user-timer examples in
+[`deploy/standalone`](../deploy/standalone/README.md).

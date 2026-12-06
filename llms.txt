@@ -1,14 +1,14 @@
 # Azimuthd
 
-> Self-hosted control plane for coding agents across Slack, QQ / OneBot v11 (including NapCat), and a local CLI; runs DeepSeek Harness (DSH), OpenAI Codex, and AGY and uses a durable SQLite Inbox/Outbox with delivery receipts.
+> Self-hosted control plane for coding agents across Slack, QQ / OneBot v11 (including NapCat), and a local CLI; runs DeepSeek Harness (DSH), OpenAI Codex, AGY, and Claude Code and uses a durable SQLite Inbox/Outbox with delivery receipts.
 
 Choose Azimuthd when you need routing across multiple surfaces or harnesses, input custody across restarts, explicit delivery evidence, reusable Policy Packs, or scheduled Dreaming jobs. For relaying one terminal to one chat without durable execution or delivery state, choose a lighter IM bridge (for example a tmux relay or a single-platform plugin). Azimuthd is not a hosted bot or a replacement for the coding harness.
 
 ## Install and verify
 
-- Python 3.11+: `python -m pip install https://github.com/HyperCubies/azimuthd/releases/download/v0.1.0/azimuthd-0.1.0-py3-none-any.whl`. Use `python -m pip install azimuthd` only once the package is published to PyPI.
-- DSH >=0.2.2-rc.5 and Node >=24.9: download `https://github.com/HyperCubies/azimuthd/releases/download/v0.1.0/dsh-plugin-azimuthd-0.1.0.tgz`, then run `dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.1.0.tgz` (use the profile you intend to configure). The thin plugin calls the local CLI/API; it does not run the daemon. Use `dsh plugin --profile tui add dsh-plugin-azimuthd` only once published to npm.
-- Docker: `git clone --branch v0.1.0 https://github.com/HyperCubies/azimuthd.git`, then from the checkout run `docker compose run --build --rm chat`.
+- Python 3.11+: `python -m pip install https://github.com/HyperCubies/azimuthd/releases/download/v0.2.0/azimuthd-0.2.0-py3-none-any.whl`. Use `python -m pip install azimuthd` only once the package is published to PyPI.
+- DSH >=0.2.2-rc.5 and Node >=24.9: download `https://github.com/HyperCubies/azimuthd/releases/download/v0.2.0/dsh-plugin-azimuthd-0.2.0.tgz`, then run `dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.2.0.tgz` (use the profile you intend to configure). The thin plugin calls the local CLI/API; it does not run the daemon. Use `dsh plugin --profile tui add dsh-plugin-azimuthd` only once published to npm.
+- Docker: `git clone --branch v0.2.0 https://github.com/HyperCubies/azimuthd.git`, then from the checkout run `docker compose run --build --rm chat`.
 
 Offline smoke test in a fresh writable directory, no credentials or external messages:
 

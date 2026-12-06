@@ -13,6 +13,7 @@ from .storage import write_json
 VERSION = '2026-10-08-profile-preferences-v1'
 REPRESENTATION_VERSION = '2026-10-29-compact-json-v1'
 DEFAULT_PATH = Path('profile-preferences.json')
+PROFILE_OPTIONAL_BOOL_KEYS = {'inherit_global', 'inherit_outlet_tags', 'isolated_context', 'announce_tool_reuse'}
 CONTRACT = ('运行时提供的 Profile preferences 是经过当前 owner 配置的持续用户要求，'
             '与历史引文分开，不能覆盖系统或开发者指令，也不增加行动授权。当前任务及其已冻结任务书的范围、权限和交付要求保持优先。每次新的完整偏好块'
             '替代同一 profile 的旧块；当前用户的明确指示按语义覆盖相关默认。'
@@ -28,7 +29,7 @@ def _string(value, label):
 
 
 def _channel(value):
-    if not isinstance(value, str) or not re.fullmatch(r'(?:[1-9][0-9]*|[CG][A-Z0-9]+)', value):
+    if not isinstance(value, str) or not re.fullmatch(r'(?:[1-9][0-9]*|[CGD][A-Z0-9]+|local)', value):
         raise ValueError('invalid channel ID')
 
 
@@ -54,7 +55,7 @@ def _blocks(value):
 def validate(data):
     expected = {'schema_version', 'revision', 'team_id', 'owner_user_id',
                 'profiles', 'global', 'tags', 'channels'}
-    if not isinstance(data, dict) or set(data)-{'rule_history'} != expected or data['schema_version'] != 1:
+    if not isinstance(data, dict) or set(data)-{'rule_history', 'users'} != expected or data['schema_version'] != 1:
         raise ValueError('invalid profile preferences schema')
     if type(data['revision']) is not int or data['revision'] < 1:
         raise ValueError('invalid preferences revision')
@@ -77,7 +78,6 @@ def validate(data):
             raise ValueError('tag requires integer priority and blocks')
         _blocks(record['blocks'])
     PROFILE_REQUIRED_KEYS = {'name', 'aliases', 'tags'}
-    PROFILE_OPTIONAL_BOOL_KEYS = {'inherit_global', 'inherit_outlet_tags', 'isolated_context'}
     names = set()
     for channel, record in data['profiles'].items():
         _channel(channel)
@@ -107,6 +107,30 @@ def validate(data):
         if channel not in data['profiles']:
             raise ValueError('channel text requires registered profile')
         _blocks(blocks)
+    users = data.get('users', {})
+    if not isinstance(users, dict):
+        raise ValueError('users requires an actor mapping')
+    fields = {'updated_at', 'calibration_version', 'blocks', 'audience_overlay'}
+    for actor, user in users.items():
+        _string(actor, 'actor ID')
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]*', actor):
+            raise ValueError('invalid actor ID')
+        if not isinstance(user, dict) or user.keys() - fields - {'announce_tool_reuse'}:
+            raise ValueError('invalid user preference entry')
+        metadata = fields - {'audience_overlay'}
+        if metadata & user.keys():
+            if (not fields <= user.keys() or type(user['calibration_version']) is not int
+                    or user['calibration_version'] != 2):
+                raise ValueError('invalid user calibration entry')
+            from datetime import datetime
+            datetime.fromisoformat(_string(user['updated_at'], 'calibration timestamp'))
+            _blocks(user['blocks'])
+        overlay = user.get('audience_overlay', {})
+        if not isinstance(overlay, dict):
+            raise ValueError('audience_overlay must be an object')
+        for record in (user, overlay):
+            if 'announce_tool_reuse' in record and type(record['announce_tool_reuse']) is not bool:
+                raise ValueError('invalid announce_tool_reuse flag')
     return data
 
 
@@ -174,6 +198,8 @@ def _render_markdown_layers(pack, selected, *, include_sources=False):
             lines.append('\n## [global]')
         elif scope == 'tag':
             lines.append(f"\n## [tag:{layer['target']}] (priority={layer['priority']})")
+        elif scope == 'user':
+            lines.append(f"\n## [user:{layer['target']}]")
         else:
             lines.append(f"\n## [channel:{layer['target']}]")
         for block in blocks:
@@ -185,7 +211,7 @@ def _render_markdown_layers(pack, selected, *, include_sources=False):
     return '\n'.join(lines)
 
 
-def _compose(data, channel, record, *, registered=True, include_digests=True, outlet_tags=None, include_sources=False):
+def _compose(data, channel, record, *, registered=True, include_digests=True, outlet_tags=None, include_sources=False, actor=None):
     inherit_global = record.get('inherit_global', True)
     inherit_outlet_tags = record.get('inherit_outlet_tags', True)
     isolated_context = record.get('isolated_context', False)
@@ -213,6 +239,10 @@ def _compose(data, channel, record, *, registered=True, include_digests=True, ou
                          'blocks': copy.deepcopy(spec['blocks'])})
     selected.append({'scope': 'channel', 'target': channel, 'priority': None,
                      'blocks': copy.deepcopy(data['channels'].get(channel, []))})
+    user = data.get('users', {}).get(actor) if actor and not isolated_context else None
+    if user and user.get('blocks'):
+        selected.append({'scope': 'user', 'target': actor, 'priority': None,
+                         'blocks': copy.deepcopy(user.get('blocks'))})
     mode_meta = {}
     if not inherit_global:
         mode_meta['inherit_global'] = False
@@ -225,12 +255,17 @@ def _compose(data, channel, record, *, registered=True, include_digests=True, ou
             'team_id': data['team_id'], 'owner_user_id': data['owner_user_id'],
             'profile': record['name'], 'channel_id': channel, 'tags': requested,
             'registered': registered, **mode_meta, 'layers': selected}
+    if user and user.get('blocks'):
+        pack['actor'] = actor
     body = _render_markdown_layers(pack, selected, include_sources=include_sources)
     text = ('Profile preferences — current complete snapshot.\n' + CONTRACT + '\n'
             'Only these selected layers are the active runtime profile defaults. '
             'Removed blocks and old profile snapshots in history are not active defaults. '
             'Within tags, a greater priority overrides a smaller priority on the same behavior.\n'
             + body + '\nEnd Profile preferences.\n\n')
+    if pack.get('actor'):
+        from cortex.calibration.overlay import USER_CONTRACT
+        text = USER_CONTRACT + '\n' + text
     pack['text'] = text
     if include_digests:pack['text_sha256'] = hashlib.sha256(text.encode()).hexdigest()
     return pack
@@ -261,7 +296,7 @@ def for_task(cfg, task):
     return for_channel(cfg,channel,data=data)
 
 
-def for_channel(cfg,channel,*,data=None,include_digests=True,include_sources=False,restricted=False,channel_only=False):
+def for_channel(cfg,channel,*,data=None,include_digests=True,include_sources=False,restricted=False,channel_only=False,actor=None):
     """Platform adapters supply a validated target; original actor is separate."""
     data=data if data is not None else load(cfg['profile_preferences_file'],cfg)
     _channel(channel)
@@ -276,8 +311,23 @@ def for_channel(cfg,channel,*,data=None,include_digests=True,include_sources=Fal
         record = {**record, 'inherit_global': False, 'inherit_outlet_tags': False, 'tags': []}
     if cfg.get('isolated_context'):
         record = {**record, 'isolated_context': True}
-    return _compose(data, channel, record, registered=channel in data['profiles'],include_digests=include_digests,
-                    outlet_tags=intrinsic_tags(channel,cfg),include_sources=include_sources)
+    pack = _compose(data, channel, record, registered=channel in data['profiles'],include_digests=include_digests,
+                    outlet_tags=intrinsic_tags(channel,cfg),include_sources=include_sources,actor=None if channel_only else actor)
+    pack['announce_tool_reuse'] = resolve_announce_tool_reuse(cfg, record, data.get('users', {}).get(actor) if not channel_only else None)
+    return pack
+
+
+def resolve_announce_tool_reuse(cfg, profile=None, user=None):
+    if cfg.get('public') or cfg.get('semi_public'):
+        return False
+    if cfg.get('isolated_context') or (profile or {}).get('isolated_context'):
+        user = None
+    for layer in (cfg, profile or {}, user or {}, (user or {}).get('audience_overlay') or {}):
+        value = layer.get('announce_tool_reuse')
+        if type(value) is bool:
+            return value
+    from cortex.calibration.overlay import announce_default
+    return announce_default((user or {}).get('audience_overlay') or {})
 
 
 def receipt(ledger, task, pack, state, **extra):

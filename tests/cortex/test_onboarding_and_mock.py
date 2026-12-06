@@ -12,7 +12,7 @@ from cortex.cli import main
 INIT_FIELDS = {
     'ok', 'dry_run', 'data_dir', 'config_path', 'routes_path', 'dreaming_config_path',
     'workspace', 'preferred_harness', 'dsh_executable', 'platforms', 'policy_packs',
-    'dreaming_enabled', 'created_files', 'next_steps',
+    'dreaming_enabled', 'profile_preferences_file', 'created_files', 'next_steps',
 }
 DOCTOR_FIELDS = {
     'ok', 'version', 'config_path', 'data_dir', 'api_url', 'api_reachable',
@@ -20,7 +20,7 @@ DOCTOR_FIELDS = {
 }
 CHECKS = {
     'python_version', 'config_file', 'config_permissions', 'routes_schema',
-    'harness_executable', 'api_health', 'policy_packs', 'dreaming_config',
+    'harness_executable', 'api_health', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file',
 }
 
 
@@ -57,7 +57,8 @@ def test_init_preview_apply_and_force(tmp_path, capsys):
     assert mode(data) == 0o700
     assert all(mode(p) == 0o600 for p in result['created_files'])
     assert workspace.is_dir()
-    assert len(result['created_files']) == 3
+    assert len(list((workspace / '.cortex/plugins').glob('*.md'))) == 9
+    assert len(result['created_files']) == 4
     assert result['platforms'] == ['mock', 'cli', 'slack', 'qq']
     assert result['policy_packs'] == ['execution-closure', 'delivery-readability']
     assert result['preferred_harness'] == 'dsh'

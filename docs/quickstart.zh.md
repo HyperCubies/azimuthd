@@ -4,7 +4,7 @@
 
 ## 1. 跑一次离线对话
 
-从 [GitHub Releases](https://github.com/HyperCubies/azimuthd/releases/tag/v0.1.0) 安装 `azimuthd-0.1.0-py3-none-any.whl`；上架 PyPI 后也可用 `python -m pip install azimuthd`。在可写目录运行：
+从 [GitHub Releases](https://github.com/HyperCubies/azimuthd/releases/tag/v0.2.0) 安装 `azimuthd-0.2.0-py3-none-any.whl`；上架 PyPI 后也可用 `python -m pip install azimuthd`。在可写目录运行：
 
 ```sh
 azimuthctl init --data-dir ./demo --dry-run --json
@@ -34,7 +34,7 @@ azimuthctl chat --config ./dsh-demo/config.json --harness dsh --once "Say hello"
 
 最后一条会通过 DSH 调用已配置的模型服务，不是离线 Mock，可能产生模型用量。本机所有者的终端属于可信入口；请选择你确实要让 DSH 访问的工作区。另见 [DSH 插件指南](dsh-plugin.zh.md)。
 
-托管 IM 支持 DSH、OpenAI Codex 和 AGY。另见[自定义端点](custom-providers.zh.md)
+托管 IM 支持 DSH、OpenAI Codex、AGY 和 Claude Code。另见[自定义端点](custom-providers.zh.md)
 与[语音配置](voice.zh.md)。
 
 **WSL2：** SQLite 和 Unix socket 的状态目录请放在 Linux 文件系统

@@ -2,7 +2,7 @@
 import re
 from typing import NamedTuple
 from cortex.contracts import (Part,IngressContext,ModelCommand,
-    InterruptTurn,ControlNotice,GoalCommand)
+    InterruptTurn,ControlNotice,GoalCommand,CalibrationCommand)
 from cortex.model_selection import route_backend_label
 from .models.harness_selection import thread_input,ThreadOptionError
 from .model_presentation import shorthand_note,model_not_found
@@ -29,6 +29,7 @@ HELP_TEXT='''Cortex 命令速查（直接由控制层处理，无需模型登录
 - `!m list`：列出可用模型；`!m <模型ID或简写>`：设置以后新线程默认；`!m reset`：恢复继承。
 - 顶层发 `-m <模型> 任务正文` 或 `--model <模型> 任务正文`：仅为这条新线程选模型。
   也支持 `--harness <codex|agy|dsh> 任务正文`；只发选项会创建待输入线程。
+- `!calibrate`：自愿校准表达偏好；加 `status` 查看、`reset` 清空、`cancel` 放弃草稿。
 - 线程内 `!interrupt`：打断当前轮。
 - 线程内 `!goal`：进入持续推进模式；`!goal start <目标>`：启动；`!goal status`：查看；`!goal pause`：暂停。
 普通顶层消息自动建立独立工作线程，在回复中继续；改变频道默认模型不会改变已有线程。'''
@@ -91,6 +92,8 @@ async def receive(ingress,command,*,target,ts,actor,parts=(),references=(),mode=
                 request=InterruptTurn(target=target,force=(command.name=='stop'))
         else:
             request=InterruptTurn(target=target,force=(command.name=='stop'))
+    elif command.name == 'calibrate':
+        return await calibration(ingress, target, context, command.body.lower() or 'start')
     elif command.name=='goal':
         words=command.body.split(None,1)
         request=GoalCommand(target=target,action=words[0].lower() if words else 'enter',text=words[1] if len(words)>1 else '')
@@ -99,6 +102,13 @@ async def receive(ingress,command,*,target,ts,actor,parts=(),references=(),mode=
     # Channel default mutations preserve admission order, but need no native turn.
     if result.state=='accepted':
         await core.drain(session.session_id)
+    return result.item_id
+
+
+
+async def calibration(ingress, target, context, action, text=''):
+    result = await ingress.core.submit(CalibrationCommand(target=target, action=action, text=text),
+                                       context=context, ordered=True)
     return result.item_id
 
 

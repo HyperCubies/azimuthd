@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from cortex.model_selection import CLAUDE_MODEL_NAME, SUPPORTED_HARNESSES
 
 
 MODEL_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]*')
@@ -80,7 +81,7 @@ def selection(cfg, conversation):
     if not isinstance(channels, dict) or not isinstance(conversations, dict):
         raise ValueError('invalid harness routes')
     chosen = conversations.get(conversation, channels.get(parts[1], {'backend': 'codex'}))
-    if (not isinstance(chosen, dict) or chosen.get('backend') not in ('codex', 'agy', 'dsh') or
+    if (not isinstance(chosen, dict) or chosen.get('backend') not in SUPPORTED_HARNESSES or
             set(chosen) - {'backend', 'executable', 'model', 'effort'}):
         raise ValueError('invalid harness route')
     for key in ('executable', 'model', 'effort'):
@@ -113,7 +114,7 @@ def thread_input(text):
         match = re.match(r'^(?:--model|-m)(?:\s+|=)(\S+)(?:\s+|$)', rest)
         if match is not None:
             requested = match[1]
-            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', requested):
+            if not CLAUDE_MODEL_NAME.fullmatch(requested):
                 raise ThreadOptionError('模型名称无效；请填写 3.8f、4 或完整模型 ID。')
             model = MODEL_ALIASES.get(requested.lower(), requested)
             rest = rest[match.end():]
@@ -123,13 +124,13 @@ def thread_input(text):
         h_match = re.match(r'^--harness(?:\s+|=)(\S+)(?:\s+|$)', rest)
         if h_match is not None:
             requested_h = h_match[1].lower()
-            if requested_h not in ('codex', 'agy', 'dsh'):
-                raise ThreadOptionError('Harness 名称无效；请填写 codex、agy 或 dsh。')
+            if requested_h not in SUPPORTED_HARNESSES:
+                raise ThreadOptionError('Harness 名称无效；请填写 codex、agy、dsh 或 claude。')
             harness = requested_h
             rest = rest[h_match.end():]
             continue
         if rest == '--harness' or rest.startswith('--harness='):
-            raise ThreadOptionError('请在 --harness 后填写后端（codex、agy 或 dsh），例如 --harness agy 任务正文。')
+            raise ThreadOptionError('请在 --harness 后填写后端（codex、agy、dsh 或 claude），例如 --harness agy 任务正文。')
         break
     if harness and model:
         return rest, f'{harness}/{model}'

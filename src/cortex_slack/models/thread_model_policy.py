@@ -15,7 +15,7 @@ from cortex.atomic_config import write_json
 from cortex.config_guard import config_lock
 from cortex_slack.models.harness_selection import apply_channel_model, selection, MODEL_NAME
 from cortex_slack.commands import parse
-from cortex.model_selection import model_matches, model_shorthands
+from cortex.model_selection import CLAUDE_MODEL_NAME, SUPPORTED_HARNESSES, model_matches, model_shorthands
 from cortex_harness.availability import default_agy_model
 from cortex_slack.model_presentation import shorthand_note, model_not_found
 
@@ -43,9 +43,9 @@ def load(path):
         raise ValueError('invalid thread model policy')
     for route in [*value['bindings'].values(), *value['channels'].values()]:
         if route is not None and (not isinstance(route, dict) or
-                route.get('backend') not in ('codex', 'agy', 'dsh') or
+                route.get('backend') not in SUPPORTED_HARNESSES or
                 not isinstance(route.get('model'), str) or
-                not MODEL_NAME.fullmatch(route['model'])):
+                not (CLAUDE_MODEL_NAME if route['backend'] == 'claude' else MODEL_NAME).fullmatch(route['model'])):
             raise ValueError('invalid thread model choice')
     return value
 

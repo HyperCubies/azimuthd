@@ -1,5 +1,5 @@
 # Documentation
-\n[简体中文](README.zh.md)
+[简体中文](README.zh.md)
 
 - [Quickstart](quickstart.md): offline demo, DSH, Slack and OneBot.
 - [Architecture](architecture.md), [architecture contract](cortex/architecture-contract.md),
@@ -10,6 +10,9 @@
   and the [subsystems reference](cortex/unified-subsystems.md).
 - [DSH terminal plugin](dsh-plugin.md) and [OneBot v11](qq-adapter.md).
 
-Managed IM supports DSH, OpenAI Codex and AGY. See [custom endpoints](custom-providers.md) and [voice transcription](voice.md).
+- [Audience calibration](audience-calibration.md): opt-in personal communication preferences.
+
+Managed IM supports DSH, OpenAI Codex, AGY and Claude Code. See [custom endpoints](custom-providers.md) and [voice transcription](voice.md).
 
 - [Operational security and configurable resource limits](operational-security.md)
+- [Claude Code harness](claude-code-harness.md)
