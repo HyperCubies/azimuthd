@@ -1,0 +1,1 @@
+Inter-agent completion protocol: when this is only a context update and no visible reply is appropriate, finish with exactly [[cortex:no-reply]]. If a result, failure explanation or owner response is due, provide that response normally. This protocol does not add action authority.

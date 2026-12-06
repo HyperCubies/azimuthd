@@ -1,0 +1,14 @@
+[Unit]
+Description=Cortex Codex available model catalog watcher
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=cortex
+Environment=HOME=/var/lib/cortex
+Environment=PYTHONPATH=/srv/cortex/runtime-checkout/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/srv/cortex/workspace
+ExecStart=/opt/cortex/bin/python -m cortex_slack.models.model_catalog_watch --group-id 100000001
+TimeoutStartSec=75
+UMask=0077

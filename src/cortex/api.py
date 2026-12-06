@@ -1,0 +1,1363 @@
+"""Task-bound HTTP operations. Admission is separate from async completion."""
+from __future__ import annotations
+from cortex.egress import Egress
+
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+import json
+import re
+import os
+from pathlib import Path
+import time
+from typing import Literal
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from .contracts import CortexError, Part, Target, part_media_paths
+from . import scoped_message_producer
+from .paths import setting as host_setting
+from .rendering import is_markdown_image_part, normalize_qq_forward_meta, qq_presentation_options
+
+
+class ContextRebuildBody(BaseModel):
+    request_key: str = Field(min_length=1)
+    session_id: str | None = None
+    mode: Literal['task_close', 'epoch'] | None = None
+    reason: str = 'task_completed'
+    completed: list[str] = Field(default_factory=list)
+    active: list[str] = Field(default_factory=list)
+    keep_recent_turns: int = Field(default=1, ge=0)
+    force: bool = False
+
+
+def sse_event(event: dict) -> str:
+    raw = json.dumps(event, ensure_ascii=False)
+    # Line-oriented SSE and Python splitlines() treat U+2028, U+2029, and U+0085 as newlines.
+    # Escape them to guarantee single-line SSE event data while preserving valid JSON.
+    return (
+        raw.replace('\u2028', r'\u2028')
+        .replace('\u2029', r'\u2029')
+        .replace('\x85', r'\u0085')
+    )
+
+
+class PartBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    kind: Literal['text','markdown','image','file','audio','diff']
+    text: str = ''
+    path: str = ''
+    name: str = ''
+    media_type: str = ''
+    files: list[dict] = Field(default_factory=list)
+    source: str = ''
+
+
+class TargetBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    platform: str
+    channel: str
+    thread: str | None = None
+
+
+class QQForwardMetaBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    source: str | None = None
+    summary: str | None = None
+    prompt: str | None = None
+    news: list[str] | None = None
+
+
+class SendBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    request_key: str = Field(min_length=1)
+    parts: list[PartBody] = Field(min_length=1)
+    target: TargetBody | None = None
+    mode: Literal['display','c2c'] = 'display'
+    destination: Literal['existing','new_thread'] = 'existing'
+    title: str = ''
+    source_label: str = ''
+    model: str | None = None
+    harness: str | None = None
+    replace_message_id: str | None = None
+    reply_to_message_id: str | None = None
+    qq_forward: bool = False
+    qq_forward_meta: QQForwardMetaBody | None = None
+
+
+class OperationBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    operation: str = Field(min_length=1)
+    payload: dict = Field(default_factory=dict)
+
+
+class DeliveryRecoveryBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    replacement_delivery_id: str = Field(min_length=1)
+    evidence: str = Field(min_length=1)
+
+
+class IntegrateSubmitBody(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    request_key: str = Field(min_length=1)
+    deployment_target: str = Field(min_length=1)
+    repository: str = Field(min_length=1)
+    commit: str = Field(min_length=7)
+    task_sources: list[str] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+    note: str = ''
+    escalate: bool = False
+
+
+DOCS = '''# Cortex task API v1
+Call with native curl --noproxy '*' and X-Cortex-Task: <current task token>, or use cortex-send (idempotent retry across 18184 restarts).
+A task token grants no action beyond the task's actual authorization.
+
+POST /cortex/v1/send
+{"request_key":"stable-per-operation","parts":[{"kind":"file","path":"/absolute/file","name":"report.pdf"}],"target":{"platform":"slack","channel":"C...","thread":"..."},"mode":"display"}
+Omit target to use this task's conversation. File sends must be explicit API operations.
+mode="display" delivers human-visible content (including cross-channel/QQ-group posters for watching users) without waking any target agent; add destination="new_thread" and optional title to thread multi-part posters under one new root message, or reply_to_message_id on QQ.
+To actively compress a QQ display message (single text, multiple text nodes, images, or mixed text+images) into one QQ merged-forward card regardless of character length, set qq_forward=true (and optional qq_forward_meta={"source?":"card title","summary?":"footer","prompt?":"list preview","news?":["line1",...]} to customize outer preview lines without exposing inner text). Each text/markdown/image part becomes ordered node(s) inside one forward card; markdown inside qq_forward stays text instead of auto-rendering PNGs.
+For a Slack channel main conversation, omit thread or use null; the legacy aliases "main" and "" are equivalent. A thread reply uses its parent message timestamp.
+Returns 202 {delivery_id,status_url,state}. Accepted is NOT delivered.
+Keep source files available until delivered. Do not create a second request after a timeout.
+Retry using the same request_key. Never reuse a key for a different operation; retries resolve to its original delivery. Active payload/target conflicts return 409.
+
+GET /cortex/v1/status/{delivery_id}?version=1&wait=20
+Returns durable state, per-part receipts, errors and, for C2C, target consumption/disposition.
+An unchanged version may wait boundedly; retry_after suggests when to check again.
+Pending/sending/retrying are work in progress. delivery_unknown invokes record readback/retry.
+Only delivered confirms the chosen delivery path: native platform visibility for
+display/visible C2C, or durable target Inbox delivery for hidden C2C (receipts have
+hidden=true and destination=target_inbox). delivery_failed reports the cause.
+After task expiry, use an authorized successor task in the same conversation to inspect the ID.
+The expired token is never restored. Lease termination does not cancel accepted delivery.
+
+POST /cortex/v1/retry/{delivery_id}
+Retry failed/unknown delivery after restoring the source or correcting its cause.
+Delivered parts are preserved; retries inspect platform records first.
+
+POST /cortex/v1/recovery/{delivery_id} {"replacement_delivery_id":"...","evidence":"verified native readback and correspondence to the original request"}
+After an authorized caller verifies an explicit compensating delivery, associate it with the failed original.
+The replacement must be delivered; the original failure and receipts remain unchanged. This does not resend or infer recovery from other successful traffic.
+Status includes business_recovery; normal authorization applies to both deliveries.
+
+GET /cortex/v1/resources?session_id=optional reports this task's (or a private child session's) actual cgroup memory budget, current usage, and available tiers (light=512m, default=1g, medium=2g, heavy=4g, max=6g).
+GET /cortex/v1/context/preview?session_id=... returns reconstructed historical context and its size; current instructions remain separately loaded.
+GET /cortex/v1/context/status?session_id=optional reports input_tokens, peak_input_tokens, turns_since_reset,
+active_watches_count, pending_rebuild, and recommended_action (none/consider_task_close_reset/reset_recommended).
+POST /cortex/v1/context/rebuild {"request_key":"...","session_id":"optional","mode":"task_close","reason":"...","completed":["..."],"active":["..."],"keep_recent_turns":1,"force":false}
+schedules at the next model turn, preserving the running one. task_close can skip at low watermarks;
+epoch clears prior history and returns 409 with active_watches_present unless forced. The old minimal body retains legacy behavior.
+Public/semi-public status and rebuild are self-only; status omits identifying metadata.
+GET /cortex/v1/context/history?session_id=... returns source-linked continuation decisions; cortex-context history --usage joins retained native usage locally.
+POST /cortex/v1/memory {"tier":"4g","reason":"task purpose","session_id":"optional"} (or {"target_bytes":total_limit,"reason":"..."} / {"action":"release"}) adjusts or releases this session's (or a private child session's) memory limit directly from the host control plane.
+The same shared allocator decides capacity; near-limit workers also request automatically.
+GET /cortex/v1/targets?query=...
+Subscriptions (current channel/group; selectors do not grant read permission):
+GET/POST /cortex/v1/subscriptions, GET/PUT/DELETE /cortex/v1/subscriptions/{id}
+JSON options: type (required), source, subject, filters (exact top-level fields),
+session_id (defaults to current), mode (queue/steer), busy (queue/drop/skip),
+cooldown (seconds), coalesce (drop/merge/replace), once, expires (epoch), mutex.
+GET /cortex/v1/history?limit=15&query=...&human_only=true
+Options: session_id, cursor, view, query, regex, sender, human_only, include_activity,
+after/before/around (Slack ts; QQ message IDs, with ts:<epoch> or ISO time for after/before),
+context (neighbors per side, default 0), message_id (one complete message), max_bytes (default 8500; 0 unlimited), full.
+Use the returned next_cursor with the same filters; drop around for the older continuation.
+Slack coverage describes the scanned window, not a workspace-wide search.
+GET /cortex/v1/media?session_id=...&reference=...
+Accepts message IDs, <message_id>:<index>, or full context media tokens (including :image:available_by_tool and :forward_node=<path>).
+Fetched images are registered for this turn: read the returned path directly, or call cortex_task.input_images and cortex_task.view_image(image_index=...) when using cortex_task MCP.
+POST /cortex/v1/operation {"operation":"adapter operation","payload":{...}}
+Adapter operations are described below when available for this task's platform.
+QQ original-message search/quote use forward.search and forward.quote here, not /send.
+Discover schemas with operation=catalog; these operations require an authorized live QQ input.
+C2C uses send mode=c2c: a durable target Inbox item. QQ public/semi-public targets
+hide the IM push. All channels of the current Slack workspace are treated as
+private and retain visible C2C delivery, including native work-thread creation.
+For a new Slack work thread, add destination=new_thread and optional title, model, and harness.
+Target names the receiving channel (or a registered thread used as its template).
+Status returns the created target thread and the recipient's consumption state.
+History/media stay in their existing source, not a new copy of all messages.
+
+Errors: 401 unknown lease, 410 inactive/expired lease, 403 context access,
+404 unknown record, 409 conflicting request.
+'''
+
+
+def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_bridge=None, loaded_generation=None,media_reader=None,session_bindings=None,route_table=None,activity=None,service_config=None,catalog=None):
+    """authorize(context,target,operation) may enforce actual task/ingress authority.
+
+    No component-name whitelist substitutes for that context. Private task clients
+    remain responsible for acting only within their owner authorization.
+    """
+    async def permitted(lease, target, operation, *, session_id=None):
+        archive_only = getattr(route_table, 'qq_archive_only', None)
+        if (target.platform == 'qq' and operation in {'display', 'c2c', 'recovery'}
+                and archive_only and archive_only(target.channel)):
+            raise HTTPException(403, detail={'code': 'qq_archive_only'})
+        source = store.session(lease['session_id'])
+        from .service_auth import coordinator_slack_target, session_target_allowed
+        worker = None
+        if (operation == 'c2c' and session_id is None and target.thread
+                and coordinator_slack_target(source, target)):
+            # Resolve an existing durable route only; don't create a binding
+            # as a side effect of an authorization check.
+            rows = store.db.execute("""SELECT session_id FROM sessions
+                WHERE json_extract(data,'$.target.platform')='slack'
+                  AND json_extract(data,'$.target.channel')=?
+                  AND json_extract(data,'$.target.thread')=?
+                  AND json_extract(data,'$.config.execution_base_session') IS NULL
+                  AND coalesce(json_extract(data,'$.config.ephemeral'),0)=0
+                LIMIT 2""", (target.channel, target.thread)).fetchall()
+            if len(rows) == 1:
+                worker = store.session(rows[0]['session_id'])
+        if not session_target_allowed(service_config or {}, source, target, operation,
+                                      session_id, target_session=worker):
+            if operation in {'read', 'discover', 'context_preview', 'resources'}:
+                raise HTTPException(404, detail={'code': 'session_not_found'})
+            raise HTTPException(403, detail={'code': 'public_target_isolation' if source.config.get('public')
+                                            else 'semi_public_target_isolation'})
+        if authorize:
+            result = authorize(lease, target, operation)
+            if asyncio.iscoroutine(result):
+                result = await result
+            if not result:
+                if operation in {'read', 'discover', 'context_preview', 'resources'}:
+                    raise HTTPException(404, detail={'code': 'session_not_found'})
+                raise HTTPException(403, detail={'code': 'task_context_access'})
+
+    @asynccontextmanager
+    async def lifespan(app):
+        from .egress import OutputProcessor
+        from .maintenance import Maintenance
+        notify_state = (Path(service_config['state_dir']) / 'learning-feed-notify.json'
+                        if isinstance(service_config, dict) and service_config.get('state_dir') else None)
+        notify_cfg = (Path(service_config.get('config_file') or (Path(service_config['state_dir']) / 'config.json'))
+                      if notify_state is not None else None)
+        maintenance=Maintenance(store, state_dir=service_config.get('state_dir') if isinstance(service_config, dict) else None,
+                                notify_config_path=notify_cfg, notify_state_path=notify_state)
+        maintenance_task=asyncio.create_task(maintenance.run()) if run_delivery else None
+        output = OutputProcessor(store)
+        formatter = asyncio.create_task(output.run()) if run_delivery else None
+        incident_task=asyncio.create_task(incident_bridge.run()) if incident_bridge else None
+        task = asyncio.create_task(delivery.run()) if run_delivery else None
+        background={'delivery':task,'formatter':formatter,'maintenance':maintenance_task,'incidents':incident_task}
+        app.state.background=background;app.state.stopping=False;app.state.started_at=time.time()
+        def completed(name,finished):
+            if app.state.stopping or finished.cancelled():return
+            exc=finished.exception()
+            if exc:store.incident('background:'+name,{'code':'background_loop_failed','detail':str(exc),'loop':name})
+        for name,job in background.items():
+            if job:job.add_done_callback(lambda done,label=name:completed(label,done))
+        async def drain_background():
+            app.state.stopping=True
+            delivery.stop.set();delivery.wake.set();output.stop.set();maintenance.stop.set()
+            if incident_bridge:incident_bridge.stop.set()
+            await asyncio.gather(*(job for job in background.values() if job is not None),return_exceptions=True)
+        app.state.drain_background=drain_background
+        try:
+            yield
+        finally:
+            await drain_background()
+            await delivery.close()
+
+    app = FastAPI(title='Cortex', version='1', lifespan=lifespan)
+    from .service_auth import ServiceAuth, service_credential, service_table
+    auth_config = service_config or {}
+    service_specs = service_table(auth_config)
+    producer_scope = host_setting('CORTEX_SCOPED_MESSAGE_PRODUCER') or {}
+    scoped_service = producer_scope.get('service')
+    paper = service_specs.get(scoped_service)
+    paper_identity = None
+    if paper is not None:
+        # The on-disk allowlist is empty so older generations fail closed.
+        # Only the message API with its matching scope checks enables it.
+        operations = scoped_message_producer.OPERATIONS if paper.get('operations') == [] else ()
+        scoped_paper = {**paper, 'operations': operations}
+        auth_config = {**auth_config, 'services': {**service_specs, scoped_service: scoped_paper}}
+        paper_identity = ServiceAuth({'services': {scoped_service: {**paper, 'operations': ['identify']}}})
+    service_auth = ServiceAuth(auth_config)
+
+    @app.middleware('http')
+    async def enforce_scoped_producer_operations(request, call_next):
+        # Also cover loopback-only routes that do not call authenticated().
+        credential = service_credential(request.headers)
+        if paper_identity and credential and not scoped_message_producer.allows_http(request.method, request.url.path):
+            try:
+                paper_identity.authenticate(credential, '127.0.0.1', operation='identify')
+            except PermissionError:
+                pass
+            else:
+                return JSONResponse(status_code=403, content={'detail': {'code': 'companion_operation_forbidden'}})
+        return await call_next(request)
+
+    def service_principal(request):
+        try:
+            route = getattr(request.scope.get('route'), 'path', request.url.path)
+            return service_auth.authenticate(service_credential(request.headers), request.client.host if request.client else '',
+                                             operation=f'{request.method} {route}')
+        except PermissionError as exc:
+            raise HTTPException(403, detail={'code': str(exc)}) from exc
+
+    def service_context(principal):
+        # A service has one producer identity, not a renewable fake user lease.
+        # Keep the original identity so rolling upgrades retain receipts and input keys.
+        from .contracts import Session
+        sid = 'companion:'+principal.name
+        target = Target(**principal.config['default_target'])
+        try:store.session(sid)
+        except KeyError:
+            store.put_session(Session(sid,target,principal.config.get('workspace','/tmp'),
+                config={'companion':True,'caller_service':principal.name,'execution_base_session':sid}), default_mode='steer')
+        return {'session_id':sid,'task_id':'companion:'+principal.name,
+                'caller_service':principal.name,'context':{'default_target':asdict(target)}}
+
+    def authenticated(request, task):
+        if service_credential(request.headers) is not None:
+            return service_context(service_principal(request))
+        return lease(task)
+
+    def _parse_target(raw_target) -> Target:
+        if not isinstance(raw_target, dict):
+            raise HTTPException(422, detail={'code': 'invalid_target'})
+        platform = str(raw_target.get('platform') or '').strip()
+        channel = str(raw_target.get('channel') or '').strip()
+        if not platform or not channel:
+            raise HTTPException(422, detail={'code': 'invalid_target'})
+        raw_thread = raw_target.get('thread')
+        thread = str(raw_thread).strip() if raw_thread is not None and str(raw_thread).strip() else None
+        return Target(platform=platform, channel=channel, thread=thread)
+
+    @app.get('/cortex/v1/service/deliveries')
+    async def service_deliveries(request:Request,request_key:str|None=None):
+        principal=service_principal(request)
+        context=service_context(principal)
+        if request_key:
+            row=store.db.execute('SELECT delivery_id FROM deliveries WHERE source_session=? AND request_key=?',
+                (context['session_id'],request_key)).fetchone()
+            if not row:return {'delivery':None}
+            value=store.delivery(row[0]);value.pop('parts',None);value.pop('request',None)
+            return {'delivery':value}
+        counts={row[0]:row[1] for row in store.db.execute('SELECT state,count(*) FROM deliveries WHERE source_session=? GROUP BY state',(context['session_id'],))}
+        return {'counts':counts}
+
+    @app.post('/cortex/v1/service/sessions/dispatch',status_code=202)
+    async def service_dispatch(request:Request):
+        from dataclasses import replace
+        from .ingress import Ingress
+        from .contracts import IngressContext,MessageRequest
+        principal=service_principal(request)
+        body=await request.json()
+        if not body.get('request_key'):
+            raise HTTPException(422,detail={'code':'request_key_required'})
+        from .events.http import event_error, fact
+        event = fact(principal, body['event'], 'dispatch') if 'event' in body else None
+        if event and event['event_id'] != body['request_key']:
+            raise HTTPException(422,detail={'code':'event_id_must_match_request_key'})
+        ingress=Ingress(store,bindings=session_bindings)
+        target=delivery.normalize_target(_parse_target(body.get('target',principal.config['default_target'])))
+        try:session=await ingress.resolve(target,body.get('session_id'))
+        except KeyError as exc:raise HTTPException(404,detail={'code':'session_not_found'}) from exc
+        if event:
+            from .events.subscriptions import current_session
+            try:
+                session = current_session(store, session.session_id)
+            except KeyError as exc:
+                raise HTTPException(404,detail={'code':'session_not_found'}) from exc
+        if session.config.get('public'):
+            raise HTTPException(403,detail={'code':'companion_requires_private_work_session'})
+        scope=body.get('execution_scope')
+        if scope:
+            from .execution_scope import execution_session
+            session=execution_session(store,session,scope)
+            session=replace(session,config={**session.config,'companion':True,'caller_service':principal.name})
+            store.put_session(session)
+        parts=tuple(Part(**p) for p in body.get('parts',[]))
+        if not parts:
+            raise HTTPException(422,detail={'code':'parts_required'})
+        context=IngressContext(source_key='companion:'+principal.name+':'+body['request_key'],
+            actor='companion:'+principal.name,kind='c2c',source_context={'caller_service':principal.name,
+                'execution_scope':scope,'request_key':body['request_key'],
+                **({'event_direct_private':True} if event else {})})
+        message = MessageRequest(target=target,session_id=session.session_id,parts=parts,mode=body.get('input_mode','queue'))
+        if event is None:
+            return asdict(await ingress.submit(message,context=context))
+        from .events import publish
+        try:
+            # The original submit has resolved an existing binding and passes
+            # only Parts, without reference preparation or platform awaits.
+            with store.tx():
+                result = await ingress.submit(message,context=context)
+                publish(store, **event, existing_item_id=result.item_id)
+        except ValueError as exc:
+            raise event_error(exc) from exc
+        return asdict(result)
+
+    @app.get('/cortex/v1/service/sessions/{session_id}/status')
+    async def service_session_status(session_id:str,request:Request,request_key:str|None=None):
+        principal=service_principal(request)
+        try:session=store.session(session_id)
+        except KeyError as exc:raise HTTPException(404,detail={'code':'session_not_found'}) from exc
+        params=[session_id]
+        where='session_id=?'
+        if request_key:
+            where+=' AND source_key=?';params.append('companion:'+principal.name+':'+request_key)
+        inputs=[dict(row) for row in store.db.execute('SELECT item_id,state,disposition,turn_id,error,source_key FROM inbox WHERE '+where+' ORDER BY created DESC LIMIT 20',params)]
+        turn_ids=[row['turn_id'] for row in inputs if row['turn_id']]
+        turns=[dict(row) for row in store.db.execute('SELECT turn_id,state,started,finished,native_session_id,result FROM turns WHERE session_id=? ORDER BY started DESC LIMIT 5',(session_id,)) if not request_key or row['turn_id'] in turn_ids]
+        return {'session_id':session_id,'caller_service':principal.name,'target':asdict(session.target),
+                'harness':session.harness,'inputs':inputs,'turns':turns,
+                'active_turn':dict(store.active_turn(session_id) or {})}
+
+    @app.post('/cortex/v1/service/sessions/{session_id}/interrupt')
+    async def service_interrupt(session_id:str,request:Request):
+        from .ingress import Ingress
+        from .contracts import IngressContext,InterruptTurn
+        principal=service_principal(request)
+        body=await request.json()
+        if 'expected_turn_id' not in body or not body.get('request_key'):
+            raise HTTPException(422,detail={'code':'bound_turn_and_request_key_required'})
+        try:session=store.session(session_id)
+        except KeyError as exc:raise HTTPException(404,detail={'code':'session_not_found'}) from exc
+        result=await Ingress(store,bindings=session_bindings).submit(
+            InterruptTurn(target=session.target,session_id=session_id,expected_turn_id=body['expected_turn_id'],force=bool(body.get('force',False))),
+            context=IngressContext(source_key='companion-interrupt:'+principal.name+':'+body['request_key'],
+                actor='companion:'+principal.name,kind='c2c',source_context={'caller_service':principal.name}))
+        return asdict(result)
+    if activity is None:
+        from .egress.activity import ActivityHub
+        activity=ActivityHub()
+    app.state.activity=activity
+
+    def local_adapter(request):
+        from ipaddress import ip_address
+        try:local=request.client is not None and ip_address(request.client.host).is_loopback
+        except ValueError:local=False
+        if not local:
+            raise HTTPException(403,detail='local_adapter_required')
+
+    @app.get('/cortex/v1/activity/snapshot')
+    async def activity_snapshot(request:Request):
+        local_adapter(request)
+        return activity.snapshot()
+
+    @app.get('/cortex/v1/activity/stream')
+    async def activity_stream(request:Request):
+        local_adapter(request)
+        async def stream():
+            async with activity.subscribe() as queue:
+                while not await request.is_disconnected():
+                    try:event=await asyncio.wait_for(queue.get(),15)
+                    except TimeoutError:
+                        yield ': keepalive\n\n';continue
+                    if event is None:return
+                    yield 'data: '+sse_event(event)+'\n\n'
+        return StreamingResponse(stream(),media_type='text/event-stream',headers={'Cache-Control':'no-cache'})
+
+    def lease(cortex):
+        try:
+            return store.lease(cortex or '')
+        except PermissionError as exc:
+            raise HTTPException(401 if str(exc)=='task_lease_unknown' else 410, detail={'code': str(exc)}) from exc
+
+    from .events.http import mount as mount_events
+    mount_events(app, store, service_principal=service_principal, lease=lease, permitted=permitted, bindings=session_bindings)
+
+    @app.get('/health')
+    async def health(liveness: bool = False):
+        loops={name:not job.done() for name,job in getattr(app.state,'background',{}).items() if job is not None}
+        draining=getattr(app.state,'stopping',False)
+        identity = {'draining':draining,'service':'cortex','version':'0.1.0','pid':os.getpid(),
+                    'loaded_generation':loaded_generation,'background_loops':loops}
+        if liveness:
+            # The Watchdog needs a fresh PID and loop status, not the ledger.
+            # Keep full /health authoritative for business/incident probes.
+            return {'ok':bool(loops) and all(loops.values()), 'health_semantics':'process-liveness', **identity}
+        from .message_health import read_health
+        started_at=getattr(app.state,'started_at',0)
+        if store.path == ':memory:':
+            ledger = read_health(store, loops, started_at, draining)
+        else:
+            # Coalesce probes from the Router, Watchdog and diagnostics; the
+            # worker owns its SQLite connection, not the event loop's Store.
+            if (sample := getattr(app.state, 'health_sample', None)) is None or sample.done():
+                from .message_health import read_health_file
+                sample = app.state.health_sample = asyncio.create_task(
+                    asyncio.to_thread(read_health_file, store.path, loops, started_at, draining))
+            ledger = await asyncio.shield(sample)
+        ledger = dict(ledger)
+        bridge_error=incident_bridge.error if incident_bridge else None
+        return {'ok':not ledger.get('ledger_unavailable') and not ledger['functional_failures'] and bridge_error is None and (draining or all(loops.values())),
+                **identity, 'health_semantics':'service-availability',
+                'incident_bridge':{'configured':incident_bridge is not None,'error':bridge_error,
+                                   'pending_samples':ledger.pop('pending_samples',None)}, **ledger}
+
+    @app.exception_handler(CortexError)
+    async def cortex_error(request, error):
+        status = 413 if error.code=='task_transfer_limit' else (400 if error.code=='invalid_media_reference' else 502)
+        return JSONResponse(status_code=status, content={'error': error.to_dict()})
+
+    @app.get('/cortex/v1/docs', response_class=PlainTextResponse)
+    async def docs(x_cortex_task:str|None=Header(None)):
+        text=DOCS
+        if x_cortex_task:
+            context=lease(x_cortex_task);session=store.session(context['session_id'])
+            provider=delivery.providers.get(session.target.platform)
+            if provider and hasattr(provider,'task_docs'):text+='\n'+provider.task_docs(session)
+        return text
+
+    @app.post('/cortex/v1/operation')
+    async def operation(body:OperationBody,x_cortex_task:str|None=Header(None)):
+        context=lease(x_cortex_task);session=store.session(context['session_id'])
+        from .egress.native_quote import FORWARD_DENIED, FORWARD_OPERATIONS
+        if body.operation in FORWARD_OPERATIONS and session.target.platform != 'qq':
+            raise HTTPException(403, detail={'code': FORWARD_DENIED})
+        await permitted(context,session.target,body.operation)
+        provider=delivery.providers.get(session.target.platform)
+        if provider is None or not hasattr(provider,'operation'):
+            raise HTTPException(404,detail={'code':'adapter_operation_unavailable'})
+        return await provider.operation(context,session,body.operation,body.payload)
+
+    async def submit(body, context):
+        from .egress.native_quote import FORWARD_KEY_PREFIX, FORWARD_PART_PREFIX
+        if (body.request_key.startswith(FORWARD_KEY_PREFIX)
+                or any(p.source.startswith(FORWARD_PART_PREFIX) for p in body.parts)):
+            raise HTTPException(422, detail={'code': 'internal_output_fields_forbidden'})
+        source=store.session(context['session_id'])
+        origin=Target(**context['context']['default_target']) if context['context'].get('default_target') else source.target
+        target=delivery.normalize_target(Target(**body.target.model_dump()) if body.target else origin)
+        await permitted(context,target,body.mode)
+        try:
+            # A channel is an address/configuration scope, not a recipient
+            # model conversation. Preserve retries of already-accepted jobs.
+            # Exception: in QQ coordinator mode, same-group background subthreads,
+            # linked Slack coordinator workers, and direct spawned callbacks
+            # report back directly to their coordinator root `qq:<gid>`.
+            is_semi_public_qq_root = False
+            coordinator_child = False
+            if body.mode=='c2c' and target.platform=='qq' and not target.thread and body.destination=='existing':
+                tmpl_fn=getattr(session_bindings,'template',None)
+                probe=(tmpl_fn(Target('qq',target.channel)) if tmpl_fn else None)
+                if probe is None:
+                    probe=next((s for s in store.route_sessions() if s.target==Target('qq',target.channel)),None)
+                if probe and probe.config.get('qq_thread_mode') == 'coordinator':
+                    same_group_qq_child = (
+                        source.target.platform == 'qq'
+                        and source.target.channel == target.channel
+                        and source.session_id != f'qq:{target.channel}'
+                    )
+                    linked_slack_ch = str(probe.config.get('coordinator_slack_channel') or '').strip()
+                    linked_slack_child = (
+                        source.target.platform == 'slack'
+                        and (
+                            (linked_slack_ch and source.target.channel == linked_slack_ch)
+                            or str(source.config.get('coordinator_qq_group') or '') == target.channel
+                            or str(source.config.get('c2c_parent_session_id') or '') == f'qq:{target.channel}'
+                        )
+                    )
+                    coordinator_child = bool(same_group_qq_child or linked_slack_child)
+                is_semi_public_qq_root=bool(probe and probe.config.get('semi_public') and not coordinator_child)
+            if body.mode=='c2c' and (target.platform=='slack' or is_semi_public_qq_root) and not target.thread and body.destination=='existing':
+                prior=store.db.execute('SELECT request FROM deliveries WHERE source_session=? AND request_key=?',
+                    (context['session_id'],body.request_key)).fetchone()
+                prior_request=json.loads(prior['request'] or '{}') if prior is not None else None
+                if prior is None or (isinstance(prior_request,dict) and prior_request.get('destination')=='new_thread'):
+                    body=body.model_copy(update={'destination':'new_thread'})
+            elif body.title.strip() and body.destination=='existing' and not coordinator_child:
+                prior=store.db.execute('SELECT request FROM deliveries WHERE source_session=? AND request_key=?',
+                    (context['session_id'],body.request_key)).fetchone()
+                prior_request=json.loads(prior['request'] or '{}') if prior is not None else None
+                if prior is not None and isinstance(prior_request,dict) and prior_request.get('destination')!='new_thread':
+                    pass
+                elif (body.mode in {'display','c2c'} and target.platform in {'slack','qq'}
+                      and not target.thread and not body.replace_message_id and not body.reply_to_message_id):
+                    body=body.model_copy(update={'destination':'new_thread'})
+                else:
+                    raise HTTPException(422,detail={'code':'title_requires_new_thread'})
+            parts=tuple(Part(**p.model_dump()) for p in body.parts)
+            original=[asdict(p) for p in parts]
+            request={'original_parts':original,'source_turn_id':context['task_id']}
+            if context.get('caller_service'):request['caller_service']=context['caller_service']
+            if body.source_label.strip():request['source_label']=body.source_label.strip()
+            if (body.model is not None or body.harness is not None) and (body.destination!='new_thread' or body.mode!='c2c'):
+                raise HTTPException(422,detail={'code':'model_selection_requires_new_thread'})
+            if body.replace_message_id:
+                if body.mode!='display' or body.destination!='existing':
+                    raise HTTPException(422,detail={'code':'replacement_requires_existing_display'})
+                request['replace_message_id']=body.replace_message_id
+            if body.qq_forward_meta is not None and not body.qq_forward:
+                raise HTTPException(422,detail={'code':'qq_forward_meta_requires_qq_forward'})
+            if any({'forward_bundle','forward','forward_reason','forward_meta'} & qq_presentation_options(part).keys() for part in parts):
+                raise HTTPException(422,detail={'code':'qq_forward_source_options_forbidden'})
+            for part in parts:
+                if part.kind in {'text','markdown'} and (part.path or part.files):
+                    raise HTTPException(422,detail={'code':'text_part_media_fields_forbidden'})
+                if part.kind=='diff' and part.path:
+                    raise HTTPException(422,detail={'code':'diff_part_path_forbidden'})
+            if body.qq_forward:
+                if body.mode!='display' or body.destination!='existing' or target.platform!='qq' or body.replace_message_id:
+                    raise HTTPException(422,detail={'code':'qq_forward_requires_qq_display'})
+                if any(part.kind not in {'text','markdown','image'} for part in parts):
+                    raise HTTPException(422,detail={'code':'qq_forward_unsupported_part_kind'})
+                request['qq_forward']=True
+                forward_meta=normalize_qq_forward_meta(body.qq_forward_meta)
+                if forward_meta:
+                    request['qq_forward_meta']=forward_meta
+            if body.reply_to_message_id:
+                if body.mode!='display' or body.destination!='existing':
+                    raise HTTPException(422,detail={'code':'reply_to_requires_existing_display'})
+                request['reply_to_message_id']=str(body.reply_to_message_id).strip()
+            elif (
+                body.mode=='display'
+                and body.destination=='existing'
+                and target.platform=='qq'
+                and target.thread
+                and not body.qq_forward
+                and not str(target.thread).strip().startswith(('c2c-','sched-'))
+                and not all(is_markdown_image_part(part) for part in parts)
+            ):
+                request['reply_to_message_id']=str(target.thread).strip()
+                request['implicit_reply_to']=True
+            if body.destination=='new_thread':
+                if body.mode not in {'c2c','display'} or target.platform not in {'slack','qq'}:
+                    raise HTTPException(422,detail={'code':'new_thread_requires_slack_c2c'})
+                request={**request,'destination':'new_thread','requested_target':asdict(target),
+                         'title':body.title,'original_parts':original,'source_turn_id':context['task_id']}
+                if body.model is not None:request['model']=body.model
+                if body.harness is not None:request['harness']=body.harness
+            existing=Egress(store).resolve_retry(context['session_id'],body.request_key,
+                target if body.target else None,parts,mode=body.mode,request=request,
+                normalize_target=delivery.normalize_target)
+            if existing:
+                delivery_id=existing
+            else:
+                for part in parts:
+                    if part.kind!='diff':
+                        for media_path in part_media_paths(part):
+                            path=Path(media_path)
+                            if not path.is_absolute() or not path.is_file():
+                                raise ValueError('file path must name an existing absolute regular file')
+                            if source.config.get('public') and not path.resolve().is_relative_to(Path(source.workspace).resolve()):
+                                raise HTTPException(403,detail={'code':'public_source_isolation'})
+                if body.mode=='c2c':
+                    template_factory=getattr(session_bindings,'template',None)
+                    channel_template=(template_factory(Target(target.platform,target.channel))
+                        if template_factory and target.platform in {'slack','qq'} and body.destination=='new_thread' else None)
+                    if channel_template is not None and channel_template.config.get('public'):
+                        channel_template=None
+                    matches=([channel_template] if channel_template else
+                        [s for s in store.route_sessions() if not s.config.get('ephemeral') and s.target==target])
+                    # Core-created threads already own their exact binding;
+                    # the legacy router may only know the channel session.
+                    if not matches and session_bindings and target.platform in {'slack','qq'}:
+                        session_bindings.resolve(target)
+                        matches=[s for s in store.route_sessions() if not s.config.get('ephemeral') and s.target==target]
+                    if (target.platform=='slack' and not matches
+                            and (not scoped_service or context.get('caller_service') != scoped_service)):
+                        matches=[s for s in store.route_sessions() if not s.config.get('ephemeral')
+                                 and s.target==Target('slack',target.channel)
+                                 and (body.destination=='new_thread' or s.config.get('session_scope','channel')=='channel')]
+                    if target.platform=='qq' and body.destination=='new_thread':
+                        if not matches:
+                            matches=[s for s in store.route_sessions() if not s.config.get('ephemeral')
+                                     and s.target==Target('qq',target.channel)]
+                        matches=[s for s in matches if not s.config.get('public')]
+                    if len(matches)!=1:
+                        raise HTTPException(409,detail={'code':'c2c_target_session_not_unique_or_public'})
+                    if body.destination=='new_thread':
+                        if channel_template:
+                            request['channel_binding']={'target':asdict(channel_template.target),'workspace':channel_template.workspace}
+                        else:
+                            request['template_session']=matches[0].session_id
+                        from .model_selection import resolve_spawn_choice,default_choice
+                        choice=await resolve_spawn_choice(store,matches[0],target=target,model=body.model,harness=body.harness,catalog=catalog)
+                        request['model_choice']=choice or default_choice(store,matches[0],target)
+                    elif matches[0].target!=target:
+                        request={**request,'original_parts':original,'target_session':matches[0].session_id,'source_turn_id':context['task_id']}
+                # All message types use the same durable Outbox. Formatting is
+                # background work as well; no renderer can hold a file POST open.
+                delivery_id=Egress(store).send(context['session_id'],body.request_key,target,parts,mode=body.mode,
+                                       request=request,source_target=origin,prepared=False)
+        except ValueError as exc:
+            raise HTTPException(409 if 'request_key' in str(exc) else 422,detail={'code':str(exc)}) from exc
+        delivery.wake.set();row=store.delivery(delivery_id)
+        return {'delivery_id':delivery_id,'state':row['state'],'status_url':f'/cortex/v1/status/{delivery_id}'}
+
+    @app.post('/cortex/v1/send', status_code=202)
+    async def send(body:SendBody, request:Request, x_cortex_task:str|None=Header(None)):
+        context = authenticated(request, x_cortex_task)
+        if scoped_service and context.get('caller_service') == scoped_service:
+            if not scoped_message_producer.allows_send(body, slack_channel=producer_scope['slack_channel'],
+                                                       qq_group=producer_scope['qq_group']):
+                raise HTTPException(403, detail={'code': producer_scope.get('denied_code', 'scoped_message_forbidden')})
+            return await submit(body, context)
+        from .preferences.notify import destination, SERVICE
+        from .service_client import DEFAULT_CONFIG
+        key = re.fullmatch(r'(?:learning-feed-root:\d{4}-\d{2}-\d{2}|preference-log-root:\d{4}-\d{2}-\d{2}|pref-change:rev[1-9][0-9]*)',
+                           body.request_key)
+        target = Target(**body.target.model_dump()) if body.target else None
+        from .service_auth import restricted_c2c_allowed
+        scope = service_specs.get(context.get('caller_service'), {}).get('restricted_c2c')
+        if scope is not None and not restricted_c2c_allowed(scope, body, target):
+            raise HTTPException(403, detail={'code': 'restricted_service_c2c_forbidden'})
+        if not key and context.get('caller_service') != SERVICE:
+            return await submit(body, context)
+        root_cfg = service_auth.config
+        config_path = root_cfg.get('config_file') or (
+            Path(root_cfg['state_dir']) / 'config.json' if root_cfg.get('state_dir') else DEFAULT_CONFIG
+        )
+        feed_target, daily_log = destination(config_path)
+        old_root = body.request_key.startswith('learning-feed-root:')
+        new_root = body.request_key.startswith('preference-log-root:')
+        key = key and not ((old_root and daily_log) or (new_root and not daily_log))
+        in_feed = target and (target.platform, target.channel) == (feed_target['platform'], feed_target['channel'])
+        if (in_feed and key) or context.get('caller_service') == SERVICE:
+            if not (key and in_feed and body.mode == 'display' and
+                    bool(target.thread) == body.request_key.startswith('pref-change:') and
+                    body.destination == 'existing' and not any((
+                        body.title, body.model, body.harness, body.replace_message_id,
+                        body.reply_to_message_id, body.qq_forward, body.qq_forward_meta,
+                    )) and all(part.kind in {'text', 'markdown'} for part in body.parts)):
+                raise HTTPException(403, detail={'code': 'invalid_preference_notification'})
+            # Validate the original lease/producer before assigning one durable
+            # identity shared by live writes and later credential-based retries.
+            if context.get('caller_service') not in (None, SERVICE):
+                raise HTTPException(403, detail={'code': 'invalid_preference_notification_producer'})
+            await permitted(context, target, 'display')
+            from .service_auth import Principal
+            context = service_context(Principal(SERVICE, {'default_target': feed_target}))
+        return await submit(body, context)
+
+    @app.post('/cortex/v1/integrate/submit', status_code=202)
+    async def integrate_submit(body:IntegrateSubmitBody, request:Request, x_cortex_task:str|None=Header(None)):
+        from . import integration as _integration
+        context = authenticated(request, x_cortex_task)
+        source = store.session(context['session_id'])
+        if source.config.get('public'):
+            raise HTTPException(403, detail={'code': 'public_source_isolation'})
+        origin = Target(**context['context']['default_target']) if context['context'].get('default_target') else source.target
+        canonical_origin = delivery.normalize_target(origin)
+        registry_path = Path(os.environ.get('CORTEX_INTEGRATION_REGISTRY') or _integration.DEFAULT_REGISTRY)
+        config_path = Path(os.environ.get('CORTEX_CONFIG_PATH') or _integration.DEFAULT_CONFIG)
+        try:
+            job_status = await asyncio.to_thread(
+                _integration.enqueue_submission,
+                registry_path,
+                name=body.deployment_target,
+                repository=body.repository,
+                commit=body.commit,
+                source_session=source.session_id,
+                source_target=asdict(canonical_origin),
+                task_sources=body.task_sources,
+                evidence=body.evidence,
+                note=body.note,
+                request_key=body.request_key,
+                escalate=body.escalate,
+            )
+            trigger = await asyncio.to_thread(
+                _integration.trigger_queue_runner,
+                registry_path,
+                body.deployment_target,
+                config_path=config_path,
+            )
+            if not trigger.get('triggered'):
+                store.incident(
+                    'integration-runner:' + body.deployment_target,
+                    {'code': 'integration_runner_trigger_failed', 'detail': str(trigger.get('detail') or trigger)},
+                )
+                raise HTTPException(503, detail={'code': 'integration_runner_unavailable', 'runner': trigger, 'job_id': job_status['job_id']})
+            return {**job_status, 'runner': trigger}
+        except ValueError as exc:
+            raise HTTPException(409 if 'request_key' in str(exc) else 422, detail={'code': str(exc)}) from exc
+
+    @app.get('/cortex/v1/integrate/status/{job_id}')
+    async def integrate_status(job_id:str, request:Request, x_cortex_task:str|None=Header(None)):
+        from . import integration as _integration
+        context = authenticated(request, x_cortex_task)
+        source = store.session(context['session_id'])
+        if source.config.get('public'):
+            raise HTTPException(403, detail={'code': 'public_source_isolation'})
+        registry_path = Path(os.environ.get('CORTEX_INTEGRATION_REGISTRY') or _integration.DEFAULT_REGISTRY)
+        status_row = await asyncio.to_thread(_integration.get_job_status, registry_path, job_id)
+        if status_row is None:
+            raise HTTPException(404, detail={'code': 'integration_job_not_found'})
+        return status_row
+
+    @app.post('/cortex/v1/capability-failure', status_code=202)
+    async def capability_failure(request:Request,x_cortex_task:str|None=Header(None)):
+        # Task-bound managed wrappers report only their local capability contract.
+        # Identity comes from the lease, never a caller-supplied session/turn.
+        from ipaddress import ip_address
+        from urllib.parse import urlsplit
+        context=lease(x_cortex_task)
+        try:
+            body=await request.json()
+            if not isinstance(body,dict):raise ValueError('expected object')
+            endpoint=urlsplit(str(body.get('endpoint','')))
+            endpoint_port=endpoint.port or (443 if endpoint.scheme=='https' else 80)
+        except ValueError as error:
+            raise HTTPException(422,detail={'code':'invalid_capability_report'}) from error
+        try:local=endpoint.hostname=='localhost' or ip_address(endpoint.hostname or '').is_loopback
+        except ValueError:local=False
+        status=body.get('http_status',0)
+        broken=(not (type(status) is int and 400<=status<=499) and (body.get('curl_exit') in (7,28) or type(status) is int and 500<=status<=599
+                or body.get('logged_in') is False))
+        if not local or endpoint.scheme not in ('http','https') or not broken:
+            raise HTTPException(422,detail={'code':'not_local_capability_failure'})
+        # Exclude credentials, query strings and arbitrary request/response bodies.
+        service=endpoint.path.strip('/').split('/')[0] or endpoint.netloc
+        clean=f'{endpoint.scheme}://{endpoint.hostname}:{endpoint_port}/{service}'
+        key='capability:'+context['session_id']+':'+service
+        store.incident(key,{'code':'capability_transport_broken','detail':'Managed local capability transport failed',
+            'endpoint':clean,'curl_exit':body.get('curl_exit'),'http_status':status,
+            'logged_in':body.get('logged_in'),'turn_id':context['task_id']})
+        return {'accepted':True}
+
+    async def visible(delivery_id, context):
+        try:
+            row = store.delivery(delivery_id)
+        except KeyError as exc:
+            raise HTTPException(404, detail={'code':'delivery_not_found'}) from exc
+        if ((context.get('caller_service') == (scoped_service or '') or
+             'restricted_c2c' in service_specs.get(context.get('caller_service'), {}))
+                and row['source_session'] != context['session_id']):
+            raise HTTPException(404, detail={'code':'delivery_not_found'})
+        from .egress.native_quote import FORWARD_KEY_PREFIX
+        if row['request_key'].startswith(FORWARD_KEY_PREFIX):
+            identify = getattr(delivery.providers.get('qq'), 'native_quote_caller', None)
+            if not identify:
+                raise HTTPException(404, detail={'code': 'delivery_not_found'})
+            try:
+                origin = identify(store, context.get('token'))
+            except HTTPException as exc:
+                raise HTTPException(404, detail={'code': 'delivery_not_found'}) from exc
+            if (row['source_session'] != origin.session_id
+                    or not row['request_key'].startswith(FORWARD_KEY_PREFIX + origin.actor + ':')
+                    or Target(**row['target']) != origin.target):
+                raise HTTPException(404, detail={'code': 'delivery_not_found'})
+        source = store.session(context['session_id'])
+        original = store.session(row['source_session'])
+        if source.session_id != original.session_id:
+            # Target observation is allowed when the current authorized task owns
+            # that conversation, otherwise consult the admitted contextual policy.
+            if source.config.get('semi_public') and not source.config.get('public'):
+                try:
+                    await permitted(context, original.target, 'status', session_id=original.session_id)
+                except HTTPException as exc:
+                    raise HTTPException(404, detail={'code': 'delivery_not_found'}) from exc
+            else:
+                await permitted(context, original.target, 'status')
+        return row
+
+    @app.get('/cortex/v1/status/{delivery_id}')
+    async def status(delivery_id:str, request:Request, version:int|None=None, wait:float=0,
+                     x_cortex_task:str|None=Header(None)):
+        context = authenticated(request,x_cortex_task)
+        row = await visible(delivery_id, context)
+        deadline = time.monotonic() + min(max(wait,0),30)
+        while version == row['version'] and row['state'] not in {'delivered','delivery_failed'} and time.monotonic()<deadline:
+            await asyncio.sleep(.1)
+            authenticated(request,x_cortex_task)
+            row = store.delivery(delivery_id)
+        from .egress.native_quote import FORWARD_KEY_PREFIX
+        if wait > 0 and row['request_key'].startswith(FORWARD_KEY_PREFIX):
+            row = await visible(delivery_id, authenticated(request,x_cortex_task))
+        recovery_request=json.loads(row['request']) if row.get('request') else None
+        if isinstance(recovery_request,dict):
+            if recovery_request.get('business_recovery'):
+                row['business_recovery']=recovery_request['business_recovery']
+            if recovery_request.get('target_session'):
+                row['target_session']=recovery_request['target_session']
+        row.pop('parts'); row.pop('request',None)  # paths belong to the producer; receipts carry the result.
+        if row['target_item']:
+            item=store.db.execute('SELECT state,disposition FROM inbox WHERE item_id=?',(row['target_item'],)).fetchone()
+            row['target_consumption']=dict(item) if item else None
+        row['retry_after']=max(0,row['due']-time.time()) if row['state'] in {'retrying','delivery_unknown'} else 2
+        return row
+
+    @app.post('/cortex/v1/retry/{delivery_id}',status_code=202)
+    async def retry(delivery_id:str,request:Request,x_cortex_task:str|None=Header(None)):
+        context=authenticated(request,x_cortex_task); row=await visible(delivery_id,context)
+        if row['state'] not in {'delivery_failed','delivery_unknown'}:
+            raise HTTPException(409,detail={'code':'delivery_not_retryable_in_current_state'})
+        store.db.execute('UPDATE deliveries SET attempts=0 WHERE delivery_id=?',(delivery_id,))
+        store.set_delivery(delivery_id,'delivery_unknown'); delivery.wake.set()
+        return {'delivery_id':delivery_id,'state':'delivery_unknown'}
+
+    @app.post('/cortex/v1/recovery/{delivery_id}')
+    async def recovery(delivery_id:str,body:DeliveryRecoveryBody,request:Request,
+                       x_cortex_task:str|None=Header(None)):
+        context=authenticated(request,x_cortex_task)
+        original=await visible(delivery_id,context)
+        replacement=await visible(body.replacement_delivery_id,context)
+        await permitted(context,delivery.normalize_target(Target(**original['target'])),'recovery')
+        await permitted(context,delivery.normalize_target(Target(**replacement['target'])),'recovery')
+        try:
+            result=Egress(store).recover_by(delivery_id,body.replacement_delivery_id,body.evidence)
+        except ValueError as exc:raise HTTPException(409,detail=str(exc)) from exc
+        return {'delivery_id':delivery_id,'state':original['state'],'business_recovery':result}
+
+    async def context_session(sid, token, operation):
+        context=lease(token)
+        try:session=store.session(sid or context['session_id'])
+        except KeyError as exc:raise HTTPException(404,detail={'code':'session_not_found'}) from exc
+        await permitted(context,session.target,operation,session_id=session.session_id)
+        return session
+
+    @app.get('/cortex/v1/context/preview')
+    async def context_preview(session_id:str|None=None,x_cortex_task:str|None=Header(None)):
+        from .context_rebuild import projection, policy
+        session=await context_session(session_id,x_cortex_task,'context_preview')
+        body,sizes=await projection(session,store.path)
+        family,threshold,enabled=policy(session)
+        return {'session_id':session.session_id,'context':body,**sizes,
+                'family':family,'threshold_seconds':threshold,'automatic_enabled':enabled}
+
+    async def context_control_session(sid, token, operation):
+        ctx = lease(token)
+        source = store.session(ctx['session_id'])
+        restricted = bool(source.config.get('public') or source.config.get('semi_public'))
+        if restricted and sid is not None and sid != source.session_id:
+            # Deny before lookup, including nonexistent IDs.
+            raise HTTPException(403, detail={'code': 'context_session_isolation'})
+        target = await context_session(sid, token, operation)
+        return target, restricted
+
+    @app.get('/cortex/v1/context/status')
+    async def context_status(session_id: str | None = None, x_cortex_task: str | None = Header(None)):
+        from .context_rebuild.control import is_context_exempt, status
+        session, restricted = await context_control_session(session_id, x_cortex_task, 'context_status')
+        if is_context_exempt(session):
+            raise HTTPException(409, detail={'code': 'context_control_unavailable'})
+        result, _ = await status(store, session)
+        if restricted:
+            return {k: result[k] for k in ('input_tokens', 'peak_input_tokens', 'turns_since_reset',
+                     'active_watches_count', 'pending_rebuild', 'recommended_action')}
+        return result
+
+    @app.post('/cortex/v1/context/rebuild')
+    async def context_rebuild(body: ContextRebuildBody, x_cortex_task: str | None = Header(None)):
+        from .context_rebuild import request_rebuild
+        from .context_rebuild.control import is_context_exempt, managed, status
+        session, restricted = await context_control_session(body.session_id, x_cortex_task, 'context_rebuild')
+        if is_context_exempt(session):
+            raise HTTPException(409, detail={'code': 'context_control_unavailable'})
+        legacy = not (body.model_fields_set & {'mode', 'completed', 'active', 'keep_recent_turns'})
+        intent = {}
+        watermarks = None
+        if not legacy:
+            if not managed(session):
+                raise HTTPException(409, detail={'code': 'context_control_unavailable'})
+            intent = {**body.model_dump(exclude={'request_key', 'session_id'}), 'mode': body.mode or 'task_close'}
+            if intent['mode'] == 'task_close' and not body.force:
+                usage, first = await status(store, session)
+                watermarks = session.native_session_id, usage['input_tokens'], first
+        result = request_rebuild(store, session.session_id, body.request_key, intent=intent, watermarks=watermarks)
+        if result['state'] == 'conflict':
+            raise HTTPException(409, detail={'code': result['code']})
+        if restricted:
+            result.pop('native_session_id', None)
+        return result
+
+    @app.get('/cortex/v1/context/history')
+    async def context_history(session_id:str|None=None,since:float|None=None,x_cortex_task:str|None=Header(None)):
+        from .context_rebuild.report import rows
+        session=await context_session(session_id,x_cortex_task,'context_history')
+        return {'records':rows(store.path,session.session_id,since)}
+
+    @app.get('/cortex/v1/resources')
+    async def resources(session_id:str|None=None,x_cortex_task:str|None=Header(None)):
+        from .resources import host_session_resources_status
+        ctx=lease(x_cortex_task)
+        if session_id and session_id!=ctx['session_id']:
+            target_session=await context_session(session_id,x_cortex_task,'resources')
+            if target_session.config.get('public'):
+                raise HTTPException(403,detail={'code':'public_target_isolation'})
+        return await host_session_resources_status(store,ctx,session_id)
+
+    @app.post('/cortex/v1/memory')
+    async def memory(request:Request,x_cortex_task:str|None=Header(None)):
+        from .resources import host_session_memory_mutate
+        from .runtime.budget_domain import parse_memory_target, policy as budget_policy
+        ctx=lease(x_cortex_task)
+        body=await request.json()
+        if not isinstance(body,dict):
+            raise HTTPException(422,detail={'code':'invalid_memory_target'})
+        target_sid=body.get('session_id')
+        if target_sid is not None and (not isinstance(target_sid,str) or not target_sid.strip()):
+            raise HTTPException(422,detail={'code':'invalid_session_id'})
+        target_sid=target_sid.strip() if isinstance(target_sid,str) else None
+        if target_sid and target_sid!=ctx['session_id']:
+            target_session=await context_session(target_sid,x_cortex_task,'memory')
+            if target_session.config.get('public'):
+                raise HTTPException(403,detail={'code':'public_target_isolation'})
+        action=str(body.get('action') or '').strip().lower()
+        tier=body.get('tier')
+        target_bytes=body.get('target_bytes')
+        if action=='release' or (isinstance(tier,str) and tier.strip().lower()=='release') or (isinstance(target_bytes,str) and target_bytes.strip().lower()=='release'):
+            return await host_session_memory_mutate(store,ctx,target_session_id=target_sid,action='release',reason=str(body.get('reason') or ''))
+        raw_target=tier if tier is not None else target_bytes
+        if raw_target is None:
+            raise HTTPException(422,detail={'code':'invalid_memory_target'})
+        try:
+            cfg=budget_policy()
+        except Exception:
+            cfg=None
+        try:
+            resolved_bytes=parse_memory_target(raw_target,cfg)
+        except ValueError as exc:
+            raise HTTPException(422,detail={'code':'invalid_memory_target','detail':str(exc)})
+        return await host_session_memory_mutate(
+            store,
+            ctx,
+            target_session_id=target_sid,
+            target_bytes=resolved_bytes,
+            tier=str(tier) if tier is not None else None,
+            reason=str(body.get('reason') or ''),
+        )
+
+    async def _resolve_wakeup_session(context, requested_sid: str | None, operation: str = 'wakeups'):
+        sid = requested_sid.strip() if isinstance(requested_sid, str) and requested_sid.strip() else None
+        if sid is None:
+            if str(context['session_id']).startswith('companion:'):
+                raise HTTPException(422, detail={'code': 'session_id_required_for_companion'})
+            sid = context['session_id']
+        try:
+            target_session = store.session(sid)
+        except KeyError as exc:
+            raise HTTPException(404, detail={'code': 'session_not_found'}) from exc
+        source = store.session(context['session_id'])
+        if sid != source.session_id and source.config.get('semi_public') and not source.config.get('public'):
+            try:
+                await permitted(context, target_session.target, operation, session_id=sid)
+                if target_session.config.get('public'):
+                    raise HTTPException(403)
+            except HTTPException as exc:
+                raise HTTPException(404, detail={'code': 'session_not_found'}) from exc
+        else:
+            if target_session.config.get('public'):
+                raise HTTPException(403, detail={'code': 'wakeup_requires_private_work_session'})
+            if sid != source.session_id:
+                await permitted(context, target_session.target, operation)
+        return target_session
+
+    def require_wakeup_key(principal, key):
+        prefixes = principal.config.get('wakeup_prefixes') if principal else None
+        if prefixes is not None and (not isinstance(key, str) or not any(
+                key.startswith(prefix) and len(key) > len(prefix) for prefix in prefixes)):
+            raise HTTPException(403, detail={'code':'companion_wakeup_key_forbidden'})
+
+    @app.post('/cortex/v1/wakeups', status_code=201)
+    async def create_wakeup(
+        request: Request,
+        x_cortex_task: str | None = Header(None),
+    ):
+        from .wakeups import arm_wakeup
+        principal = service_principal(request) if service_credential(request.headers) is not None else None
+        ctx = service_context(principal) if principal else lease(x_cortex_task)
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(422, detail={'code': 'invalid_wakeup_body'})
+        require_wakeup_key(principal, body.get('request_key'))
+        kind = str(body.get('kind') or '').strip()
+        spec = body.get('spec') if isinstance(body.get('spec'), dict) else {}
+        if principal and 'wakeup_kinds' in principal.config and kind not in principal.config['wakeup_kinds']:
+            raise HTTPException(403, detail={'code':'companion_wakeup_kind_forbidden'})
+        if kind == 'event' and not principal:
+            raise HTTPException(403, detail={'code':'event_principal_required'})
+        requested_sid = body.get('session_id')
+        if (kind == 'timer' and ('interval_seconds' in spec or spec.get('max_fires', 1) != 1)
+                and isinstance(requested_sid, str) and requested_sid.strip() not in {'', ctx['session_id']}):
+            raise HTTPException(422, detail={'code': 'bound_target_unavailable'})
+        target_session = await _resolve_wakeup_session(ctx, requested_sid, 'send')
+        if kind == 'event':
+            from .events.http import event_error, fact
+            from .events.immediate import admit
+            from .events.subscriptions import current_session
+            event = fact(principal, body.get('event'), 'wakeup')
+            try:
+                target_session = current_session(store, target_session.session_id)
+            except KeyError as exc:
+                raise HTTPException(404, detail={'code':'session_not_found'}) from exc
+            if target_session.config.get('public'):
+                raise HTTPException(403, detail={'code':'wakeup_requires_private_work_session'})
+            def immediate(mutate):
+                return admit(store, target_session, request_key=body.get('request_key'),
+                             generation=body.get('idempotency_token'), spec=spec, event=event,
+                             replace=bool(body.get('replace', True)), modify_existing=mutate)
+            try:
+                if principal.config.get('revisioned_wakeups') is True:
+                    from .wakeup_progress import apply
+                    if event['event_id'] != body.get('idempotency_token'):
+                        raise ValueError('event_generation_must_match_event_id')
+                    return apply(store, session_id=target_session.session_id, request_key=body.get('request_key'),
+                                 revision=body.get('source_revision'), operation_id=body.get('idempotency_token'),
+                                 perform=immediate, independent=True)
+                return immediate(True)
+            except ValueError as exc:
+                raise event_error(exc) from exc
+        if kind == 'child_session':
+            watch_sid = str(spec.get('watch_session') or '').strip()
+            if not watch_sid:
+                raise HTTPException(422, detail={'code': 'invalid_watch_session'})
+            try:
+                child_session = store.session(watch_sid)
+            except KeyError as exc:
+                if target_session.target.platform == 'qq' and watch_sid.startswith('c2c-'):
+                    candidate_sid = f'qq:{target_session.target.channel}:s:{watch_sid}'
+                    try:
+                        child_session = store.session(candidate_sid)
+                        watch_sid = candidate_sid
+                        spec = {**spec, 'watch_session': watch_sid}
+                    except KeyError:
+                        raise HTTPException(404, detail={'code': 'watch_session_not_found'}) from exc
+                else:
+                    raise HTTPException(404, detail={'code': 'watch_session_not_found'}) from exc
+            from .service_auth import coordinator_slack_target, coordinator_slack_worker
+            caller = store.session(ctx['session_id'])
+            direct_child = child_session.config.get('c2c_parent_session_id') == target_session.session_id
+            linked_worker = (caller.session_id == target_session.session_id
+                             and coordinator_slack_worker(caller, child_session))
+            if coordinator_slack_target(caller, child_session.target):
+                # Even a direct Slack child of the coordinator must carry the
+                # durable worker marker. Don't widen the general status route.
+                direct_child = False
+            if watch_sid != caller.session_id and not (direct_child or linked_worker):
+                await permitted(ctx, child_session.target, 'status')
+        def arm(_mutate):
+            return arm_wakeup(
+                store,
+                target_session.session_id,
+                request_key=body.get('request_key', ''),
+                kind=kind,
+                spec=spec,
+                replace_existing=bool(body.get('replace', True)),
+                idempotency_token=body.get('idempotency_token'),
+            )
+        try:
+            if principal and principal.config.get('revisioned_wakeups') is True:
+                from .wakeup_progress import apply
+                return apply(store, session_id=target_session.session_id, request_key=body.get('request_key'),
+                             revision=body.get('source_revision'), operation_id=body.get('idempotency_token'),
+                             perform=arm)
+            return arm(True)
+        except ValueError as exc:
+            from .events.http import event_error
+            raise event_error(exc) from exc
+
+    @app.get('/cortex/v1/wakeups')
+    async def get_wakeups(
+        request: Request,
+        session_id: str | None = None,
+        active_only: bool = True,
+        limit: int = 100,
+        x_cortex_task: str | None = Header(None),
+    ):
+        from .wakeups import list_wakeups
+        ctx = authenticated(request, x_cortex_task)
+        target_session = await _resolve_wakeup_session(ctx, session_id, 'status')
+        return {
+            'session_id': target_session.session_id,
+            'wakeups': list_wakeups(store, target_session.session_id, active_only=active_only, limit=limit),
+        }
+
+    @app.delete('/cortex/v1/wakeups/{key_or_id:path}')
+    async def delete_wakeup(
+        key_or_id: str,
+        request: Request,
+        session_id: str | None = None,
+        source_revision: int | None = None,
+        operation_id: str | None = None,
+        x_cortex_task: str | None = Header(None),
+    ):
+        from .wakeups import cancel_wakeup
+        principal = service_principal(request) if service_credential(request.headers) is not None else None
+        ctx = service_context(principal) if principal else lease(x_cortex_task)
+        require_wakeup_key(principal, key_or_id)
+        target_session = await _resolve_wakeup_session(ctx, session_id, 'send')
+        def cancel_timer(_mutate):
+            try:
+                row = store.db.execute('SELECT kind FROM wakeups WHERE session_id=? AND request_key=?',
+                                       (target_session.session_id, key_or_id)).fetchone()
+                if not row or row['kind'] not in principal.config['wakeup_kinds']:
+                    raise KeyError(key_or_id)
+                return cancel_wakeup(store, target_session.session_id, key_or_id)
+            except KeyError:
+                return {'state':'not_found', 'session_id':target_session.session_id, 'request_key':key_or_id}
+        try:
+            if principal and principal.config.get('revisioned_wakeups') is True:
+                from .wakeup_progress import apply
+                return apply(store, session_id=target_session.session_id, request_key=key_or_id,
+                             revision=source_revision, operation_id=operation_id, perform=cancel_timer)
+            with store.tx():
+                if principal and 'wakeup_kinds' in principal.config:
+                    row = store.db.execute('SELECT kind FROM wakeups WHERE session_id=? AND '
+                                           '(request_key=? OR wakeup_id=?)',
+                                           (target_session.session_id, key_or_id)).fetchone()
+                    if not row or row['kind'] not in principal.config['wakeup_kinds']:
+                        raise KeyError(key_or_id)
+                record = cancel_wakeup(store, target_session.session_id, key_or_id)
+        except KeyError as exc:
+            raise HTTPException(404, detail={'code': 'wakeup_not_found'}) from exc
+        except ValueError as exc:
+            from .events.http import event_error
+            raise event_error(exc) from exc
+        return record
+
+    @app.get('/cortex/v1/targets')
+    async def targets(query:str='',x_cortex_task:str|None=Header(None)):
+        context=lease(x_cortex_task); found=[]
+        for session in store.route_sessions():
+            if session.config.get('ephemeral') or session.config.get('public') or query not in session.session_id+session.target.channel:
+                continue
+            try: await permitted(context,session.target,'discover',session_id=session.session_id)
+            except HTTPException: continue
+            found.append({'session_id':session.session_id,'target':asdict(session.target)})
+        if session_bindings:
+            existing={json.dumps(row['target'],sort_keys=True) for row in found}
+            for row in session_bindings.catalog(query):
+                if json.dumps(row['target'],sort_keys=True) in existing:continue
+                try:await permitted(context,Target(**row['target']),'discover',session_id=row['session_id'])
+                except HTTPException:continue
+                found.append(row)
+        return {'targets':found}
+
+    def require_loopback(request: Request):
+        host = request.client.host if request.client else ''
+        if host not in {'127.0.0.1', '::1', 'localhost', 'testclient', ''}:
+            raise HTTPException(403, detail={'code': 'loopback_only'})
+
+    from .admin_auth import CORE_WRITES, HEADER, authorized
+
+    @app.middleware('http')
+    async def restrict_management_listener(request, call_next):
+        port = auth_config.get('admin_port')
+        if port is not None:
+            server = request.scope.get('server') or ()
+            on_admin = len(server) == 2 and server[1] == int(port)
+            management = request.method == 'POST' and request.url.path.rstrip('/') in CORE_WRITES
+            if on_admin != management:
+                return JSONResponse(status_code=404, content={'detail': {'code': 'not_found'}})
+        return await call_next(request)
+
+    def require_admin(request):
+        require_loopback(request)
+        if not authorized(auth_config, request.headers.get(HEADER, '')):
+            raise HTTPException(403, detail={'code': 'admin_credential_required'})
+
+    @app.post('/cortex/v1/routes/reload')
+    async def reload_routes(request: Request):
+        require_admin(request)
+        if route_table is None:
+            return {'ok': True, 'configured': False}
+        route_table.reload(force=True)
+        return {'ok': True, 'configured': True, **route_table.summary()}
+
+    @app.get('/cortex/v1/groups/{group_id}/activity-state')
+    async def group_activity_state(group_id: str, request: Request):
+        require_loopback(request)
+        return store.group_activity_state(group_id)
+
+    @app.post('/cortex/v1/observations/admit')
+    async def admit_observation(request: Request):
+        if auth_config.get('observation_service') and service_credential(request.headers):
+            principal = service_principal(request)
+            if principal.name != auth_config['observation_service']:
+                raise HTTPException(403, detail={'code': 'admin_credential_required'})
+        else:
+            require_admin(request)
+        from .contracts import session_from_dict
+        body = await request.json()
+        session = session_from_dict(body['session'])
+        parts = tuple(Part(**p) for p in body['parts'])
+        target = _parse_target(body['target']) if body.get('target') else None
+        return store.admit_observation(
+            str(body['group_id']),
+            session,
+            str(body.get('source_key') or body['source_id']),
+            parts,
+            target=target,
+            control=body.get('control'),
+        )
+
+    async def read_session(session_id,context):
+        try: session=store.session(session_id or context['session_id'])
+        except KeyError as exc:
+            from .service_auth import binding_lookup_allowed
+            source = store.session(context['session_id'])
+            session = (session_bindings.by_id(session_id) if session_bindings and session_id
+                       and binding_lookup_allowed(auth_config, source, session_id) else None)
+            if session is None:raise HTTPException(404,detail={'code':'session_not_found'}) from exc
+        if session_id is None and context['context'].get('default_target'):
+            from dataclasses import replace
+            session=replace(session,target=Target(**context['context']['default_target']))
+        await permitted(context,session.target,'read',session_id=session.session_id)
+        provider=delivery.providers.get(session.target.platform)
+        if provider is None: raise HTTPException(503,detail={'code':'provider_unavailable'})
+        return session,provider
+
+    @app.get('/cortex/v1/history')
+    async def history(
+        session_id:str|None=None,
+        cursor:str|None=None,
+        limit:int=100,
+        view:str|None=None,
+        before:str|None=None,
+        around:str|None=None,
+        after:str|None=None,
+        query:str|None=None,
+        regex:str|None=None,
+        sender:str|None=None,
+        human_only:bool=False,
+        include_activity:bool=False,
+        message_id:str|None=None,
+        context:int=0,
+        max_bytes:int|None=None,
+        full:bool=False,
+        x_cortex_task:str|None=Header(None),
+    ):
+        from .history_query import DEFAULT_BYTES
+        session,provider=await read_session(session_id,lease(x_cortex_task))
+        bounded=max(1,min(limit,1000))
+        norm=(view or 'meta').strip().lower()
+        if not 0 <= context <= 100 or max_bytes is not None and max_bytes < 0:
+            raise HTTPException(400, detail={'code':'history_invalid_filter'})
+        budget = 0 if full or message_id else max_bytes if max_bytes is not None else (
+            0 if norm in {'raw', 'meta-full'} else DEFAULT_BYTES)
+        options = dict(after=after,query=query,regex=regex,sender=sender,human_only=human_only,
+                       include_activity=include_activity,message_id=message_id,context=context,
+                       max_bytes=budget,full=full)
+        if hasattr(provider,'history_view'):
+            try:
+                return await provider.history_view(session,view=norm,cursor=cursor,before=before,
+                                                   around=around if not cursor else None,limit=bounded,**options)
+            except CortexError as failure:
+                if failure.code == 'history_invalid_filter':
+                    raise HTTPException(400, detail=failure.to_dict()) from None
+                raise
+        return await provider.history(session.target,cursor=cursor,limit=bounded)
+
+    @app.get('/cortex/v1/media')
+    async def media(reference:str,session_id:str|None=None,x_cortex_task:str|None=Header(None)):
+        context=lease(x_cortex_task)
+        session,provider=await read_session(session_id,context)
+        # Custom providers and historical adapters must never receive caller
+        # supplied object descriptors through the public read operation.
+        if not reference or reference.lstrip().startswith(('{', '[', '/')) or '://' in reference:
+            raise CortexError('invalid_media_reference', category='media', retryable=False)
+        from dataclasses import replace
+        from .transfers import record_media,media_lock,media_budget
+        caller = store.session(context['session_id'])
+        async with media_lock(context['session_id'],context['task_id']):
+            budget = media_budget(store, context, caller).config
+            bounded = replace(session, config={**session.config, **{
+                key: budget[key] for key in ('download_limit_bytes', 'known_transfer_paths') if key in budget
+            }})
+            result=await media_reader(bounded,reference) if media_reader else await provider.media(bounded.target,reference)
+            record_media(store,context,caller,result)
+        return result
+
+    return app

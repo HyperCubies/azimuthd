@@ -1,0 +1,3 @@
+# Cortex and Controller Center services manage their own zero-downtime
+# rollouts, durable listeners, and detached cortex-session-* worker units.
+$nrconf{override_rc}->{qr(^(?:cortex|controller)-.*\.service$)} = 0;

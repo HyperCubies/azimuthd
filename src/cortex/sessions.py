@@ -1,0 +1,46 @@
+"""Logical sessions and accepted bindings, independent of IM presentation."""
+from copy import deepcopy
+from dataclasses import replace
+from .contracts import CortexError
+from .model_selection import apply_choice, default_choice
+from .store import uid
+
+
+def derive_session(store, base, target, model=None, *, session_id=None,
+                   request_key='', reuse_target=False):
+    if session_id:
+        try:
+            existing = store.session(session_id)
+        except KeyError:
+            existing = None
+        if existing:
+            if existing.workspace != base.workspace or (existing.target.platform, existing.target.channel) != (target.platform, target.channel):
+                raise CortexError('session_binding_changed', session_id, category='routing')
+            return existing
+    elif request_key:
+        found = store.db.execute(
+            "SELECT session_id FROM sessions WHERE json_extract(data,'$.config.parent_session_id')=? "
+            "AND json_extract(data,'$.config.spawn_request_key')=?", (base.session_id, request_key)).fetchone()
+        if found:
+            return store.session(found[0])
+    if reuse_target and not session_id:
+        matched = [s for s in store.route_sessions() if s.target == target]
+        if len(matched) > 1:
+            raise CortexError('session_route_not_unique', str(target), category='routing')
+        if matched:
+            return matched[0]
+    cfg = deepcopy(base.config)
+    for field in ('native_sessions', 'continuation_context', 'context_rebuild_request', 'context_snapshot',
+                  'legacy_session', 'channel_session_key', 'session_choice', 'inbound_control_handler'):
+        cfg.pop(field, None)
+    cfg['parent_session_id'] = base.session_id
+    if request_key:
+        cfg['spawn_request_key'] = request_key
+    fresh = replace(base, session_id=session_id or base.session_id + ':session:' + uid(),
+                    target=target, native_session_id=None, config=cfg)
+    fresh = apply_choice(fresh, default_choice(store, base, target))
+    if model is not None:
+        if not isinstance(model, dict):
+            raise TypeError('model must be a catalog-resolved route')
+        fresh = apply_choice(fresh, model, bind=True)
+    return fresh

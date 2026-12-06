@@ -1,0 +1,81 @@
+"""Plan A: reference-only OneBot transport for the semantic QQ Outbox."""
+import json
+import time
+
+from cortex.contracts import CortexError, signed_message_id
+from .forward_recovery import _forward_id_from_row, _resolve_login, call
+from .native_forward import SOURCES, identity
+from .operations import FORWARD_PART_PREFIX
+
+
+def body(part):
+    if part.source.startswith(FORWARD_PART_PREFIX):
+        return json.loads(part.source[len(FORWARD_PART_PREFIX):])
+    return None
+
+
+def _originals(target, spec):
+    expected = spec['originals']
+    if (spec['target_group_id'] != target.channel or not expected
+            or any(x['group_id'] not in SOURCES.get(target.channel, ()) for x in expected)):
+        raise CortexError('qq_quote_target_mismatch', category='configuration')
+    return expected
+
+
+async def inspect(provider, target, spec, receipt):
+    expected = _originals(target, spec)
+    mid = receipt.get('message_id')
+    if not receipt.get('quote_wire_started') or not mid:
+        # Without an ID returned by this exact wire action, identical cards
+        # posted by independent requests cannot identify this delivery.
+        return None
+    own = str((await _resolve_login(provider, target))['user_id'])
+
+    async def matches(row):
+        meta = identity(row)
+        if (not meta or meta['group_id'] != target.channel or meta['sender_id'] != own
+                or not meta['message_id'] or meta['seq'] <= 0 or meta['time'] < receipt['sent_at'] - 2):
+            return False
+        fid = _forward_id_from_row(row)
+        if not fid:
+            return False
+        card = await call(provider, target, 'get_forward_msg', {'message_id': fid}, missing_ok=True)
+        nodes = (card or {}).get('messages')
+        return isinstance(nodes, list) and [identity(node) for node in nodes] == expected
+
+    row = await call(provider, target, 'get_msg', {'message_id': int(mid)}, missing_ok=True)
+    if row and signed_message_id(row.get('message_id')) == mid and await matches(row):
+        return {**receipt, 'confirmed': True, 'status': 'confirmed'}
+    return None
+
+
+async def send(provider, target, spec, receipt, checkpoint):
+    expected = _originals(target, spec)
+    if not receipt.get('quote_wire_started'):
+        # The delivery may have queued for a while; fail closed if the ID no
+        # longer resolves to the same original before the one allowed write.
+        for ref in expected:
+            row = await call(provider, target, 'get_msg', {'message_id': int(ref['message_id'])}, missing_ok=True)
+            if (identity(row) != ref or row.get('message_type') != 'group'
+                    or not isinstance(row.get('message'), list)
+                    or any(p.get('type') == 'forward' for p in row['message'])):
+                raise CortexError('qq_quote_original_unavailable', category='delivery')
+        receipt = {**receipt, 'stage': 'message', 'quote_wire_started': True, 'sent_at': time.time()}
+        checkpoint(receipt)
+        try:
+            posted = await call(provider, target, 'send_group_forward_msg', {
+                'group_id': int(target.channel),
+                'messages': [{'type': 'node', 'data': {'id': row['message_id']}} for row in expected],
+            })
+        except CortexError as exc:
+            if exc.code == 'qq:DeliveryRejectedError':
+                raise CortexError('qq_quote_rejected', category='delivery') from None
+            raise
+        mid = signed_message_id((posted or {}).get('message_id'))
+        if mid:
+            receipt = {**receipt, 'message_id': mid}
+            checkpoint(receipt)
+
+    if result := await inspect(provider, target, spec, receipt):
+        return result
+    raise CortexError('qq_quote_awaiting_readback', category='delivery', retryable=True, uncertain=True)

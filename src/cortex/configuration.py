@@ -1,0 +1,45 @@
+"""Shared configuration/store opening; no daemon composition imports."""
+from pathlib import Path
+from dataclasses import replace
+import json
+from .contracts import session_from_dict
+from .store import Store
+from .credentials import credentials
+
+def read_config(path):
+    config=json.loads(Path(path).read_text())
+    for field in ('db_path','state_dir','checkout'):
+        if field not in config: raise ValueError('config missing '+field)
+    return config
+
+
+def open_store(config):
+    store=Store(config['db_path'])
+    for raw in config.get('sessions',[]):
+        session=session_from_dict(raw)
+        try:existing=store.session(session.session_id)
+        except KeyError:existing=None
+        if existing:
+            if (existing.workspace,existing.target)!=(session.workspace,session.target):
+                raise ValueError('existing session workspace/target binding changed: '+session.session_id)
+            # Config sessions are bootstrap seeds. Live model/native/mode and
+            # route bindings are Core state, never reset by a service restart.
+            continue
+        cfg=dict(session.config)
+        cfg.setdefault('artifact_dir',str(Path(config['state_dir'])/'artifacts'/session.session_id.replace('/','_')))
+        if config.get('renderer_url'):cfg.setdefault('renderer_url',config['renderer_url'])
+        store.put_session(replace(session,config=cfg),default_mode=cfg.get('input_mode','steer'))
+    return store
+
+
+def session_bindings(config,store):
+    """Use the same binding sources for live intake, C2C and control recovery."""
+    from .routes import RouteTable,RouteBindings
+    from .components import load
+    table=RouteTable(config.get('routes_file') or Path(config['state_dir'])/'routes.json')
+    store.event_route_table = table
+    sources={platform:load(cfg['binding_factory'])(store,table,cfg,config)
+        for platform,cfg in config.get('providers',{}).items() if cfg.get('binding_factory')}
+    return RouteBindings(store,table,sources=sources)
+
+

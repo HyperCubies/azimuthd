@@ -1,0 +1,14 @@
+import type { Context } from '@deepseek-ai/cordis'
+export interface Config {
+  /** Trusted control-plane origin; defaults to CORTEX_API_URL or local port 18184. */
+  apiUrl?: string
+  /** Ask once for a visible answer when a turn would end empty. */
+  enableTurnCritic?: boolean
+  pluginsDir?: string
+  pluginPolicy?: string
+  controllerId?: string
+  accessTier?: 'public' | 'semi_public' | 'private'
+  dreamConfig?: string
+}
+export declare const inject: readonly string[]
+export declare function apply(ctx: Context, config?: Config): void

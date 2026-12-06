@@ -1,0 +1,89 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "azimuthd"
+version = "0.1.0"
+description = "Azimuthd: one multi-IM, multi-harness agent execution and delivery system"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+readme = "README.md"
+authors = [{name = "Azimuthd contributors"}]
+keywords = ["azimuthd", "agents", "coding-agent", "control-plane", "deepseek-harness", "dsh", "codex", "slack", "onebot", "napcat", "qq", "sqlite", "self-hosted"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+  "fastapi>=0.115,<1",
+  "httpx>=0.27,<1",
+  "mcp>=1.0,<2",
+  "pydantic>=2.10,<3",
+  "PyYAML>=6,<7",
+  "uvicorn>=0.30,<1",
+  "jsonschema>=4.23,<5",
+]
+
+[project.urls]
+Homepage = "https://github.com/HyperCubies/azimuthd"
+Repository = "https://github.com/HyperCubies/azimuthd"
+Issues = "https://github.com/HyperCubies/azimuthd/issues"
+Releases = "https://github.com/HyperCubies/azimuthd/releases"
+
+[project.optional-dependencies]
+cli = []
+rendering = ["markdown-it-py>=4,<5", "Pillow>=12,<13"]
+slack = ["azimuthd[rendering]", "slack-sdk>=3.45,<4", "emoji>=2,<3"]
+qq = ["azimuthd[rendering]", "websockets>=14,<17"]
+all = ["azimuthd[slack,qq,voice-local,voice-realtime]"]
+dev = ["azimuthd[test]", "build>=1.2,<2", "hatchling>=1.25"]
+voice = ["av>=14,<17"]
+voice-local = ["azimuthd[voice]", "faster-whisper>=1.1,<2", "numpy>=1.26,<3"]
+voice-realtime = ["azimuthd[voice]", "aiortc>=1.14,<2"]
+test = [
+  "azimuthd[all]",
+  "pytest>=8,<9",
+  "pytest-asyncio>=0.24,<1",
+  "aiohttp>=3.10,<4",
+  "PyYAML>=6,<7",
+  "PyMuPDF>=1.24,<2",
+  "pdfplumber>=0.11,<1",
+  "python-docx>=1.1,<2",
+  "openpyxl>=3.1,<4",
+  "python-pptx>=1.0,<2",
+  "numpy>=1.26,<2",
+  "matplotlib>=3.8,<4",
+  "kiwisolver>=1.4.8,<2",
+  "contourpy>=1.3,<2",
+  "imageio-ffmpeg>=0.5,<1",
+]
+
+[project.entry-points."cortex.platforms"]
+slack = "cortex_slack.adapter:ADAPTER"
+qq = "cortex_qq.adapter:ADAPTER"
+mock = "cortex.adapters.mock_cli:MOCK"
+cli = "cortex.adapters.mock_cli:CLI"
+
+[project.scripts]
+azimuthctl = "cortex.cli:main"
+azimuth-task = "cortex.task_cli:main"
+# Keep the installed command aliases for existing deployments.
+cortexctl = "cortex.cli:main"
+cortex-task = "cortex.task_cli:main"
+
+[tool.hatch.build]
+exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.pyo"]
+
+[tool.hatch.build.targets.wheel]
+# Canonical implementations only; no legacy namespace forwarding.
+packages = ["src/cortex_router", "src/cortex_input", "src/cortex", "src/cortex_harness", "src/cortex_qq", "src/cortex_slack"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]

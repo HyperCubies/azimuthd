@@ -1,0 +1,23 @@
+[Unit]
+Description=Cortex slack-ingress (example; activation is a separate deployment)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cortex
+Group=cortex
+WorkingDirectory=/srv/cortex/checkout
+Environment=PYTHONPATH=/srv/cortex/checkout/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/cortex/bin/python -m cortex.cli ingress --platform slack --config /srv/cortex/config.json
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=60
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

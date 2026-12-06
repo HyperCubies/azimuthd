@@ -1,0 +1,14 @@
+# 中文文档
+
+[English](README.md) · [项目首页](../README.zh.md)
+
+- [快速开始](quickstart.zh.md)：离线体验、DSH、Slack 和 QQ 接入。
+- [架构](architecture.zh.md)：消息如何从监听进入执行，再交付给用户；另见[架构约定](cortex/architecture-contract.md)。
+- [策略包（Policy Packs）](policy-packs.zh.md)、[Dreaming 定时任务](dreaming.zh.md)、[事件](events.zh.md)、[插件注册表与 SDK](plugins.zh.md)及[子系统参考](cortex/unified-subsystems.zh.md)。
+- [DSH 终端插件](dsh-plugin.zh.md)、[Slack 独立部署](../deploy/standalone/README.zh.md)和 [QQ / OneBot v11](qq-adapter.zh.md)。
+- 进阶运维：[模型目录与降级排序](cortex/model-order-catalog.md)、[执行状态与阶段交接](cortex/codex-efficiency-w1.md)。
+- 维护者参考：[开发流程（英文）](development-workflow.md)、[发布规范（英文）](RELEASE-SPEC.md)。
+
+托管 IM 支持 DSH、OpenAI Codex 和 AGY；参见[自定义端点](custom-providers.zh.md)与[语音转写](voice.zh.md)。
+
+- [部署安全与资源上限配置（英文）](operational-security.md)

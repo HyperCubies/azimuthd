@@ -1,0 +1,1014 @@
+"""Turn-local context, task authorization and output staging.
+
+Reloaded only between runs; persistent native harness state lives in runner.
+"""
+from cortex.egress import Egress
+from dataclasses import asdict, replace
+import asyncio
+import json
+import logging
+import re
+import time
+from .contracts import CortexError, InputBox, InputItem, Part, Target, TurnResult
+from .egress.ledger_retry import retry_sqlite_write
+from .instruction_sources import refresh_base
+from .provider_refusal import CONTENT_REFUSAL_CODES, NATIVE_POLICY_REFUSAL_TEXT
+from cortex_harness.common import NO_REPLY_MARKERS, is_content_refusal
+from cortex_harness.agy_acp import (
+    PROMPT_SAFETY_REFUSAL_TEXT,
+    content_safety_refusal_kind,
+    is_agy_system_banner,
+    quota_refusal,
+    strip_agy_retry_banners,
+    translate_content_safety_refusal,
+)
+from .runner import box_from_dict, part_from_dict, turn_start_error
+from .runtime.control import register
+from .store import TURN_LEASE_GRACE_SECONDS
+
+
+log = logging.getLogger(__name__)
+
+
+async def _renew_unlimited_turn_lease(store, turn_id):
+    while True:
+        await asyncio.sleep(TURN_LEASE_GRACE_SECONDS / 3)
+        try:
+            if not await retry_sqlite_write(store, store.extend_lease, turn_id):
+                return
+        except Exception:
+            # A ledger outage is not an execution deadline. Try again while
+            # this worker is still running the turn.
+            log.exception('Could not renew the task lease for turn %s', turn_id)
+
+
+async def _maybe_midturn_nudge(harness_root, workspace, *, announce_in_reply: bool = True):
+    """Best-effort zero-extra-turn mid-turn nudge for Codex/DSH without touching Consumption.pending."""
+    from .tool_reuse_guard import build_midturn_nudge
+    active = getattr(harness_root, 'active', harness_root)
+    backend = getattr(harness_root, 'active_backend', None)
+    if backend == 'agy' or active is None or getattr(active, 'terminal', False):
+        return
+    nudge = build_midturn_nudge(workspace, announce_in_reply=announce_in_reply)
+    try:
+        if (backend == 'codex' or hasattr(active, 'server')) and getattr(active, 'server', None) and getattr(active, 'thread_id', None):
+            await active.server.request(
+                'thread/inject_items',
+                {
+                    'threadId': active.thread_id,
+                    'items': [
+                        {
+                            'type': 'message',
+                            'role': 'developer',
+                            'content': [{'type': 'input_text', 'text': nudge}],
+                        }
+                    ],
+                },
+                timeout=3,
+            )
+        elif (backend == 'dsh' or hasattr(active, 'bridge')) and getattr(active, 'bridge', None) is not None:
+            bridge = active.bridge
+            if not getattr(bridge, 'closing', False) and hasattr(bridge, 'pending'):
+                bridge.pending.append(nudge)
+    except Exception:
+        return
+
+
+def _has_pending_inbox(store, session_id: str) -> bool:
+    try:
+        row = store.db.execute(
+            "SELECT 1 FROM inbox WHERE session_id=? AND turn_id IS NULL AND state IN ('queued','ready','staged','preparing') LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        return bool(row)
+    except Exception:
+        return False
+
+
+def _is_background_scoped_item(source_context: dict) -> bool:
+    return bool(
+        source_context.get('caller_service')
+        or str(source_context.get('execution_scope') or '').startswith(('incident:', 'companion:'))
+    )
+
+
+def _turn_notice_items(box, store=None) -> tuple[tuple[str, dict], ...]:
+    """Collect (kind, source_context) for all inputs belonging to this turn.
+
+    Combines initial box.items with inbox rows currently bound to box.turn_id,
+    excluding pre-consumption steer_rejected rows deferred to a later turn.
+    """
+    by_id: dict[str, tuple[str, dict]] = {}
+    anonymous: list[tuple[str, dict]] = []
+    for item in (getattr(box, 'items', ()) or ()):
+        kind = str(getattr(item, 'kind', '') or '')
+        sctx = getattr(item, 'source_context', None) or {}
+        item_id = getattr(item, 'item_id', None)
+        if item_id:
+            by_id[str(item_id)] = (kind, sctx if isinstance(sctx, dict) else {})
+        else:
+            anonymous.append((kind, sctx if isinstance(sctx, dict) else {}))
+    turn_id = getattr(box, 'turn_id', None)
+    if store is not None and turn_id:
+        try:
+            rows = store.db.execute(
+                'SELECT item_id, kind, disposition, source_context FROM inbox WHERE turn_id=?',
+                (turn_id,),
+            ).fetchall()
+        except Exception:
+            rows = ()
+        for row in rows:
+            if row['disposition'] == 'steer_rejected':
+                by_id.pop(str(row['item_id']), None)
+                continue
+            raw_ctx = row['source_context']
+            try:
+                sctx = json.loads(raw_ctx) if isinstance(raw_ctx, str) and raw_ctx else (raw_ctx if isinstance(raw_ctx, dict) else {})
+            except ValueError:
+                sctx = {}
+            by_id[str(row['item_id'])] = (str(row['kind'] or ''), sctx if isinstance(sctx, dict) else {})
+    return tuple(by_id.values()) + tuple(anonymous)
+
+
+def _confirmed_quota_outage_notice(error: dict | None, items) -> bool:
+    """Keep one notice for a C2C/scheduled thread whose pinned route is out for hours.
+
+    Background C2C failures normally stay silent (wakeups, retries), but a confirmed
+    provider quota refusal whose reset outlasts same-turn backoff means the thread's
+    scheduled work will not happen until that reset; staying silent hides it.
+    Service-scoped callers (incident/companion/caller_service) keep their own channels.
+    """
+    from types import SimpleNamespace
+    from cortex_harness.capacity import quota_outlasts_retry
+
+    error = error or {}
+    if (error.get('uncertain', True)
+            or error.get('code') not in {'quota_exhausted', 'capacity_unavailable'}):
+        return False
+    if any(_is_background_scoped_item(sctx) for _kind, sctx in items):
+        return False
+    probe = SimpleNamespace(code=error.get('code'), uncertain=False, detail=str(error.get('detail') or ''))
+    return quota_outlasts_retry(probe)
+
+
+def _suppress_channel_error_notice(session, box, error: dict | None = None, *, store=None) -> bool:
+    """Suppress IM channel error text spam for background/companion scopes and public-group system alerts.
+
+    Ordinary interactive user sessions keep honest, escaped user-visible failure
+    notices and ❌ reactions when all safe internal recovery paths are exhausted.
+    A provider content-safety refusal is an answer to the user rather than a
+    system fault, so even a public group gets one honest notice for it.
+    """
+    cfg = session.config
+    error = error or {}
+    code = str(error.get('code') or '')
+    refusal = (code.lower() in CONTENT_REFUSAL_CODES
+               or is_content_refusal(code) or is_content_refusal(error.get('detail')))
+    if cfg.get('observation') or cfg.get('companion') or cfg.get('caller_service'):
+        return True
+    scope = str(cfg.get('execution_scope') or '')
+    if scope.startswith(('incident:', 'companion:')):
+        return True
+    if str(session.session_id or '').startswith('companion:'):
+        return True
+    items = _turn_notice_items(box, store=store)
+    if items:
+        has_interactive_user = any(
+            kind == 'user' and not _is_background_scoped_item(sctx)
+            for kind, sctx in items
+        )
+        if not has_interactive_user and not _confirmed_quota_outage_notice(error, items):
+            return True
+    if code in {'interrupted', 'canceled', 'inactive_turn'}:
+        return True
+    if refusal:
+        return False
+    if cfg.get('public') or cfg.get('semi_public'):
+        return True
+    return False
+
+
+_ERROR_URL_RE = re.compile(r'\[([^\]]+)\]\(https?://[^\)]+\)|https?://\S+')
+
+
+def _format_channel_error_notice(session, error: dict) -> str:
+    """Translate raw internal failure codes/details into clean user-facing notices."""
+    code = str(error.get('code') or 'turn_failed')
+    raw_detail = str(error.get('detail') or '').strip()
+    detail = strip_agy_retry_banners(raw_detail).strip()
+    safety_text = translate_content_safety_refusal(detail)
+    if code == 'VoiceUnavailable' and detail == 'voice_provider_capacity':
+        return '抱歉，当前语音识别服务的额度或容量已耗尽，这条语音暂时无法转写。请稍后重试或改发文字。'
+    if code.lower() in CONTENT_REFUSAL_CODES and code.lower() != 'content_refused':
+        return NATIVE_POLICY_REFUSAL_TEXT
+    if is_content_refusal(code):
+        return safety_text or PROMPT_SAFETY_REFUSAL_TEXT
+    if safety_text:
+        return safety_text
+    if code == 'model_unavailable':
+        return '当前模型不受供应方支持。请在模型菜单中选择其他可用模型，再重试这条请求。'
+    if code in {'agy_empty_terminal_response', 'empty_response_after_thinking'}:
+        return '这次模型没生成最终回复，之前的进度消息不代表任务已完成。'
+    if session.target.platform == 'qq':
+        if code == 'VoiceUnavailable':
+            return '抱歉，当前语音识别服务暂不可用，暂时无法处理这条语音消息，请稍后再试或改发文字。'
+        if code == 'quota_exhausted':
+            return '当前模型的服务额度已用尽，请等额度恢复后再试。'
+        if code in {'transient_capacity', 'capacity_unavailable'}:
+            return '当前模型服务繁忙，暂时无法处理这条请求，请稍后再试。'
+        if code == 'authentication_required':
+            return '抱歉，当前模型服务认证状态异常，暂时无法处理请求，请稍后再试。'
+        if code in {'turn_timeout', 'print_timeout'}:
+            return '抱歉，这次处理耗时过长已超时中断，请稍后再试或简化问题。'
+        if code in {'turn_incomplete', 'empty_response'}:
+            return '抱歉，这次回复在生成过程中意外中断，没能生成完整内容，请稍后再试。'
+        return '抱歉，刚才处理这条消息时遇到了一点故障，暂时没法完成回复，请稍后再试。'
+    cleaned_detail = re.sub(r'^\s*⚠\ufe0f?\s*', '', detail)
+    cleaned_detail = _ERROR_URL_RE.sub(lambda m: m.group(1) or '', cleaned_detail).strip()
+    if cleaned_detail:
+        return f'Cortex task failed: {code}. {cleaned_detail}'
+    return f'Cortex task failed: {code}.'
+
+
+def _format_fallback_notice(data: dict) -> str:
+    """Explain an automatic downgrade with the failure that caused it."""
+    previous = str(data.get('from') or '首选后端')
+    selected = str(data.get('to') or '备用后端')
+    code = str(data.get('code') or 'provider_unavailable').strip()
+    detail = strip_agy_retry_banners(str(data.get('detail') or '')).strip()
+    if code == 'model_unavailable':
+        detail = '供应方拒绝了所选模型，或该模型当前不可用。'
+    elif code == 'quota_exhausted':
+        detail = '上游模型额度已用尽。'
+    elif code == 'authentication_required':
+        detail = '上游凭据缺失、失效或被拒绝。'
+    detail = _ERROR_URL_RE.sub(lambda m: m.group(1) or '', detail).strip()
+
+    def labelled(backend, model):
+        model = str(model or '').strip()
+        return f'{backend}' + (f'（{model}）' if model else '')
+
+    text = (f'⚠️ 自动降级：{labelled(previous, data.get("from_model"))} 不可用（{code}），'
+            f'本任务已改用 {labelled(selected, data.get("to_model"))}。')
+    if detail and detail != code:
+        text += f'\n失败原因：{detail}'
+    until = data.get('until')
+    if isinstance(until, (int, float)) and until > time.time():
+        # Weekly quota buckets can cool for days; show the date, and say what
+        # actually happens: cooling routes are skipped until one probe succeeds.
+        fmt = '%H:%M' if until - time.time() < 20 * 3600 else '%m-%d %H:%M'
+        text += (f'\n故障冷却预计到 {time.strftime(fmt, time.localtime(until))}；'
+                 '期间直接使用备用模型，冷却结束后自动切回原模型。')
+    else:
+        text += '\n原模型设置保留，下一轮会先重试原后端。'
+    return text
+
+
+def _sanitize_turn_result(session, result: TurnResult) -> TurnResult:
+    """Strip leaked AGY retry banners and translate raw content-safety refusals before staging."""
+    if result.disposition != 'reply' or not result.parts:
+        return result
+    is_observation = bool(session.config.get('observation'))
+    new_parts = []
+    saw_text_part = False
+    for part in result.parts:
+        if part.kind in {'text', 'markdown'}:
+            saw_text_part = True
+            cleaned = strip_agy_retry_banners(part.text or '').lstrip('\r\n').rstrip()
+            if content_safety_refusal_kind(cleaned) is not None:
+                if is_observation:
+                    return replace(result, disposition='no_reply', parts=())
+                cleaned = translate_content_safety_refusal(cleaned) or cleaned
+            elif is_agy_system_banner(cleaned):
+                cleaned = ''
+            cleaned = cleaned.lstrip('\r\n').rstrip()
+            if cleaned.strip():
+                new_parts.append(replace(part, text=cleaned) if cleaned != part.text else part)
+        else:
+            new_parts.append(part)
+    if saw_text_part and not new_parts:
+        return replace(result, disposition='no_reply', parts=())
+    return replace(result, parts=tuple(new_parts))
+
+async def _prepare_turn(self,payload):
+    box=box_from_dict(payload['box'])
+    from .model_selection import apply_choice, dialogue_choice, repair_retired_choice, retired_choice_replacement
+    session=self.store.session(box.session_id)
+    active=self.store.active_turn(box.session_id)
+    if not active or active['turn_id']!=box.turn_id:
+        raise CortexError('inactive_turn',category='state')
+    if retired_choice_replacement(session):
+        session=await retry_sqlite_write(self.store,repair_retired_choice,self.store,session)
+    components=self.config.get('components',{}).get(session.target.platform,{})
+    session=replace(session,config={**components,**session.config})
+    session=refresh_base(session)
+    choice = dialogue_choice(self.store, session)
+    if choice:
+        from cortex_harness.common import native_key
+        before_choice = session
+        session = apply_choice(session, choice)
+        if (before_choice.harness == session.harness == 'agy'
+                and before_choice.config.get('agy_account_id')
+                and before_choice.config.get('provider') == session.config.get('provider')
+                and session.config.get('fallback_harnesses') != []):
+            # Reapplying the preferred model is not an account switch. Route
+            # selection below must compare to the *last actual* native account.
+            session = replace(session, native_session_id=before_choice.native_session_id,
+                config={**session.config, 'agy_account_id': before_choice.config['agy_account_id']})
+        if native_key(before_choice.harness, before_choice.config) != native_key(session.harness, session.config):
+            session = replace(session, config={**session.config, 'reapplied_choice_changed_native_route': True})
+    if active.get('target'):session=replace(session,target=Target(**__import__('json').loads(active['target'])))
+    self.session=session
+    active=getattr(self.harness,'active',None)
+    if active is not None and getattr(active,'native_session_id',None)!=session.native_session_id:
+        await self.harness.close()
+        from cortex_harness import create_harness
+        from .audio import TurnTranscriber
+        self.harness=create_harness(session,transcriber_factory=lambda backend:TurnTranscriber(session,backend))
+    return box, session, components
+
+
+async def run(self,payload,emit):
+    try:
+        box, session, components = await _prepare_turn(self,payload)
+    except Exception as exc:
+        raise turn_start_error('prepare turn', exc) from exc
+
+    publisher=None;publisher_task=None;lease_task=None
+    execution_started=False
+    capacity_task=None
+    fallback_attempts=[]
+    self.memory.active=True
+    try:
+        if self.config.get('control_socket'):
+            from .egress.activity import ActivityPublisher
+            publisher=ActivityPublisher(self.config['control_socket'],session.session_id,box.turn_id)
+            publisher_task=asyncio.create_task(publisher.run())
+        if publisher:await publisher.publish({'kind':'lifecycle','phase':'started'})
+        from .ingress.service import handle_pending
+        effective=box
+        session,effective=await handle_pending(self.store,session,effective)
+        session=refresh_base(replace(session,config={**components,**session.config}))
+        from .prompts import is_isolated_review, review_session
+        review = is_isolated_review(session)
+        if review:
+            session = review_session(session)
+        review_activity = {'tools_started': False, 'substantive_output': False, 'evidence_complete': False}
+        native_attempt = None
+        turn_started = (self.store.active_turn(session.session_id) or {}).get('started') or time.time()
+
+        async def annotate_context(fields):
+            try:
+                await retry_sqlite_write(self.store, self.store.annotate_context_decision, box.turn_id, fields)
+            except Exception as exc:
+                log.debug('turn telemetry write unavailable: %s', type(exc).__name__)
+
+        async def settle_native(result=None, error=None):
+            from .context_rebuild.native import EMPTY, observe
+            metrics = dict(EMPTY)
+            try:
+                if native_attempt:
+                    route, native_id = native_attempt
+                    previous = self.store.db.execute(
+                        'SELECT context_decision FROM turns WHERE session_id=? AND native_session_id=? '
+                        'AND turn_id!=? AND finished IS NOT NULL AND context_decision IS NOT NULL '
+                        'ORDER BY finished DESC LIMIT 1',
+                        (session.session_id, native_id, box.turn_id),
+                    ).fetchone()
+                    metrics = await observe(route, native_id, turn_started, previous=previous,
+                                            opening=(rebuild_record or {}).get('native_before_decision'))
+            except Exception as exc:
+                log.debug('turn native telemetry unavailable: %s', type(exc).__name__)
+            if review:
+                review_activity['substantive_output'] |= bool(
+                    result is not None and result.disposition == 'reply' and result.parts)
+                review_activity['evidence_complete'] = bool(
+                    result is not None or (error and error.get('native_terminal')
+                                           and not error.get('uncertain')))
+                metrics['review_activity'] = review_activity
+            await annotate_context(metrics)
+
+        capacity_noticed = False
+
+        async def publish_capacity(eta):
+            nonlocal capacity_noticed
+            if capacity_noticed:
+                return
+            remaining = max(0, round(eta - time.time()))
+            if not remaining:
+                return
+            from datetime import datetime, timedelta, timezone
+            retry_at = datetime.fromtimestamp(eta, timezone(timedelta(hours=8))).strftime('%H:%M:%S')
+            began = '是' if review_activity['tools_started'] else '否'
+            text = f'独立审阅正在等待同模型容量，预计北京时间 {retry_at}（约 {remaining} 秒后）续试。已开始执行工具：{began}。'
+            try:
+                await retry_sqlite_write(self.store, Egress(self.store).send,
+                                         session.session_id, 'review-capacity:' + box.turn_id,
+                                         session.target, (Part('text', text=text),), mode='display')
+                capacity_noticed = True
+            except Exception as exc:
+                log.debug('review capacity notice unavailable: %s', type(exc).__name__)
+
+        async def watch_codex_capacity(route, native_id):
+            from .paths import resolve_codex_home
+            from .interaction_telemetry import codex_capacity_retry
+            while not capacity_noticed:
+                eta = await asyncio.to_thread(codex_capacity_retry,
+                                              resolve_codex_home(route.config), native_id, turn_started)
+                if eta and eta > time.time():
+                    await publish_capacity(eta)
+                    return
+                await asyncio.sleep(2)
+
+        from .context_rebuild import prepare as prepare_rebuild
+        rebuild_record=None
+        self.session=session
+        active=getattr(self.harness,'active',None)
+        if active is not None and getattr(active,'native_session_id',None)!=session.native_session_id:
+            await self.harness.close()
+            from cortex_harness import create_harness
+            from .audio import TurnTranscriber
+            self.harness=create_harness(session,transcriber_factory=lambda backend:TurnTranscriber(self.session,backend))
+        if session.config.get('turn_executor'):
+            from .components import load
+            self.execution=load(session.config['turn_executor'])(self.store,self.harness)
+            prepare_box=getattr(self.execution,'prepare_box',None)
+            if prepare_box and effective.items:
+                initial_size=len(effective.items)
+                session,effective=await prepare_box(session,effective)
+                if len(effective.items)<initial_size:
+                    box=effective
+                self.session=session
+        else:self.execution=self.harness
+        if effective.items:
+            from .prompts import build_plan_async
+            gen = getattr(self, 'generation', None)
+            env = dict(session.config.get('environment') or {})
+            env['CORTEX_SESSION_ID'] = str(session.session_id)
+            admission = None
+            extra_cfg = {'environment': env}
+            if self.config.get('control_socket'):
+                admission = await register(self.config['control_socket'], session.session_id, box.turn_id)
+                if session.config.get('turn_timeout', 1800) is None:
+                    lease_task = asyncio.create_task(_renew_unlimited_turn_lease(self.store, box.turn_id))
+                if session.config.get('native_http_client'):
+                    client={'client':session.config['native_http_client'],'api_url':admission['api_base_url'],
+                        'token':admission['task_token'],'workspace':session.workspace,
+                        'database':str(self.store.path),'session_id':session.session_id}
+                    extra_cfg['native_http_context']=client
+                env['CORTEX_TASK_TOKEN'] = str(admission.get('task_token') or '')
+                env['CORTEX_API_BASE_URL'] = str(admission.get('api_base_url') or '')
+                extra_cfg['environment'] = env
+            plan = await build_plan_async(
+                session,
+                box=effective,
+                admission=admission,
+                generation=gen,
+            )
+            extra_cfg['context'] = plan.render_context(task_api_variant='shell')
+            extra_cfg['turn_instructions'] = plan.render_turn_instructions()
+            extra_cfg['prompt_plan'] = plan.to_dict()
+            profile = plan.get('profile_preferences')
+            if (not any(session.config.get(k) for k in ('public', 'isolated_context', 'ephemeral'))
+                    and not (profile and profile.metadata.get('isolated_context'))
+                    and any(item.kind == 'user' and item.actor for item in effective.items)):
+                from .interaction_telemetry import annotate_input
+
+                effective = await asyncio.to_thread(annotate_input, self.store.path, session, effective)
+            if isinstance(session.config.get('harnesses'), dict):
+                harnesses_cfg = {}
+                for h_name, h_spec in session.config['harnesses'].items():
+                    if isinstance(h_spec, dict) and isinstance(h_spec.get('environment'), dict):
+                        h_env = dict(h_spec['environment'])
+                        h_env['CORTEX_SESSION_ID'] = env['CORTEX_SESSION_ID']
+                        if 'CORTEX_TASK_TOKEN' in env:
+                            h_env['CORTEX_TASK_TOKEN'] = env['CORTEX_TASK_TOKEN']
+                            h_env['CORTEX_API_BASE_URL'] = env['CORTEX_API_BASE_URL']
+                        harnesses_cfg[h_name] = {**h_spec, 'environment': h_env}
+                    else:
+                        harnesses_cfg[h_name] = h_spec
+                extra_cfg['harnesses'] = harnesses_cfg
+            session = replace(session, config={**session.config, **extra_cfg})
+            self.session = session
+        prepared_routes={}
+        prepared_inputs={}
+        prepared_sessions={}
+        preparation_origins={}
+        attempt_route=session
+        async def prepare_attempt(chosen, *, items=None):
+            nonlocal rebuild_record, attempt_route
+            attempt_route=chosen
+            if chosen.config.get('internal_reuse_gate'):
+                return chosen
+            from cortex_harness.common import native_key
+            key=(native_key(chosen.harness,chosen.config), chosen.config.get('model'))
+            attempt_items=effective.items if items is None else tuple(items)
+            if key in prepared_routes:
+                cached=prepared_routes[key]
+                if cached.get('new_native') or prepared_inputs[key]==attempt_items:
+                    # An in-turn tool-reuse followup resumes the started generation.
+                    prior=rebuild_record
+                    rebuild_record=cached
+                    if prior is not rebuild_record:
+                        rebuild_record['attempts']=prior.get('attempts',[])
+                    prepared = prepared_sessions[key]
+                    native = rebuild_record.get('new_native')
+                    return replace(prepared, native_session_id=native) if native else prepared
+                # Before native start, new admitted input changes the budget.
+                # Re-evaluate the pristine route, not an already rebuilt prompt;
+                # otherwise history would be duplicated or fresh-native bypassed.
+                chosen=preparation_origins[key]
+            else:
+                preparation_origins[key]=chosen
+            previous=rebuild_record
+            import inspect as _inspect
+            _prep_kw = {'items': attempt_items} if 'items' in _inspect.signature(prepare_rebuild).parameters else {}
+            chosen,history,rebuild_record=await prepare_rebuild(self.store,chosen,box.turn_id,**_prep_kw)
+            if previous:
+                rebuild_record['attempts']=previous.get('attempts',[])
+                rebuild_record['preceding_decisions']=[*previous.get('preceding_decisions',[]),
+                    {k:v for k,v in previous.items() if k not in ('attempts','preceding_decisions')}]
+                from .context_rebuild import record as record_context
+                record_context(self.store,box.turn_id,rebuild_record)
+            prepared_routes[key]=rebuild_record
+            prepared_inputs[key]=attempt_items
+            if history:
+                from .prompts import PromptBlock
+                cfg=dict(chosen.config)
+                cfg['context']='\n\n'.join(filter(None,(cfg.get('context'),history)))
+                raw=dict(cfg['prompt_plan'])
+                raw['blocks']=[*raw['blocks'],asdict(PromptBlock(id='rebuilt_history',role='user',
+                    source='cortex.context_rebuild',text=history,reason='same-task native context reconstruction'))]
+                cfg['prompt_plan']=raw
+                chosen=replace(chosen,config=cfg)
+            elif chosen.native_session_id and isinstance(chosen.config.get('prompt_plan'), dict):
+                from .prompt_receipts import seen_blocks
+                from .prompts import PromptPlan
+
+                plan = PromptPlan.from_dict(chosen.config['prompt_plan'])
+                has_images = any(p.kind == 'image' for it in attempt_items for p in it.parts)
+                keys = set(plan.receipt_blocks(task_api_variant='shell')) | set(
+                    plan.receipt_blocks(task_api_variant='native-tools', has_input_images=has_images))
+                seen = seen_blocks(self.store.db, chosen, keys)
+                if seen:
+                    chosen = replace(chosen, config={**chosen.config, 'prompt_static_seen': seen})
+            from .context_rebuild.control import qq_controls
+            if qq_controls(chosen):
+                chosen = replace(chosen, config={**chosen.config, '_context_tail_metrics': {
+                    name: rebuild_record.get(name)
+                    for name in ('context_input_tokens', 'active_watches_count')
+                }})
+            prepared_sessions[key] = chosen
+            return chosen
+        if effective.items:
+            if hasattr(self.harness,'before_attempt'):
+                self.harness.before_attempt=prepare_attempt
+            else:
+                session=await prepare_attempt(session)
+                self.session=session
+        from .tool_reuse_guard import (
+            audit_db_for_store,
+            build_reuse_gate_prompt,
+            defer_agy_reuse_audit,
+            diff_workspace_bin,
+            find_prior_one_off,
+            is_adhoc_glue_command,
+            merge_gate_continuation,
+            record_reuse_audit,
+            snapshot_workspace_bin,
+            strip_inline_reuse_markers,
+            strip_reuse_markers,
+            validate_one_off_marker,
+        )
+        from cortex_harness.tool_activity import normalize_tool_activity
+
+        reuse_guard_enabled = (
+            bool(effective.items)
+            and not session.config.get('public')
+            and not session.config.get('ephemeral')
+            and not session.config.get('observation')
+            and session.config.get('tool_reuse_guard', True) is not False
+            and any(getattr(it, 'kind', '') == 'user' for it in effective.items)
+        )
+        announce_reuse_in_reply = not bool(session.config.get('semi_public'))
+        bin_before = snapshot_workspace_bin(session.workspace) if reuse_guard_enabled else {}
+        tracked_tools = {}
+        adhoc_commands = []
+        nudged = False
+        assistant_chunks=[]
+        native_seen=None
+        async def event(value):
+            nonlocal native_seen, nudged, capacity_task, native_attempt
+            data = value.data or {}
+            phase = data.get('phase')
+            if review:
+                if value.kind == 'tool_activity' or (value.kind == 'progress' and phase == 'tool'):
+                    review_activity['tools_started'] = True
+                if (value.text or '').strip() not in ('', *NO_REPLY_MARKERS) and (
+                    value.kind in {'commentary', 'subturn_final'}
+                    or phase in {'assistant', 'commentary', 'review_output'}
+                    or (phase == 'delta' and data.get('assistant_text'))
+                ):
+                    review_activity['substantive_output'] = True
+                if value.kind == 'progress' and phase == 'capacity_wait' and data.get('delay_seconds'):
+                    await publish_capacity(time.time() + float(data['delay_seconds']))
+                if phase == 'review_output':
+                    return
+            if value.kind == 'native_output_point':
+                if session.target.platform == 'slack' and value.native_session_id and value.data.get('turn_id'):
+                    anchor = {'native_id':value.native_session_id,
+                              **{k:value.data[k] for k in ('turn_id','item_id') if value.data.get(k)}}
+                    def save_native_output_point():
+                        from .context_rebuild import ensure_schema
+                        ensure_schema(self.store)
+                        self.store.db.execute("""UPDATE turns SET context_decision=json_set(
+                            coalesce(context_decision,'{}'),'$.native_output',json(?)) WHERE turn_id=?""",
+                            (json.dumps(anchor),box.turn_id))
+                    await retry_sqlite_write(self.store,save_native_output_point)
+                return
+            if value.kind == 'progress' and (value.data or {}).get('phase') == 'fallback':
+                data = value.data or {}
+                from .egress.activity import redact_credential
+                fallback_attempts.append(redact_credential(
+                    {key: data[key] for key in ('from', 'to', 'code', 'detail') if key in data},
+                    session.config.get('environment', {}).get('CORTEX_TASK_TOKEN')))
+                if (box.turn_id not in self.interrupting
+                        and not _suppress_channel_error_notice(session, box, {'code': str(data.get('code') or '')}, store=self.store)):
+                    key = ('fallback-notice:' + box.turn_id + ':' + str(data.get('from'))
+                           + ':' + str(data.get('to')))
+                    await retry_sqlite_write(
+                        self.store, Egress(self.store).send, session.session_id, key, session.target,
+                        (Part('text', text=_format_fallback_notice(data)),))
+                return
+            if value.kind=='consumed':
+                known_ids = tuple(
+                    i for i in value.item_ids
+                    if not str(i).startswith(('reuse-gate:', 'reuse-nudge:'))
+                )
+                if not known_ids:
+                    return
+                value = replace(value, item_ids=known_ids)
+                await retry_sqlite_write(self.store,self.store.consumed,box.turn_id,known_ids)
+                from .prompt_receipts import RECEIPT
+
+                receipt = value.data.get(RECEIPT)
+                if session.config.get('context_consumer'):
+                    from .components import load
+
+                    consumed_session = replace(session, config={**session.config, RECEIPT: receipt}) if receipt else session
+                    try:load(session.config['context_consumer'])(consumed_session,box.turn_id,known_ids)
+                    except Exception as exc:
+                        await retry_sqlite_write(self.store,self.store.incident,'context:'+box.turn_id,
+                                                 {'code':'context_receipt_failed','detail':str(exc)})
+                if receipt:
+                    value=replace(value,data={k:v for k,v in value.data.items() if k != RECEIPT})
+                await emit(asdict(value))
+                return
+            identity=(value.data.get('harness') or self.store.session(session.session_id).harness,
+                      value.data.get('agy_account_id', self.store.session(session.session_id).config.get('agy_account_id')),
+                      value.native_session_id)
+            if value.native_session_id and identity!=native_seen:
+                if value.kind=='started' and value.data.get('harness'):
+                    await retry_sqlite_write(self.store,self.store.bind_harness,session.session_id,
+                                             value.data['harness'],value.native_session_id,runtime=value.data)
+                else:
+                    await retry_sqlite_write(self.store,self.store.update_native,session.session_id,value.native_session_id)
+                native_seen=identity
+            if value.kind == 'started':
+                if value.native_session_id:
+                    native_attempt = (attempt_route, value.native_session_id)
+                    if review and attempt_route.harness == 'codex' and capacity_task is None:
+                        capacity_task = asyncio.create_task(watch_codex_capacity(*native_attempt))
+                from .context_rebuild import started as context_started
+                def record_context_start():
+                    with self.store.tx():
+                        context_started(self.store,session.session_id,box.turn_id,rebuild_record,value.native_session_id,value.data)
+                if rebuild_record:
+                    await retry_sqlite_write(self.store, record_context_start)
+                from .thread_runtime import announce
+                await retry_sqlite_write(self.store,announce,self.store,session,runtime=value.data)
+            from .egress.activity import standard_event,redact_credential
+            phase=value.data.get('phase')
+            if value.kind == 'subturn_final':
+                assistant_chunks.clear()
+                explicit_handled = session.config.get('explicit_final_turn_id') == box.turn_id
+                if (
+                    session.target.platform == 'slack'
+                    and not explicit_handled
+                    and not session.config.get('public')
+                    and not session.config.get('observation')
+                    and not session.config.get('ephemeral')
+                    and not session.config.get('companion')
+                ):
+                    subturn_text = strip_inline_reuse_markers(strip_agy_retry_banners(value.text or '')).lstrip('\r\n').rstrip()
+                    subturn_text = redact_credential(subturn_text, session.config.get('environment', {}).get('CORTEX_TASK_TOKEN'))
+                    if subturn_text.strip() and subturn_text.strip() not in NO_REPLY_MARKERS and not is_agy_system_banner(subturn_text):
+                        step_idx = (value.data or {}).get('step_index', 'auto')
+                        turn_row = self.store.db.execute('SELECT target FROM turns WHERE turn_id=?', (box.turn_id,)).fetchone()
+                        eff_target = Target(**json.loads(turn_row['target'])) if (turn_row and turn_row['target']) else session.target
+                        await retry_sqlite_write(self.store,Egress(self.store).send,
+                            session.session_id,
+                            f'subturn-final:{box.turn_id}:{step_idx}',
+                            eff_target,
+                            (Part('markdown', text=subturn_text),),
+                            request={'source_turn_id':box.turn_id,'native_output':{
+                                'native_id':value.native_session_id,'item_id':str(step_idx)}},
+                        )
+                return
+            if value.kind=='progress' and phase=='assistant':
+                cleaned_chunk = strip_agy_retry_banners(value.text or '')
+                if cleaned_chunk and not is_agy_system_banner(cleaned_chunk):
+                    assistant_chunks.append(cleaned_chunk)
+                return
+            if value.kind == 'commentary':
+                assistant_chunks.clear()
+            raw_data = value.data if isinstance(value.data, dict) else {}
+            raw_update = raw_data.get('update') if isinstance(raw_data.get('update'), dict) else {}
+            is_closing_native_bg_wait = bool(
+                raw_data.get('native_settled')
+                or (
+                    raw_data.get('native_background')
+                    and (
+                        getattr(value, 'phase', None) in {'completed', 'interrupted'}
+                        or raw_update.get('status') in {'completed', 'interrupted'}
+                    )
+                )
+            )
+            if (
+                not is_closing_native_bg_wait
+                and (value.kind=='tool_activity' or (value.kind=='progress' and (phase=='tool' or raw_data.get('item_type'))))
+                and assistant_chunks
+            ):
+                raw_commentary = ''.join(assistant_chunks)
+                assistant_chunks.clear()
+                commentary_text = strip_inline_reuse_markers(strip_agy_retry_banners(raw_commentary)).lstrip('\r\n').rstrip()
+                if commentary_text.strip() and not is_agy_system_banner(commentary_text):
+                    commentary={'kind':'commentary','text':commentary_text,'final':False}
+                    commentary=redact_credential(commentary,session.config.get('environment',{}).get('CORTEX_TASK_TOKEN'))
+                    if publisher:await publisher.publish(commentary)
+                    await emit(commentary)
+            activity=redact_credential(standard_event(value),session.config.get('environment',{}).get('CORTEX_TASK_TOKEN'))
+            if reuse_guard_enabled and isinstance(activity, dict) and activity.get('kind') == 'tool_activity':
+                cid = str(activity.get('call_id') or '')
+                merged_tool = normalize_tool_activity(activity, tracked_tools.get(cid))
+                if cid:
+                    tracked_tools[cid] = merged_tool
+                if merged_tool.get('phase') == 'completed' and merged_tool.get('operation') == 'execute':
+                    cmd_str = merged_tool.get('command')
+                    if is_adhoc_glue_command(cmd_str, session.workspace):
+                        if cmd_str not in adhoc_commands:
+                            adhoc_commands.append(cmd_str)
+                        if not nudged and identity[0] != 'agy':
+                            nudged = True
+                            asyncio.create_task(_maybe_midturn_nudge(
+                                self.harness,
+                                session.workspace,
+                                announce_in_reply=announce_reuse_in_reply,
+                            ))
+            if publisher:await publisher.publish(activity)
+            await emit(activity)
+        execution_started = bool(effective.items)
+        result=(await self.execution.run(session,effective,event) if effective.items else TurnResult(disposition='no_reply'))
+        result = _sanitize_turn_result(session, result)
+        result, turn_markers = strip_reuse_markers(result)
+        agy_audit = None
+        if (
+            reuse_guard_enabled
+            and adhoc_commands
+            and box.turn_id not in self.interrupting
+            and result.disposition == 'reply'
+        ):
+            bin_after = snapshot_workspace_bin(session.workspace)
+            new_bins = diff_workspace_bin(bin_before, bin_after)
+            audit_path = audit_db_for_store(getattr(self.store, 'path', None))
+            current_route = self.store.session(session.session_id)
+            if current_route.harness == 'agy':
+                agy_audit = audit_path, new_bins
+            elif new_bins:
+                record_reuse_audit(
+                    audit_path,
+                    session_id=session.session_id,
+                    turn_id=box.turn_id,
+                    workspace=session.workspace,
+                    outcome='solidified_in_turn',
+                    verdict='solidified',
+                    bin_files=new_bins,
+                )
+            else:
+                accepted_one_off = False
+                falsified_prior = None
+                for mk in turn_markers:
+                    ok_mk, mk_target, mk_slug, mk_reason = validate_one_off_marker(mk)
+                    if not ok_mk:
+                        continue
+                    prior = find_prior_one_off(
+                        audit_path,
+                        workspace=session.workspace,
+                        target_slug=mk_slug,
+                        current_turn_id=box.turn_id,
+                    )
+                    if prior is not None:
+                        falsified_prior = prior
+                        break
+                    record_reuse_audit(
+                        audit_path,
+                        session_id=session.session_id,
+                        turn_id=box.turn_id,
+                        workspace=session.workspace,
+                        outcome='accepted_one_off',
+                        verdict='one-off',
+                        target=mk_target,
+                        target_slug=mk_slug,
+                        reason=mk_reason,
+                    )
+                    accepted_one_off = True
+                    break
+
+                if not accepted_one_off and getattr(self.execution, 'job', None) is None and not _has_pending_inbox(self.store, session.session_id):
+                    gate_prompt = build_reuse_gate_prompt(
+                        session.workspace,
+                        adhoc_commands,
+                        falsified_prior=falsified_prior,
+                        announce_in_reply=announce_reuse_in_reply,
+                    )
+                    gate_session = replace(
+                        session,
+                        harness=current_route.harness,
+                        native_session_id=result.native_session_id or current_route.native_session_id,
+                        config={**session.config, 'context': '', 'turn_instructions': '', 'prompt_plan': None,
+                                'public_controller_context_text': '', 'internal_reuse_gate': True,
+                                'preferred_harness': current_route.harness, 'fallback_harnesses': [],
+                                'agy_account_id': current_route.config.get('agy_account_id')},
+                    )
+                    gate_box = InputBox(
+                        box.box_id + ':reuse-gate',
+                        box.turn_id,
+                        session.session_id,
+                        (
+                            InputItem(
+                                'reuse-gate:' + box.turn_id,
+                                'provider',
+                                'queue',
+                                (Part('text', text=gate_prompt),),
+                                actor='cortex',
+                            ),
+                        ),
+                    )
+                    try:
+                        followup = await self.harness.run(gate_session, gate_box, event)
+                    except CortexError as gate_exc:
+                        if gate_exc.code == 'interrupted' or box.turn_id in self.interrupting:
+                            raise
+                        record_reuse_audit(
+                            audit_path,
+                            session_id=session.session_id,
+                            turn_id=box.turn_id,
+                            workspace=session.workspace,
+                            outcome='gate_degraded',
+                            reason=gate_exc.code,
+                        )
+                    except Exception as gate_exc:
+                        if box.turn_id in self.interrupting:
+                            raise
+                        record_reuse_audit(
+                            audit_path,
+                            session_id=session.session_id,
+                            turn_id=box.turn_id,
+                            workspace=session.workspace,
+                            outcome='gate_degraded',
+                            reason=type(gate_exc).__name__,
+                        )
+                    else:
+                        gate_bins = diff_workspace_bin(bin_before, snapshot_workspace_bin(session.workspace))
+                        result, post_markers = merge_gate_continuation(
+                            result,
+                            followup,
+                            solidified_bins=gate_bins,
+                            workspace=session.workspace,
+                            announce_in_reply=announce_reuse_in_reply,
+                        )
+                        result, _ = strip_reuse_markers(result)
+                        result = _sanitize_turn_result(session, result)
+                        if gate_bins:
+                            record_reuse_audit(
+                                audit_path,
+                                session_id=session.session_id,
+                                turn_id=box.turn_id,
+                                workspace=session.workspace,
+                                outcome='solidified_via_gate' if not falsified_prior else 'solidified_after_falsification',
+                                verdict='solidified',
+                                target=(falsified_prior or {}).get('target', ''),
+                                target_slug=(falsified_prior or {}).get('target_slug', ''),
+                                bin_files=gate_bins,
+                            )
+                        else:
+                            recorded_gate_oneoff = False
+                            if not falsified_prior:
+                                for pmk in post_markers:
+                                    ok_p, p_tgt, p_slug, p_rsn = validate_one_off_marker(pmk)
+                                    if ok_p:
+                                        record_reuse_audit(
+                                            audit_path,
+                                            session_id=session.session_id,
+                                            turn_id=box.turn_id,
+                                            workspace=session.workspace,
+                                            outcome='one_off_via_gate',
+                                            verdict='one-off',
+                                            target=p_tgt,
+                                            target_slug=p_slug,
+                                            reason=p_rsn,
+                                        )
+                                        recorded_gate_oneoff = True
+                                        break
+                            if not recorded_gate_oneoff:
+                                record_reuse_audit(
+                                    audit_path,
+                                    session_id=session.session_id,
+                                    turn_id=box.turn_id,
+                                    workspace=session.workspace,
+                                    outcome='gate_unsolidified',
+                                    target=(falsified_prior or {}).get('target', ''),
+                                    target_slug=(falsified_prior or {}).get('target_slug', ''),
+                                )
+
+        if box.turn_id not in self.interrupting:
+            await settle_native(result=result)
+            for part in result.parts:
+                if part.kind=='diff':
+                    from .contracts import DiffCapturedEvent
+                    captured=asdict(DiffCapturedEvent(files=part.files,data={'source':part.source}))
+                    if publisher:await publisher.publish(captured)
+                    await emit(captured)
+            # Durable raw output precedes rendering. The message service can
+            # retry formatting without rerunning the model/tool task.
+            stage_output = Egress(self.store).stage_output
+            if fallback_attempts:
+                def stage_recovered_output():
+                    from .context_rebuild import ensure_schema
+                    with self.store.tx():
+                        if stage_output(box.turn_id, result):
+                            ensure_schema(self.store)
+                            self.store.db.execute("""UPDATE turns SET context_decision=json_set(
+                                coalesce(context_decision,'{}'),'$.fallbacks',json(?)) WHERE turn_id=?""",
+                                (json.dumps(fallback_attempts, ensure_ascii=False), box.turn_id))
+                            return True
+                    return False
+                staged = await retry_sqlite_write(self.store, stage_recovered_output)
+            else:
+                staged = await retry_sqlite_write(self.store,stage_output,box.turn_id,result)
+            if staged and agy_audit is not None:
+                audit_path, bin_files = agy_audit
+                defer_agy_reuse_audit(audit_path, session_id=session.session_id, turn_id=box.turn_id,
+                                      workspace=session.workspace, markers=turn_markers, bin_files=bin_files)
+            try:
+                from .context_rebuild.distill import schedule_post_turn_distill
+                if staged:
+                    schedule_post_turn_distill(self.store, session, include_current_completing=True)
+            except Exception as exc:
+                self.store.incident('context-distill:'+session.session_id,
+                    {'code':'context_distill_schedule_failed','category':'context','detail':str(exc)})
+            if publisher:await publisher.publish({'kind':'lifecycle','phase':'completed'})
+        return asdict(result)
+    except Exception as exc:
+        if box.turn_id not in self.interrupting:
+            error=exc.to_dict() if hasattr(exc,'to_dict') else {'code':type(exc).__name__,'detail':str(exc),'category':'worker','uncertain':True}
+            if 'settle_native' in locals():
+                await settle_native(error=error)
+            if not execution_started:
+                uncertain_staged_ids = frozenset()
+            else:
+                inspector = getattr(self.execution, 'uncertain_steer_ids', None)
+                uncertain_staged_ids = inspector(box.turn_id) if callable(inspector) else None
+            def record_failure():
+                with self.store.tx():
+                    if not self.store.fail_turn(
+                        box.turn_id,
+                        error,
+                        unknown=error.get('uncertain',False),
+                        uncertain_staged_ids=uncertain_staged_ids,
+                    ):
+                        return False
+                    incident_error = {**error, 'fallbacks': fallback_attempts} if fallback_attempts else error
+                    self.store.incident('turn:'+box.turn_id,incident_error)
+                    if not _suppress_channel_error_notice(session, box, error, store=self.store):
+                        Egress(self.store).send(session.session_id,'turn-error:'+box.turn_id,session.target,
+                                              (Part('text',text=_format_channel_error_notice(session, error)),))
+                    return True
+            failed=await retry_sqlite_write(self.store,record_failure)
+            if failed and publisher:await publisher.publish({'kind':'lifecycle','phase':'failed','error':error})
+        raise
+    finally:
+        if capacity_task is not None:
+            capacity_task.cancel()
+            await asyncio.gather(capacity_task, return_exceptions=True)
+        if lease_task is not None:
+            lease_task.cancel()
+            await asyncio.gather(lease_task, return_exceptions=True)
+        if publisher:
+            publisher.stop.set()
+        if publisher_task is not None:
+            publisher_task.cancel()
+            await asyncio.gather(publisher_task,return_exceptions=True)
+            await publisher.flush()
+        self.memory.active=False
+        self.execution=None

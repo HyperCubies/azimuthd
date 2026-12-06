@@ -1,0 +1,32 @@
+# Azimuthd in DeepSeek Harness
+
+[简体中文](dsh-plugin.zh.md)
+
+Use Node **>=24.9**, pnpm on PATH, and a DSH version matching
+`>=0.2.2-rc.5 <0.3.0-0`. Install into your selected profile:
+
+```sh
+# Install from the GitHub Release v0.1.0 tarball:
+dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.1.0.tgz
+# Or once published on npm:
+dsh plugin --profile tui add dsh-plugin-azimuthd
+```
+
+Install the matching Python release wheel on the DSH host before applying
+setup; the plugin calls `azimuthctl` on PATH. In the chosen profile, ask DSH to
+preview setup. To apply, explicitly provide an absolute data directory and
+request apply. Export `CORTEX_CONFIG` pointing to the generated config before
+reopening DSH. Use `CORTEX_API_URL` or the plugin's `apiUrl` setting to select a
+trusted API origin. Offline setup does not start the Core or contact a model.
+
+| Tool | Behavior |
+| --- | --- |
+| `cortex_status` | Reads CLI/configuration and reports availability separately from API health. |
+| `cortex_setup` | Previews by default; explicit apply runs init/doctor and verifies generated permissions. |
+| `cortex_control` | Reads packs, Dreaming plans/status and plugin catalog; accesses events using the authorized task/service lease. |
+
+The optional in-process `enableTurnCritic` is off by default. It requests a
+follow-up on an empty final response, not a fact check. Keep this host management
+plugin out of untrusted DSH profiles; it does not register in Azimuthd public or
+bridge contexts. See the [package README](../packages/dsh-plugin-azimuthd/README.md)
+for settings, verification and uninstall.

@@ -1,0 +1,399 @@
+"""QQ grammar and result rendering over typed Core ingress controls."""
+from __future__ import annotations
+
+import inspect
+import json
+import re
+import time
+
+from cortex.contracts import (
+    ControlNotice,
+    IngressContext,
+    InterruptTurn,
+    ModelCommand,
+    Part,
+    QueueBarrier,
+)
+from cortex.ingress.commands import interrupt_worker
+from cortex.model_selection import route_backend_label
+from cortex.store import dumps
+from cortex_qq.bindings import DEFAULT_QQ_REPLY_CHAIN_MAX_HOPS, refresh_private_session
+from cortex_qq.protocol.identities import signed_message_id
+from cortex_qq.router import extract_reply_to, lookup_session_by_message_id, resolve_quoted_session
+
+COMMAND = re.compile(r'^/(model|reset|interrupt|stop|queue)(?:\s+(.*))?$', re.S)
+MODEL_ALIAS = re.compile(r'^[!！](m|model|stop|interrupt)(?:\s+(.*))?$', re.I | re.S)
+_LEADING_CQ_PREFIX = re.compile(r'^(?:\[CQ:(?:reply|at),[^\]]*\]\s*)+')
+
+
+def _extract_command_text(event: dict) -> str:
+    raw = event.get('text', event.get('content', ''))
+    if isinstance(raw, list):
+        raw = ''.join(
+            str((p.get('data') or p).get('text') or '')
+            for p in raw
+            if isinstance(p, dict) and p.get('type') == 'text'
+        )
+    cleaned = _LEADING_CQ_PREFIX.sub('', str(raw or '').strip())
+    return cleaned.strip()
+
+
+def _parse_event_metadata(event: dict) -> dict:
+    metadata = event.get('metadata') or {}
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata) if metadata.strip() else {}
+        except ValueError:
+            metadata = {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    raw_content = event.get('text', event.get('content', ''))
+    wire_parts = raw_content if isinstance(raw_content, list) else event.get('parts') or []
+    if not metadata.get('parts') and wire_parts:
+        metadata = {**metadata, 'parts': wire_parts}
+    return metadata
+
+
+def _attach_control_reply_to(store, session_id: str, item_id: str, cmd_mid: str | None) -> None:
+    mid = signed_message_id(cmd_mid)
+    if not mid:
+        return
+    req_key = 'control:' + str(item_id)
+    with store.tx():
+        row = store.db.execute(
+            "SELECT delivery_id, request FROM deliveries WHERE source_session=? AND request_key=? AND state='pending' AND attempts=0",
+            (session_id, req_key),
+        ).fetchone()
+        if row is None:
+            return
+        try:
+            req = json.loads(row['request'] or '{}')
+        except ValueError:
+            req = {}
+        if not isinstance(req, dict):
+            req = {}
+        if req.get('reply_to_message_id') == mid:
+            return
+        req['reply_to_message_id'] = mid
+        store.db.execute(
+            'UPDATE deliveries SET request=? WHERE delivery_id=?',
+            (dumps(req), row['delivery_id']),
+        )
+
+
+async def receive(ingress, event, *, catalog=None, interrupt=None, force_stop=None):
+    text = _extract_command_text(event)
+    alias = MODEL_ALIAS.fullmatch(text)
+    if alias:
+        alias_cmd = alias.group(1).lower()
+        alias_arg = (alias.group(2) or '').strip()
+        if alias_cmd in ('stop', 'interrupt'):
+            if alias_arg:
+                return None
+            matched = COMMAND.fullmatch('/' + alias_cmd)
+        else:
+            matched = COMMAND.fullmatch('/model' + (' ' + alias_arg if alias_arg else ''))
+    else:
+        matched = COMMAND.fullmatch(text)
+    if not matched:
+        return None
+
+    operation, argument = matched.group(1), (matched.group(2) or '').strip()
+    gid = str(ingress.route['group_id'])
+    binding = ingress.config.bindings[gid]
+    sender = str(event.get('sender_id') or '')
+    raw_mid = str(event.get('message_id') or event.get('id') or '')
+    source = 'qq:' + binding.group_id + ':' + raw_mid
+    metadata = _parse_event_metadata(event)
+    reply_to_mid = extract_reply_to(event, metadata)
+
+    base_session = ingress.session(source)
+    target_session = base_session
+    sync_channel_default = False
+    extra_interrupt_turns: list[tuple[str, str]] = []
+
+    authorized_owners = binding.authorized_senders or ingress.config.authorized_senders
+    is_owner = sender in (authorized_owners or ())
+    is_model_list = operation == 'model' and argument.lower() == 'list'
+    is_model_status = operation == 'model' and argument == ''
+    is_model_mutation = (operation == 'model' and not is_model_status and not is_model_list) or operation == 'reset'
+
+    if is_model_list and not binding.model_list_enabled:
+        request = ControlNotice(
+            target=target_session.target,
+            session_id=target_session.session_id,
+            text='本群未开放模型列表查询。',
+        )
+    elif binding.is_public:
+        common = {'target': target_session.target, 'session_id': target_session.session_id}
+        if is_model_status:
+            request = ModelCommand(**common, argument='')
+        elif is_model_list:
+            request = ModelCommand(**common, argument='list')
+        elif is_model_mutation and binding.public_owner_model_switch:
+            if not is_owner:
+                request = ControlNotice(**common, text='仅管理员可修改当前群模型。')
+            else:
+                arg = 'reset' if (operation == 'reset' or argument.lower() == 'reset') else argument
+                sync_channel_default = True
+                request = ModelCommand(**common, scope='channel', argument=arg)
+        else:
+            request = ControlNotice(**common, text='公开群采用每请求独立会话；群级模型和执行控制请在私域管理。')
+    elif binding.is_semi_public and not is_owner and not (is_model_status or is_model_list):
+        request = ControlNotice(
+            target=target_session.target,
+            session_id=target_session.session_id,
+            text='仅管理员可执行该控制命令。',
+        )
+    else:
+        quoted_session = None
+        if reply_to_mid:
+            quoted_sid = lookup_session_by_message_id(ingress.store, gid, reply_to_mid)
+            if quoted_sid is None and getattr(ingress.config, 'qqbot_base_url', None):
+                max_hops = int(base_session.config.get('qq_reply_chain_max_hops') or DEFAULT_QQ_REPLY_CHAIN_MAX_HOPS)
+                quoted_sid = await resolve_quoted_session(
+                    ingress.store,
+                    gid,
+                    reply_to_mid,
+                    qqbot_base_url=ingress.config.qqbot_base_url,
+                    max_hops=max_hops,
+                )
+            if quoted_sid and (quoted_sid == f'qq:{gid}' or quoted_sid.startswith(f'qq:{gid}:s:')):
+                quoted_session = refresh_private_session(
+                    ingress.store,
+                    quoted_sid,
+                    ingress.route,
+                    ingress.config,
+                    ingress.root,
+                )
+
+        if operation in ('model', 'reset'):
+            arg = 'reset' if operation == 'reset' else argument
+            if quoted_session is not None and quoted_session.session_id != f'qq:{gid}':
+                target_session = quoted_session
+            else:
+                target_session = base_session
+                sync_channel_default = arg not in ('', 'list')
+            request = ModelCommand(
+                target=target_session.target,
+                session_id=target_session.session_id,
+                scope='channel' if sync_channel_default else 'session',
+                argument=arg,
+            )
+        elif operation == 'stop':
+            return await _receive_force_stop(ingress, event, source, raw_mid,
+                                             quoted_session, base_session, force_stop)
+        elif operation == 'interrupt':
+            if quoted_session is not None:
+                target_session = quoted_session
+            else:
+                active_rows = ingress.store.db.execute(
+                    """
+                    SELECT t.session_id, t.turn_id
+                    FROM turns t
+                    JOIN sessions s USING(session_id)
+                    WHERE t.state IN ('running', 'presenting')
+                      AND json_extract(s.data, '$.target.platform') = 'qq'
+                      AND json_extract(s.data, '$.target.channel') = ?
+                      AND coalesce(json_extract(s.data, '$.config.observation'), 0) = 0
+                    ORDER BY CASE WHEN t.state = 'running' THEN 0 ELSE 1 END, t.started DESC
+                    """,
+                    (gid,),
+                ).fetchall()
+                if active_rows:
+                    target_session = refresh_private_session(
+                        ingress.store,
+                        active_rows[0]['session_id'],
+                        ingress.route,
+                        ingress.config,
+                        ingress.root,
+                    )
+                    extra_interrupt_turns = [
+                        (r['session_id'], r['turn_id'])
+                        for r in active_rows[1:]
+                        if r['session_id'] != target_session.session_id
+                    ]
+                else:
+                    target_session = base_session
+            request = InterruptTurn(
+                target=target_session.target,
+                session_id=target_session.session_id,
+            )
+        else:
+            if quoted_session is not None:
+                target_session = quoted_session
+            else:
+                busy_row = ingress.store.db.execute(
+                    """
+                    SELECT s.session_id
+                    FROM sessions s
+                    WHERE json_extract(s.data, '$.target.platform') = 'qq'
+                      AND json_extract(s.data, '$.target.channel') = ?
+                      AND coalesce(json_extract(s.data, '$.config.observation'), 0) = 0
+                      AND (
+                        EXISTS (
+                          SELECT 1 FROM turns t
+                          WHERE t.session_id = s.session_id AND t.state IN ('running', 'presenting')
+                        )
+                        OR EXISTS (
+                          SELECT 1 FROM inbox i
+                          WHERE i.session_id = s.session_id AND i.state IN ('preparing', 'queued', 'staged')
+                        )
+                      )
+                    ORDER BY (
+                      SELECT MAX(ts) FROM (
+                        SELECT MAX(started) AS ts FROM turns WHERE session_id = s.session_id
+                        UNION ALL
+                        SELECT MAX(created) AS ts FROM inbox WHERE session_id = s.session_id
+                      )
+                    ) DESC
+                    LIMIT 1
+                    """,
+                    (gid,),
+                ).fetchone()
+                if busy_row is not None:
+                    target_session = refresh_private_session(
+                        ingress.store,
+                        busy_row['session_id'],
+                        ingress.route,
+                        ingress.config,
+                        ingress.root,
+                    )
+                else:
+                    target_session = base_session
+            request = QueueBarrier(target=target_session.target, session_id=target_session.session_id)
+
+    # Dependency injection is per call, never a mutable shared catalog override.
+    from cortex.ingress import Ingress
+
+    core = Ingress(ingress.store, catalog=catalog, interrupt=interrupt, force_stop=force_stop)
+    src_ctx = {'source_message_id': raw_mid}
+    if reply_to_mid:
+        src_ctx['reply_to_message_id'] = reply_to_mid
+    result = await core.submit(
+        request,
+        ordered=False if sync_channel_default else None,
+        context=IngressContext(
+            source_key=source,
+            actor=str(event.get('sender_id') or ''),
+            source_context=src_ctx,
+            presenter='cortex_qq.commands:present',
+        ),
+    )
+    if result.state == 'accepted':
+        await core.drain(target_session.session_id)
+
+    if extra_interrupt_turns and interrupt is not None:
+        for extra_sid, extra_turn_id in extra_interrupt_turns:
+            try:
+                extra_sess = ingress.store.session(extra_sid)
+                res = interrupt(extra_sess, extra_turn_id)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                pass
+
+    _attach_control_reply_to(ingress.store, result.session_id or target_session.session_id, result.item_id, raw_mid)
+    return result.item_id
+
+
+async def _receive_force_stop(ingress, event, source, raw_mid, quoted, base, force_stop):
+    """Atomically admit the entire QQ stop fanout before any slow OS operation."""
+    from cortex.ingress import Ingress
+    core = Ingress(ingress.store, force_stop=force_stop)
+    store = ingress.store
+    with store.tx():
+        original = store.db.execute('SELECT * FROM inbox WHERE source_key=?', (source,)).fetchone()
+        if original:
+            item_ids = json.loads(original['source_context'] or '{}').get('force_stop_batch', [original['item_id']])
+        else:
+            cutoff = time.time()
+            if quoted:
+                sessions = [quoted]
+            else:
+                rows = store.db.execute("""SELECT s.session_id FROM sessions s
+                    WHERE json_extract(s.data,'$.target.platform')='qq'
+                    AND json_extract(s.data,'$.target.channel')=?
+                    AND coalesce(json_extract(s.data,'$.config.observation'),0)=0
+                    AND (EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.session_id AND t.state IN ('running','presenting'))
+                      OR EXISTS(SELECT 1 FROM inbox i WHERE i.session_id=s.session_id AND i.control IS NULL
+                        AND i.state IN ('preparing','queued','staged'))
+                      OR EXISTS(SELECT 1 FROM wakeups w WHERE w.session_id=s.session_id AND w.state='armed'))
+                    ORDER BY s.session_id""", (str(ingress.route['group_id']),)).fetchall()
+                sessions = [store.session(r['session_id']) for r in rows] or [base]
+            item_ids = []
+            for index, sess in enumerate(sessions):
+                # No external await occurs here: this Core resolver uses Store
+                # bindings only, and ordered admission does not execute a stop.
+                accepted = await core.submit(InterruptTurn(target=sess.target, session_id=sess.session_id,
+                    force=True, cutoff_ts=cutoff), ordered=True,
+                    context=IngressContext(source_key=source if index == 0 else source + ':extra:' + sess.session_id,
+                        actor=str(event.get('sender_id') or ''), presenter='cortex_qq.commands:present',
+                        source_context={'source_message_id': raw_mid, 'suppress_control_reply': index > 0}))
+                item_ids.append(accepted.item_id)
+            primary = store.db.execute('SELECT source_context FROM inbox WHERE item_id=?', (item_ids[0],)).fetchone()
+            store.db.execute('UPDATE inbox SET source_context=? WHERE item_id=?',
+                (dumps({**json.loads(primary[0]), 'force_stop_batch': item_ids}), item_ids[0]))
+    for item_id in item_ids:
+        row = store.db.execute('SELECT * FROM inbox WHERE item_id=?', (item_id,)).fetchone()
+        await core.execute_item(row)
+    _attach_control_reply_to(store, store.db.execute('SELECT session_id FROM inbox WHERE item_id=?',
+                            (item_ids[0],)).fetchone()[0], item_ids[0], raw_mid)
+    return item_ids[0]
+
+
+def present(store, session, result, context):
+    data = result.data
+    code = result.code
+    is_public = bool(session.config.get('public'))
+    model_list_enabled = session.config.get('model_list_enabled', True)
+    if code == 'adapter_reply':
+        text = data['text']
+    elif code == 'model_status':
+        route = data['current_choice']
+        model_label = str(route.get('model') or '原生默认模型') + '（' + route_backend_label(route) + '）'
+        if is_public or not model_list_enabled:
+            text = f'当前模型：{model_label}。'
+        else:
+            text = (
+                '当前会话：'
+                + model_label
+                + '。\n/model list 列表；/model 模型ID 选择；/reset 恢复默认。'
+            )
+    elif code == 'catalog':
+        text = (
+            '可选模型：\n'
+            + '\n'.join('- ' + name + '（' + route_backend_label(choice) + '）' for name, choice in data['models'].items())
+            + ('\n' + '\n'.join(data['notes']) if data.get('notes') else '')
+        )
+    elif code == 'model_updated' and data.get('scope') == 'channel':
+        model = (data.get('choice') or {}).get('model')
+        text = (f'群模型已切换为 {model}' if model else '已恢复群默认模型') + '；跟随群设置的对话从下一轮起生效。'
+    elif code == 'model_updated':
+        text = (
+            ('已选择当前会话模型：' + data['after'].get('model', '原生默认模型') + '。正在执行的回合不变，后续回合采用新选择。')
+            if data.get('choice')
+            else '已恢复当前会话的默认模型；历史会话保留。'
+        )
+    elif code in ('model_unavailable', 'model_ambiguous'):
+        if not model_list_enabled:
+            text = '模型名称不存在或不唯一，请使用更精确的模型 ID 或简写。'
+        else:
+            text = '模型名称不存在或不唯一，请用 /model list 查看完整 ID。' + (
+                '\n' + '\n'.join(data['matches']) if data.get('matches') else ''
+            )
+    elif code == 'interrupted':
+        text = '已中断当前回合。'
+    elif code == 'force_stop_cleanup_unconfirmed':
+        text = '任务已中断，但执行进程尚未确认清空；请重试 !stop。'
+    elif code == 'force_stopped':
+        text = '已强制停止当前任务。'
+    elif code == 'already_idle':
+        text = '当前没有正在执行的回合。'
+    elif code == 'barrier_passed':
+        text = '已设置队列屏障。'
+    else:
+        text = '命令未执行：' + code
+    if code == 'model_updated' and data.get('after', {}).get('provider') == 'gemini-api' and not is_public:
+        text += '\n此选择走 Gemini API 计费，不消耗AGY订阅周额度。'
+    return (Part('text', text=text),)

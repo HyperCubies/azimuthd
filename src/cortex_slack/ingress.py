@@ -1,0 +1,171 @@
+"""Slack admission, grammar and media references composed with the Core ingress."""
+import asyncio
+from pathlib import Path
+from cortex.contracts import CortexError,Part,Target,MessageRequest,IngressContext
+from cortex.ingress import Ingress
+from cortex.ingress.messages import local_media
+
+
+def candidate(payload,cfg):
+    event=payload.get('event',{})
+    return (payload.get('team_id')==cfg['team_id'] and event.get('type') in ('app_mention','message')
+        and not (event.get('bot_id') or event.get('app_id') or event.get('user')==cfg['bot_user_id'] or event.get('hidden'))
+        and event.get('subtype') in (None,'','file_share','thread_broadcast','me_message')
+        and bool(event.get('channel') and event.get('user') and event.get('ts') and payload.get('event_id'))
+        and (cfg.get('allow_joined_channels') or event['channel']==cfg.get('channel_id'))
+        and (event.get('text') is None or isinstance(event['text'],str))
+        and (event['type']!='message' or event.get('channel_type') in ('channel','group')))
+
+
+def public_member(web,event):
+    result=web.conversations_info(channel=event['channel'])
+    if not result.get('ok'):raise RuntimeError('channel metadata unavailable')
+    channel=result['channel']
+    if (channel.get('id')!=event['channel'] or channel.get('is_channel') is not True or channel.get('is_private') is not False
+        or not channel.get('is_member') or channel.get('is_archived')):return False
+    cursor=None
+    while True:
+        page=web.conversations_members(channel=event['channel'],limit=200,cursor=cursor)
+        if not page.get('ok'):raise RuntimeError('channel membership unavailable')
+        if event['user'] in page['members']:return True
+        cursor=page.get('response_metadata',{}).get('next_cursor')
+        if not cursor:return False
+
+
+class SlackIngress:
+    def __init__(self,store,bindings,config=None,web=None,*,prepare_media=None,bot_user_id=None,prepare_immediately=True,watch=None,catalog=None,interrupt=None,force_stop=None):
+        self.store,self.bindings,self.config,self.web=store,bindings,config,web
+        from cortex_harness.login import LoginManager
+        self.login=LoginManager(getattr(bindings,"root",None))
+        self.login_command_lock=asyncio.Lock()
+        self.watch=watch or (lambda item:None)
+        self.bot_user_id=bot_user_id or (config or {}).get('bot_user_id')
+        self.core=Ingress(store,None if hasattr(bindings,'resolve') else bindings,
+            bindings=bindings if hasattr(bindings,'resolve') else None,prepare_media=prepare_media,
+            prepare_immediately=prepare_immediately,catalog=catalog,interrupt=interrupt,force_stop=force_stop)
+        self.core.messages.platform='slack'
+
+    async def receive(self,payload,*,config=None,mode=None,source_context=None):
+        cfg=config or self.config
+        event=payload.get('event',payload)
+        if cfg:
+            if not candidate(payload,cfg):return None
+            routes = getattr(self.bindings, 'routes', None)
+            if routes is not None:
+                route = routes.slack_channel(event['channel'], enabled_only=False) or {}
+                if route.get('enabled') is False:
+                    return None
+            from .ops.reply_modes import effective_mode
+            if event['type']=='message' and effective_mode(event['channel'],cfg.get('reply_modes_file',Path(self.bindings.path).parent/'reply-modes-v2.json'))!='all':return None
+            if cfg.get('allowed_user_ids') and event['user'] not in cfg['allowed_user_ids']:
+                if cfg.get('public_channel_members_enabled') is not True:return None
+                if not await asyncio.to_thread(public_member,self.web,event):return None
+            if getattr(self.bindings,'source',Path('/nonexistent-slack-source')).is_file() and self.bindings._has('tasks'):
+                prior=self.bindings._read('SELECT event_id FROM tasks WHERE event_id=? OR (channel=? AND message_ts=?) LIMIT 1',(payload['event_id'],event['channel'],event['ts']))
+                if prior:
+                    original=self.store.db.execute("SELECT dest_id FROM imports WHERE source=? AND kind IN ('input','live-input') AND source_id=? LIMIT 1",(str(self.bindings.source.resolve()),prior[0]['event_id'])).fetchone()
+                    if original:self.watch(original[0]);return original[0]
+                    return None
+            from .audio.integration import select
+            from .image_inputs import select_files
+            settings,audio=select(cfg,event);images=select_files(event)
+            files={f['id']:f for f in images};files.update({f['id']:{**f,'kind':'audio'} for f in audio})
+            for file in event.get('files',[]) or []:
+                if not str(file.get('mimetype','')).startswith(('audio/','image/')) and file.get('id'):
+                    files.setdefault(file['id'],{k:file[k] for k in ('id','name','mimetype','filetype') if k in file})
+            from .ops.session_policies import policy_for_channel
+            policy=policy_for_channel(event['channel'],cfg.get('session_policies_file',Path(self.bindings.path).parent/'session-policies.json'),register=True)
+            source_context={'event_id':payload['event_id'],'message_ts':event['ts'],'team_id':cfg['team_id'],
+                'scope':policy['scope'],'scope_thread':event.get('thread_ts','') if policy['scope']=='thread' else '',
+                'audio_files':audio,'audio_settings':settings,'image_files':images,**(source_context or {})}
+            event={**event,'files':list(files.values())}
+        if event.get('type') not in ('message','app_mention') or event.get('subtype') not in (None,'','file_share','thread_broadcast','me_message'):return None
+        if event.get('bot_id') or event.get('app_id') or event.get('hidden') or self.bot_user_id and event.get('user')==self.bot_user_id:return None
+        channel,ts=event.get('channel'),event.get('ts')
+        if not channel or not ts:raise CortexError('slack_input_identity_missing',category='input')
+        references=tuple({'platform':'slack','file_id':f.get('id'),'name':f.get('name'),'mimetype':f.get('mimetype'),
+            'kind':f.get('kind'),'team_id':payload.get('team_id'),'source_event_id':payload.get('event_id'),'source_message_ts':ts}
+            for f in event.get('files',[]) if not f.get('local_path'))
+        parts=local_media(event)+tuple(Part('image' if f.get('mimetype','').startswith('image/') else 'audio' if f.get('mimetype','').startswith('audio/') else 'file',path=f['local_path'],name=f.get('name','')) for f in event.get('files',[]) if f.get('local_path'))
+        text=str(event.get('text') or '')
+        if self.bot_user_id:text=text.replace('<@'+self.bot_user_id+'>','').strip()
+        from .commands import parse,receive
+        command=parse(text);root=event.get('thread_ts') or str(ts)
+        target=Target('slack',str(channel),root)
+        source_context={**(source_context or {}),'scope':'thread','scope_thread':root,'is_top_level':not bool(event.get('thread_ts'))}
+        if command and command.name in ('m','model','interrupt','stop','goal','h','help','login'):
+            item=await receive(self,command,target=target,ts=str(ts),actor=event.get('user'),parts=parts,references=references,mode=mode,source_context=source_context)
+        else:
+            context=IngressContext(source_key='slack:'+str(channel)+':'+str(ts),actor=event.get('user'),source_context=source_context or {})
+            selected=None
+            if not event.get('thread_ts'):
+                from .models.harness_selection import thread_input,ThreadOptionError
+                from cortex.model_selection import resolve_spawn_choice
+                from cortex.contracts import ControlNotice
+                try:
+                    text,model=thread_input(text)
+                    if model:
+                        template=getattr(self.bindings,'template',self.bindings.resolve)(Target('slack',str(channel)))
+                        choice=await resolve_spawn_choice(self.store,template,target=target,model=model,catalog=self.core.catalog)
+                        selected=self.core.bind(self.bindings.spawn_session(template,target,choice))
+                except (ThreadOptionError,ValueError) as exc:
+                    errors={'model_unavailable':'未在当前可读取的目录中找到该模型。请用 `!m list` 查看完整 ID 和简写。',
+                        'model_ambiguous':'模型简写有多个匹配，请用 `!m list` 查看并补全模型名称。',
+                        'model_backend_mismatch':'所选模型与 harness 不匹配，请核对 --model 和 --harness。'}
+                    result=await self.core.submit(ControlNotice(target=target,text=errors.get(str(exc),str(exc))),context=IngressContext(
+                        source_key=context.source_key,actor=context.actor,source_context=context.source_context,
+                        presenter='cortex_slack.commands:present'))
+                    self.watch(result.item_id);return result.item_id
+            if selected and not (text or parts or references):
+                from cortex.thread_runtime import announce
+                from .commands import READY_TEXT
+                announce(self.store,selected,suffix=READY_TEXT)
+                return None
+            result=await self.core.submit(MessageRequest(target=target,session_id=selected.session_id if selected else None,
+                parts=((Part('text',text=text),) if text else ())+parts,
+                references=references,mode='queue' if command and command.name=='goal' else mode),context=context)
+            item=result.item_id
+        self.watch(item);return item
+
+    async def recover_preparing(self,**kwargs):return await self.core.recover_preparing(**kwargs)
+    async def prepare_item(self,*args,**kwargs):return await self.core.prepare_item(*args,**kwargs)
+async def run(config,store,stop):
+    import asyncio
+    from cortex.configuration import credentials
+    from cortex.routes import StoredBindings
+    from cortex.ingress.messages import media_recovery
+    from slack_sdk.socket_mode import SocketModeClient
+    from slack_sdk.socket_mode.response import SocketModeResponse
+    from slack_sdk.web import WebClient
+    cfg=config['ingress']['slack'];keys=credentials(cfg['credential_file'])
+    from cortex_slack.media import MediaAdapter
+    media=MediaAdapter.from_config(cfg,artifact_dir=config['state_dir']+'/inbound-media')
+    from .bindings import spawn_session
+    ingress=SlackIngress(store,StoredBindings(store,spawn=lambda base,target,model=None:spawn_session(store,base,target,model)),bot_user_id=cfg.get('bot_user_id'),prepare_media=media.prepare,prepare_immediately=False)
+    loop=asyncio.get_running_loop()
+    async def accept(request):
+        body=request.payload;event=body.get('event',{})
+        if cfg.get('team_id') and body.get('team_id')!=cfg['team_id']:
+            return
+        # Preserve the binding's existing actor restrictions; this is not a new
+        # hardcoded list created for the unified architecture.
+        if cfg.get('allowed_user_ids') and event.get('user') not in cfg['allowed_user_ids']:
+            return
+        await ingress.receive(body)
+    def receive(client,request):
+        try:
+            if request.type=='events_api':
+                future=asyncio.run_coroutine_threadsafe(accept(request),loop)
+                future.result(timeout=30)
+            client.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
+        except Exception as exc:
+            # Runs on the loop: SQLite is never used by the Socket Mode thread.
+            loop.call_soon_threadsafe(store.incident,'slack-intake',{'code':type(exc).__name__,'detail':str(exc)})
+    client=SocketModeClient(app_token=keys['SLACK_APP_TOKEN'],web_client=WebClient(token=keys['SLACK_BOT_TOKEN']))
+    client.socket_mode_request_listeners.append(receive)
+    recovery=asyncio.create_task(media_recovery(ingress,store,stop))
+    try:
+        await asyncio.to_thread(client.connect)
+        await stop.wait()
+    finally:
+        client.close();recovery.cancel();await asyncio.gather(recovery,return_exceptions=True);await ingress.login.close();await media.close()

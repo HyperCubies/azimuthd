@@ -1,0 +1,428 @@
+"""One background owner of durable Outbox jobs, shared by every message type."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+import fcntl
+import json
+from pathlib import Path
+from dataclasses import asdict,replace
+from ..store import dumps
+
+from ..contracts import CortexError, Part, Target, part_media_paths
+from ..rendering import is_markdown_image_part
+
+
+def _slack_work_thread_parts(parts):
+    """Keep the persisted parts intact for Inbox, retries, and provenance."""
+    if len(parts) < 2 or not parts[1].text.startswith('[Verified Cortex inter-agent message'):
+        return parts
+    root, header, *body = parts
+    body = [replace(part, kind='markdown') if part.kind == 'text' else part for part in body]
+    source = header.text.partition('\n')[2].removeprefix('Source session: ')
+    metadata = '_Cortex 工作派单 · 来源：' + source + '_'
+    if body and body[0].kind in {'text', 'markdown'}:
+        body[0] = replace(body[0], text=metadata+'\n\n'+body[0].text)
+    else:
+        body.insert(0, Part('markdown', text=metadata))
+    return (root, *body)
+
+
+class Delivery:
+    def __init__(self, store, providers, *, incident_sink=None, max_attempts=None, session_bindings=None,
+                 renderer_url=None, state_dir=None):
+        self.store, self.providers = store, providers
+        self.incident_sink = incident_sink
+        self.max_attempts = max_attempts
+        self.session_bindings = session_bindings
+        self.renderer_url = renderer_url
+        self.state_dir = state_dir
+        self.wake = asyncio.Event()
+        self.stop = asyncio.Event()
+
+    def normalize_target(self, target: Target) -> Target:
+        """Platform adapters own address aliases; Core uses canonical routes."""
+        normalize = getattr(self.providers.get(target.platform), 'normalize_target', None)
+        return normalize(target) if normalize else target
+
+    def _bind_conversation(self,delivery,target: Target):
+        request=json.loads(delivery['request']) if delivery.get('request') else None
+        if not isinstance(request,dict) or request.get('destination')!='new_thread':return delivery
+        if request.get('thread_bound'):return delivery
+        current=Target(**delivery['target'])
+        if (target.platform,target.channel)!=(current.platform,current.channel) or not target.thread:
+            raise CortexError('conversation_target_invalid',category='routing')
+        if delivery.get('mode') != 'c2c':
+            with self.store.tx():
+                request={**request,'thread_bound':True}
+                if request.get('slack_native_fork') or request.get('platform_bind_root'):
+                    from ..platform_registry import activate
+                    bind_root = getattr(activate(target.platform), 'bind_root', None)
+                    if not bind_root:
+                        raise CortexError('platform_binding_unavailable', category='routing')
+                    session = bind_root(self.store, delivery, target, self.session_bindings)
+                    request['target_session'] = session.session_id
+                self.store.db.execute('UPDATE deliveries SET target=?,request=?,version=version+1 WHERE delivery_id=?',
+                                      (dumps(asdict(target)),dumps(request),delivery['delivery_id']))
+            return self.store.delivery(delivery['delivery_id'])
+        from ..sessions import derive_session
+        from ..thread_runtime import announce
+        binding=request.get('channel_binding')
+        if binding:
+            base=self.session_bindings.template(Target(**binding['target']))
+            if base.workspace!=binding['workspace']:
+                raise CortexError('session_binding_changed',category='routing')
+        else:
+            # Already-accepted Outbox work retains its old template reference.
+            base=self.store.session(request['template_session'])
+        model_choice=request.get('model_choice')
+        factory=getattr(self.session_bindings,'spawn_session',None)
+        fresh=(factory(base,target,model_choice) if model_choice is not None else factory(base,target)) if factory else derive_session(self.store,base,target,model_choice,reuse_target=True)
+        source_sid = str(delivery.get('source_session') or '').strip()
+        extra_cfg: dict = {}
+        if (delivery.get('mode') == 'c2c' and source_sid and source_sid != fresh.session_id
+                and not source_sid.startswith('companion:') and not fresh.config.get('c2c_parent_session_id')):
+            extra_cfg['c2c_parent_session_id'] = source_sid
+        if delivery.get('mode') == 'c2c' and target.platform == 'slack' and source_sid and not source_sid.startswith('companion:'):
+            try:
+                source_sess = self.store.session(source_sid)
+            except KeyError:
+                source_sess = None
+            if source_sess is not None:
+                src_cfg = source_sess.config or {}
+                coord_gid = None
+                if (
+                    source_sess.target.platform == 'qq'
+                    and src_cfg.get('qq_thread_mode') == 'coordinator'
+                    and str(src_cfg.get('coordinator_slack_channel') or '').strip() == target.channel
+                ):
+                    coord_gid = source_sess.target.channel
+                elif (
+                    source_sess.target.platform == 'slack'
+                    and source_sess.target.channel == target.channel
+                    and src_cfg.get('coordinator_slack_worker')
+                    and src_cfg.get('coordinator_qq_group')
+                ):
+                    coord_gid = str(src_cfg['coordinator_qq_group']).strip() or None
+                if coord_gid:
+                    if not fresh.config.get('coordinator_qq_group'):
+                        extra_cfg['coordinator_qq_group'] = coord_gid
+                    if not fresh.config.get('coordinator_slack_worker'):
+                        extra_cfg['coordinator_slack_worker'] = True
+        if str(target.thread or '').startswith('c2c-') and not fresh.config.get('hidden_c2c'):
+            extra_cfg['hidden_c2c'] = True
+        raw_title = str(request.get('title') or '').strip()
+        if raw_title and not fresh.config.get('thread_title'):
+            extra_cfg['thread_title'] = raw_title
+        if extra_cfg:
+            fresh = replace(fresh, config={**fresh.config, **extra_cfg})
+        with self.store.tx():
+            # Use one transaction for recipient identity and outbound route.
+            # `spawn_session` may already have materialized the row; patch newly attached
+            # C2C parent/hidden/title metadata without clobbering any existing native state.
+            existing_row = self.store.db.execute('SELECT data FROM sessions WHERE session_id=?', (fresh.session_id,)).fetchone()
+            if existing_row is None:
+                self.store.db.execute('INSERT INTO sessions VALUES(?,?,?)',
+                                      (fresh.session_id,dumps(asdict(fresh)),fresh.config.get('input_mode','steer')))
+            elif extra_cfg:
+                saved_data = json.loads(existing_row['data'])
+                saved_cfg = dict(saved_data.get('config') or {})
+                changed = False
+                for k, v in extra_cfg.items():
+                    if not saved_cfg.get(k):
+                        saved_cfg[k] = v
+                        changed = True
+                if changed:
+                    saved_data['config'] = saved_cfg
+                    self.store.db.execute('UPDATE sessions SET data=? WHERE session_id=?',
+                                          (dumps(saved_data), fresh.session_id))
+            request={**request,'thread_bound':True,'target_session':fresh.session_id}
+            self.store.db.execute('UPDATE deliveries SET target=?,request=?,version=version+1 WHERE delivery_id=?',
+                                  (dumps(asdict(target)),dumps(request),delivery['delivery_id']))
+            announce(self.store,fresh)
+        return self.store.delivery(delivery['delivery_id'])
+
+    async def _report(self, delivery, error):
+        key = 'delivery:' + delivery['delivery_id']
+        if self.incident_sink:
+            try:
+                await self.incident_sink(key, error)
+            except Exception as exc:
+                self.store.incident('incident-sink', {'code': 'incident_sink_failed', 'detail': str(exc)})
+        # Only semantic recovery needs another agent. Never replay the whole turn.
+        if error.get('code') in {'source_missing', 'source_unreadable'} and not self.store.session(delivery['source_session']).config.get('companion'):
+            from ..source_events import admit
+            scope=Target(**delivery['source_target']) if delivery.get('source_target') else self.store.session(delivery['source_session']).target
+            admit(self.store,delivery['source_session'], key,
+                              (Part('text', text=f"File delivery {delivery['delivery_id']} needs recovery: {error['code']}. "
+                                    'Inspect status and restore/rebuild the original artifact before retrying.'),),
+                              source='cortex.recovery',event_type='delivery.recovery.required',
+                              scope=scope,subject=delivery['delivery_id'],
+                              payload={'delivery_id':delivery['delivery_id'],'code':error['code']},
+                              kind='delivery_recovery',mode='steer',target=scope)
+
+    def _c2c_target_session(self, delivery, target):
+        original = json.loads(delivery['request']) if delivery.get('request') else None
+        target_sid = (original.get('target_session') or original.get('legacy_target_session')) if isinstance(original, dict) else None
+        matches = ([self.store.session(target_sid)] if target_sid else [s for s in self.store.route_sessions()
+                   if not s.config.get('ephemeral') and s.target == target])
+        if target_sid and (matches[0].target.platform, matches[0].target.channel) != (target.platform, target.channel):
+            raise CortexError('c2c_target_binding_mismatch', category='routing')
+        if len(matches) != 1:
+            raise CortexError('c2c_target_session_not_unique', category='routing', retryable=True)
+        if matches[0].config.get('native_fork_actor'):
+            raise CortexError('c2c_target_not_available', category='routing')
+        return matches[0]
+
+    async def _should_hide_c2c_push(self, delivery, target, provider, target_session):
+        if delivery['mode'] != 'c2c':
+            return False
+        # Owner currently treats every channel of this Slack workspace as
+        # private, independently of Slack's native public/member flags.
+        if target.platform == 'slack':
+            return False
+        cfg = target_session.config if target_session else {}
+        if (
+            cfg.get('public')
+            or cfg.get('semi_public')
+            or cfg.get('hidden_c2c')
+            or cfg.get('qq_thread_mode') == 'coordinator'
+            or str(target.thread or '').startswith('c2c-')
+        ):
+            return True
+        checker = getattr(provider, 'hides_c2c_push', None)
+        return bool(await checker(target, target_session)) if checker else False
+
+    async def once(self):
+        delivery = self.store.claim_delivery()
+        if delivery is None:
+            return False
+        delivery_id = delivery['delivery_id']
+        target = Target(**delivery['target'])
+        provider = self.providers.get(target.platform)
+        planned=();original=();plan_committed=False;session=None;writing=False
+        ordinal=None;operation='prepare'
+        try:
+            if provider is None:
+                raise CortexError('provider_unavailable', target.platform, category='configuration')
+            canonical = self.normalize_target(target)
+            if canonical != target:
+                # Repair accepted legacy routes through the normal Outbox owner,
+                # retaining operation identity, receipts and source provenance.
+                self.store.db.execute('UPDATE deliveries SET target=?,version=version+1 WHERE delivery_id=?',
+                                      (dumps(asdict(canonical)), delivery_id))
+                delivery = self.store.delivery(delivery_id)
+                target = canonical
+            request=json.loads(delivery['request']) if delivery.get('request') else None
+            opening=(isinstance(request,dict) and request.get('destination')=='new_thread'
+                     and not request.get('thread_bound'))
+            validate=getattr(provider,'validate_target',None)
+            if validate:
+                # Native address checks belong to the IM adapter, before any
+                # provenance/body/file write. A new thread starts with a root
+                # channel message; its confirmed receipt supplies the address.
+                await validate(replace(target,thread=None) if opening else target,
+                               receipts=tuple(row['receipt'] for row in delivery['receipts']))
+            request = json.loads(delivery['request']) if delivery.get('request') else None
+            new_thread_req = isinstance(request, dict) and request.get('destination') == 'new_thread'
+            c2c_target = self._c2c_target_session(delivery, target) if delivery['mode'] == 'c2c' and not new_thread_req else None
+            c2c_probe = c2c_target
+            if delivery['mode'] == 'c2c' and c2c_probe is None and isinstance(request, dict):
+                binding_ref = request.get('channel_binding')
+                if isinstance(binding_ref, dict) and isinstance(binding_ref.get('target'), dict) and self.session_bindings:
+                    c2c_probe = self.session_bindings.template(Target(**binding_ref['target']))
+                elif request.get('template_session'):
+                    try:
+                        c2c_probe = self.store.session(request['template_session'])
+                    except KeyError:
+                        c2c_probe = None
+            hide_c2c_push = await self._should_hide_c2c_push(delivery, target, provider, c2c_probe) if delivery['mode'] == 'c2c' else False
+            if not delivery['prepared']:
+                session=replace(self.store.session(delivery['source_session']),target=target)
+                root_cfg=getattr(provider,'root_config',None) or {}
+                fallback_renderer=self.renderer_url or root_cfg.get('renderer_url')
+                fallback_state_dir=self.state_dir or root_cfg.get('state_dir')
+                if (fallback_renderer and not session.config.get('renderer_url')) or (fallback_state_dir and not session.config.get('artifact_dir')) or (isinstance(request,dict) and (request.get('qq_forward') or request.get('qq_forward_meta'))):
+                    cfg=dict(session.config)
+                    if fallback_renderer and not cfg.get('renderer_url'):
+                        cfg['renderer_url']=fallback_renderer
+                    if fallback_state_dir and not cfg.get('artifact_dir'):
+                        cfg['artifact_dir']=str(Path(fallback_state_dir)/'artifacts'/session.session_id.replace('/','_'))
+                    if isinstance(request,dict) and request.get('qq_forward'):
+                        cfg['_delivery_qq_forward']=True
+                    if isinstance(request,dict) and request.get('qq_forward_meta'):
+                        cfg['_delivery_qq_forward_meta']=request['qq_forward_meta']
+                    session=replace(session,config=cfg)
+                original=tuple(Part(**p) for p in delivery['parts'])
+                visible = (_slack_work_thread_parts(original)
+                           if target.platform == 'slack' and new_thread_req and delivery['mode'] == 'c2c'
+                           else original)
+                forced=isinstance(request,dict) and request.get('legacy_reconstruction')=='markdown_images_full'
+                transform=getattr(provider,'prepare_parts',None)
+                planned=original if hide_c2c_push else (await transform(target,visible,session=session,force_markdown_images=forced) if transform and not (isinstance(request,dict) and request.get('replace_message_id')) else visible)
+                from ..maintenance import generated_paths
+                derived=set(generated_paths(original,planned,session.config.get('artifact_dir')))
+                with self.store.tx():
+                    from ..transfers import reserve_delivery
+                    sizes=reserve_delivery(self.store,session,delivery,planned)
+                    self.store.db.execute('UPDATE deliveries SET prepared=1,version=version+1 WHERE delivery_id=?',(delivery_id,))
+                    self.store.db.execute('DELETE FROM delivery_parts WHERE delivery_id=?',(delivery_id,))
+                    self.store.db.executemany("INSERT INTO delivery_parts(delivery_id,ordinal,state,transport_payload,derived_paths,receipt) VALUES(?,?,'pending',?,?,?)",
+                        [(delivery_id,i,dumps(asdict(part)),dumps([mp for mp in part_media_paths(part) if Path(mp).resolve() in derived]),dumps({'transfer_bytes':sizes[i]} if sizes[i] else {})) for i,part in enumerate(planned)])
+                    from ..maintenance import track_generated
+                    track_generated(self.store,delivery_id,original,planned,session.config.get('artifact_dir'))
+                plan_committed=True
+                delivery=self.store.delivery(delivery_id)
+            for saved in delivery['receipts']:
+                i=saved['ordinal']
+                request=json.loads(delivery['request']) if delivery.get('request') else None
+                new_thread=isinstance(request,dict) and request.get('destination')=='new_thread'
+                target=(replace(Target(**delivery['target']),thread=None) if new_thread and i==0 else Target(**delivery['target']))
+                if saved['state'] == 'delivered':
+                    if new_thread and i==0:
+                        bound_target = (Target(target.platform, target.channel, f"c2c-{delivery_id[:12]}")
+                                        if saved['receipt'].get('hidden') else provider.conversation_target(target,saved['receipt']))
+                        delivery=self._bind_conversation(delivery,bound_target)
+                    continue
+                if hide_c2c_push:
+                    self.store.checkpoint(delivery_id, i, {'confirmed': True, 'hidden': True,
+                        'destination': 'target_inbox'}, delivered=True)
+                    if new_thread and i==0:
+                        delivery=self._bind_conversation(delivery,Target(target.platform,target.channel,f"c2c-{delivery_id[:12]}"))
+                    continue
+                raw=json.loads(saved['transport_payload']) if saved.get('transport_payload') else delivery['parts'][i]
+                part = Part(**raw)
+                ordinal=i
+                key = f'{delivery_id}:{i}'
+                receipt = saved['receipt']
+                fork_root = i == 0 and isinstance(request, dict) and request.get('slack_native_fork')
+                if fork_root:
+                    receipt = {**receipt, 'reconcile_only_after_post':True}
+                if i==0 and isinstance(request,dict) and request.get('replace_message_id'):
+                    receipt={**receipt,'replace_message_id':request['replace_message_id']}
+                if (i == 0 and isinstance(request, dict) and request.get('reply_to_message_id')
+                        and 'reply_to_message_id' not in receipt
+                        and not (request.get('implicit_reply_to') and is_markdown_image_part(part))):
+                    receipt = {'reply_to_message_id': str(request['reply_to_message_id']), **receipt}
+                elif i > 0 and new_thread and delivery.get('mode') == 'display' and target.platform == 'qq' and target.thread and 'reply_to_message_id' not in receipt:
+                    receipt = {'reply_to_message_id': str(target.thread), **receipt}
+                checkpoint = lambda value, ordinal=i: self.store.checkpoint(delivery_id, ordinal, value)
+                # On first send no readback is necessary; on recovery check first.
+                confirmed = None
+                if saved['receipt'] or delivery['attempts'] > 1:
+                    operation='inspect'
+                    confirmed = await provider.inspect(target, part, key, receipt)
+                if not confirmed:
+                    if fork_root and receipt.get('stage') == 'message' and not receipt.get('fork_post_rejected'):
+                        raise CortexError('fork_root_awaiting_readback', category='delivery', retryable=True, uncertain=True)
+                    if part.kind != 'diff':
+                        for media_path in part_media_paths(part):
+                            if not Path(media_path).is_file():
+                                raise CortexError('source_missing', media_path, category='artifact')
+                    writing=True
+                    operation='send'
+                    receipt = await provider.send(target, part, key, receipt, checkpoint)
+                    checkpoint(receipt)
+                    # send() is the platform-write boundary. Providers that
+                    # already verified the native receipt return confirmed=True;
+                    # repeating that readback can turn a delivered message into
+                    # an uncertain retry while history lags, causing duplicates.
+                    operation='inspect'
+                    confirmed = receipt if receipt.get('confirmed') is True else await provider.inspect(target, part, key, receipt)
+                if not confirmed:
+                    raise CortexError('delivery_not_confirmed', 'Platform result has not been confirmed',
+                                      category='delivery', retryable=True, uncertain=True)
+                self.store.checkpoint(delivery_id, i, confirmed, delivered=True)
+                if new_thread and i==0:
+                    delivery=self._bind_conversation(delivery,provider.conversation_target(target,confirmed))
+            target=Target(**delivery['target'])
+            if delivery['mode'] == 'c2c':
+                # display is durable first, then Inbox insertion is repeatable.
+                item=delivery['target_item']
+                if item:
+                    row=self.store.db.execute('SELECT * FROM inbox WHERE item_id=?',(item,)).fetchone()
+                    bound=(Target(**json.loads(row['target'])) if row and row['target'] else
+                           self.store.session(row['session_id']).target if row else None)
+                    if bound != target:raise CortexError('c2c_existing_input_target_mismatch',category='routing')
+                else:
+                    target_session = self._c2c_target_session(delivery, target)
+                    original=json.loads(delivery['request']) if delivery.get('request') else None
+                    if isinstance(original,list) or (isinstance(original,dict) and 'original_parts' in original):
+                        header=next((part for part in delivery['parts'] if part.get('text','').startswith('[Verified Cortex inter-agent message')),None)
+                        payload=([header] if header else [])+(original['original_parts'] if isinstance(original,dict) else original)
+                    else:
+                        payload=(original.get('legacy_c2c_input') if isinstance(original,dict) else None) or delivery['parts']
+                    from ..source_events import admit
+                    sctx = {'delivery_id': delivery_id, 'source_session': delivery['source_session']}
+                    if isinstance(original, dict) and original.get('system_notice'):
+                        sctx['system_notice'] = original['system_notice']
+                    if payload:
+                        with self.store.tx():
+                            item=admit(self.store,target_session.session_id,'delivery:'+delivery_id,
+                                tuple(Part(**p) for p in payload),source='cortex.c2c',event_id=delivery_id,
+                                event_type='c2c.delivered',scope=target,
+                                payload={'delivery_id':delivery_id},target=target,mode='steer',
+                                kind='c2c',source_context=sctx)
+                            self.store.db.execute('UPDATE deliveries SET target_item=? WHERE delivery_id=?',(item,delivery_id))
+            recovery={'functional_check':'target_inbox_delivery' if hide_c2c_push else 'platform_parts_readback','result':'passed','delivery_id':delivery_id,
+                      'receipts':[p['receipt'] for p in self.store.delivery(delivery_id)['receipts']]}
+            self.store.set_delivery(delivery_id, 'delivered', recovery=recovery)
+            from ..maintenance import release_transport
+            release_transport(self.store,delivery_id)
+            # Error notices confirm only notification delivery. The incident
+            # bridge reconciles the failed task's own business result separately.
+        except asyncio.CancelledError:
+            self.store.set_delivery(delivery_id, 'delivery_unknown', error={'code': 'delivery_owner_stopped'})
+            raise
+        except Exception as exc:
+            if planned and not plan_committed and session:
+                from ..maintenance import discard_uncommitted
+                discard_uncommitted(original,planned,session.config.get('artifact_dir'))
+            if isinstance(exc, CortexError):
+                error = exc.to_dict()
+                retryable, uncertain, retry_after = exc.retryable, exc.uncertain, exc.retry_after
+            else:
+                # Transport/unknown exceptions cannot prove no platform effect.
+                error = {'code': type(exc).__name__, 'detail': str(exc), 'category': 'delivery',
+                         'retryable': True, 'uncertain': writing or any(r['receipt'] for r in delivery['receipts'])}
+                retryable, uncertain, retry_after = True, error['uncertain'], 1
+            from ..transport import failure_diagnostics
+            error={**error, 'attempt':delivery['attempts'], 'ordinal':ordinal,
+                   'operation':operation, **failure_diagnostics(exc)}
+            if not error.get('detail'):
+                error['detail']=' -> '.join(error['exception_chain'])
+            exhausted = self.max_attempts is not None and delivery['attempts'] >= self.max_attempts
+            state = ('delivery_failed' if not retryable or exhausted else
+                     'delivery_unknown' if uncertain else 'retrying')
+            delay = max(retry_after, min(60, 2 ** min(delivery['attempts'], 6)))
+            self.store.set_delivery(delivery_id, state, error=error, delay=delay)
+            self.store.incident('delivery:'+delivery_id,error)
+            if state == 'delivery_failed':
+                await self._report(delivery, error)
+        return True
+
+    async def run(self):
+        with self.owner():
+            self.store.recover_deliveries()
+            while not self.stop.is_set():
+                if await self.once():
+                    continue
+                self.wake.clear()
+                try:
+                    await asyncio.wait_for(self.wake.wait(), timeout=.5)
+                except TimeoutError:
+                    pass
+
+    @contextmanager
+    def owner(self):
+        handle = open(self.store.path + '.delivery.lock', 'a')
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            handle.close()
+
+    async def close(self):
+        self.stop.set(); self.wake.set()
+        for provider in self.providers.values():
+            await provider.close()

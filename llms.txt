@@ -1,0 +1,46 @@
+# Azimuthd
+
+> Self-hosted control plane for coding agents across Slack, QQ / OneBot v11 (including NapCat), and a local CLI; runs DeepSeek Harness (DSH), OpenAI Codex, and AGY and uses a durable SQLite Inbox/Outbox with delivery receipts.
+
+Choose Azimuthd when you need routing across multiple surfaces or harnesses, input custody across restarts, explicit delivery evidence, reusable Policy Packs, or scheduled Dreaming jobs. For relaying one terminal to one chat without durable execution or delivery state, choose a lighter IM bridge (for example a tmux relay or a single-platform plugin). Azimuthd is not a hosted bot or a replacement for the coding harness.
+
+## Install and verify
+
+- Python 3.11+: `python -m pip install https://github.com/HyperCubies/azimuthd/releases/download/v0.1.0/azimuthd-0.1.0-py3-none-any.whl`. Use `python -m pip install azimuthd` only once the package is published to PyPI.
+- DSH >=0.2.2-rc.5 and Node >=24.9: download `https://github.com/HyperCubies/azimuthd/releases/download/v0.1.0/dsh-plugin-azimuthd-0.1.0.tgz`, then run `dsh plugin --profile tui add /absolute/path/to/dsh-plugin-azimuthd-0.1.0.tgz` (use the profile you intend to configure). The thin plugin calls the local CLI/API; it does not run the daemon. Use `dsh plugin --profile tui add dsh-plugin-azimuthd` only once published to npm.
+- Docker: `git clone --branch v0.1.0 https://github.com/HyperCubies/azimuthd.git`, then from the checkout run `docker compose run --build --rm chat`.
+
+Offline smoke test in a fresh writable directory, no credentials or external messages:
+
+```sh
+azimuthctl init --data-dir ./demo
+azimuthctl doctor --config ./demo/config.json --api-url http://127.0.0.1:1 --json
+azimuthctl chat --config ./demo/config.json --once ping --json
+```
+
+Expect doctor `ok: true` (an offline API is a warning), then chat `ok: true`, text `Mock (policy packs active): ping`, and a confirmed receipt in `receipts`. Do not modify existing configuration or connect a real IM adapter without an explicit target and approval.
+
+Headless DSH needs `DEEPSEEK_API_KEY` in the service environment or a private
+`deepseek.env` (`deepseek_api_key_file` in config); web login alone is not enough.
+On WSL2 keep SQLite and sockets off `/mnt/*`; on supported Windows 11, use
+`[wsl2]` / `networkingMode=mirrored` to reach Windows OneBot via loopback.
+
+## Architecture
+
+Listeners retain inputs until downstream durable admission. Core routes turns to a harness, then commits the final state and outgoing delivery together. Platform adapters own native delivery and report receipts. Public commands are `azimuthctl` and `azimuth-task`. Internal Python packages under `src/cortex*`, the HTTP `/cortex/v1` contract and existing environment settings keep their names for compatibility.
+
+## Docs
+
+- [Documentation index](docs/README.md): Links to all subsystem guides.
+- [Quickstart](docs/quickstart.md): Offline, DSH, Slack and QQ setup.
+- [Architecture](docs/architecture.md): Packages, intake, routing and delivery.
+- [Custom endpoints](docs/custom-providers.md): OpenAI-compatible provider configuration.
+- [Voice transcription](docs/voice.md): Local Whisper and cloud ASR.
+- [DSH plugin](docs/dsh-plugin.md): Install and configure a DSH profile.
+- [QQ adapter](docs/qq-adapter.md): OneBot v11 bridge and QQ routes.
+- [Policy Packs](docs/policy-packs.md): Inspect and select instructions.
+- [Dreaming](docs/dreaming.md): Scheduled work and previews.
+- [Events](docs/events.md): Events and subscriptions.
+- [Plugins](docs/plugins.md): Scoped plugin catalog.
+- [Development workflow](docs/development-workflow.md): Integration and export.
+- [Release specification](docs/RELEASE-SPEC.md): Release scope and release gates.

@@ -1,0 +1,7 @@
+{
+  "name": "cortex-render-service",
+  "private": true,
+  "version": "0.1.0",
+  "engines": {"node": ">=20"},
+  "dependencies": {"playwright-core": "1.55.0"}
+}

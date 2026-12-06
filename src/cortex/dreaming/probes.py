@@ -1,0 +1,128 @@
+"""Read-only, cursor-based probes. Source locations come from the job configuration."""
+
+from contextlib import closing
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import time
+from typing import Protocol
+
+
+@dataclass
+class Delta:
+    has_changes: bool
+    cursor: dict
+    items: list
+
+
+class DeltaProbe(Protocol):
+    def inspect(self, job, cursor: dict) -> Delta: ...
+
+
+def readonly(path):
+    db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    return closing(db)
+
+
+class GitDeltaProbe:
+    def inspect(self, job, cursor):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", job.path, *args]).decode(
+                errors="surrogateescape"
+            )
+
+        head = git("rev-parse", "--verify", "HEAD").strip()
+        old = cursor.get("commit")
+        if old == head:
+            return Delta(False, cursor, [])
+        paths = (
+            git("diff", "--name-only", "-z", old, head, "--")
+            if old
+            else git("ls-tree", "-r", "-z", "--name-only", head)
+        ).split("\0")
+        now = time.time()
+        items = []
+        for path in filter(None, paths):
+            try:
+                age = now - (job.path / path).lstat().st_mtime
+            except FileNotFoundError:
+                age = None
+            items.append({"path": path, "age_seconds": age})
+        return Delta(True, {"commit": head}, items)
+
+
+class SessionDeltaProbe:
+    def inspect(self, job, cursor):
+        query = ("SELECT rowid, session_id, turn_id, state, finished FROM turns "
+                 "WHERE state!='presenting' AND finished IS NOT NULL AND (finished,rowid)>(?,?)")
+        args = [cursor.get("finished", -1), cursor.get("rowid", 0)]
+        if job.session_id:
+            query += " AND session_id=?"
+            args.append(job.session_id)
+        with readonly(job.path) as db:
+            items = [
+                dict(r) for r in db.execute(query + " ORDER BY finished,rowid", args)
+            ]
+        return Delta(
+            bool(items),
+            {k: items[-1][k] for k in ("finished", "rowid")} if items else cursor,
+            items,
+        )
+
+
+class BufferDeltaProbe:
+    def inspect(self, job, cursor):
+        with readonly(job.path) as db:
+            rows = [
+                dict(r)
+                for r in db.execute(
+                    f'SELECT rowid AS _cursor, * FROM "{job.table or "preference_materials"}" WHERE status=? AND rowid>? ORDER BY rowid',
+                    ("pending", cursor.get("rowid", 0)),
+                )
+            ]
+        return Delta(
+            bool(rows), {"rowid": rows[-1]["_cursor"]} if rows else cursor, rows
+        )
+
+
+class GroupHistoryDeltaProbe:
+    def inspect(self, job, cursor):
+        if job.path.suffix != ".jsonl":
+            with readonly(job.path) as db:
+                items = [
+                    dict(r)
+                    for r in db.execute(
+                        f'SELECT rowid AS _cursor, * FROM "{job.table or "messages"}" WHERE rowid>? ORDER BY rowid',
+                        (cursor.get("rowid", 0),),
+                    )
+                ]
+            return Delta(
+                bool(items), {"rowid": items[-1]["_cursor"]} if items else cursor, items
+            )
+        with job.path.open("rb") as f:
+            import os
+
+            st = os.fstat(f.fileno())
+            offset = cursor.get("offset", 0)
+            if cursor.get("inode") == st.st_ino and offset <= st.st_size:
+                f.seek(offset)
+            items = []
+            end = f.tell()
+            for line in f:
+                if not line.endswith(b"\n"):
+                    break  # partial append; revisit after the producer finishes
+                if line.strip():
+                    items.append(json.loads(line))
+                end = f.tell()
+        return Delta(bool(items), {"inode": st.st_ino, "offset": end}, items)
+
+
+PROBES = {
+    "git": GitDeltaProbe(),
+    "session": SessionDeltaProbe(),
+    "buffer": BufferDeltaProbe(),
+    "group_history": GroupHistoryDeltaProbe(),
+}

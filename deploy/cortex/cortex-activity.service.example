@@ -1,0 +1,30 @@
+[Unit]
+Description=Cortex independent proactive participation service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cortex
+Group=cortex
+WorkingDirectory=/srv/cortex/runtime-checkout
+Environment=HOME=/var/lib/cortex
+Environment=USER=cortex
+Environment=LOGNAME=cortex
+Environment=PATH=/opt/cortex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin
+Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONPATH=/srv/cortex/runtime-checkout/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=NO_PROXY=localhost,127.0.0.1,::1
+Environment=no_proxy=localhost,127.0.0.1,::1
+ExecStart=/opt/cortex/bin/python -m cortex.runtime.daemon activity --config /srv/cortex/config.json
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=60
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
