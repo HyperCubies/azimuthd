@@ -30,3 +30,14 @@ dsh plugin --profile tui add dsh-plugin-azimuthd
 API 地址优先级为插件配置、`CORTEX_API_URL`、本机默认地址。远端认证连接请使用 HTTPS；CLI 仍在 DSH 本机执行。订阅读取使用 `CORTEX_TASK_TOKEN`，事件发布使用 `CORTEX_SERVICE_TOKEN`，请勿在聊天中粘贴令牌。可配置 `pluginsDir/controllerId/accessTier/pluginPolicy` 以匹配部署的注册表策略，`dreamConfig` 可覆盖 Dreaming 配置路径。
 
 非完全访问模式遵守 DSH 单次调用审批。不要在不受信任的 profile 中启用此宿主管理插件；Azimuthd 公开／桥接环境不注册。可选 critic 只对当前轮的空答复提醒一次，不判断答案真假；卸载后不再监听。源码测试和隔离实装命令见英文说明。
+
+## 可选 npm 自动更新
+
+在 `cordis.patch.yml` 已有 `azimuthd` 插件的 `config` 下加
+`autoUpdate: true`（默认关）。可选 `autoUpdateIntervalHours`（1–168，默认
+24）、`autoUpdateScope`（`stable`、`minor`、`patch`）、
+`autoUpdateProfile`（通常自动推断）和 `npmRegistryUrl`（HTTP(S) origin）。
+更新通过 `dsh plugin --profile <name> add` 安装固定正式版，并使用 Linux
+`flock`；不重启当前会话。跳过 `desktop`、公开／半公开和托管任务。
+`AZIMUTHD_NO_AUTO_UPDATE=1` 停安装，`AZIMUTHD_NO_UPDATE_CHECK=1` 停注册表探测。
+用 `cortex_status` 或 `cortex_control update_status` 查看本地、远端版本及漂移。

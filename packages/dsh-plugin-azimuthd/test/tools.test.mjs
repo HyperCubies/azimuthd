@@ -32,6 +32,7 @@ async function sandbox(t) {
     'CORTEX_SEMI_PUBLIC_SESSION',
     'CORTEX_PLUGIN_WORKSPACE',
     'CORTEX_SESSION_ID',
+    'AZIMUTHD_NO_UPDATE_CHECK',
   ]) {
     const old = process.env[key]
     t.after(() => {
@@ -42,6 +43,7 @@ async function sandbox(t) {
   }
   Object.assign(process.env, {
     PATH: dir,
+    AZIMUTHD_NO_UPDATE_CHECK: '1',
     CORTEX_API_URL: 'http://127.0.0.1:1',
     CORTEX_CONFIG: join(dir, 'missing.json'),
   })

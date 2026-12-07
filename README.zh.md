@@ -79,3 +79,13 @@ dsh plugin --profile tui add dsh-plugin-azimuthd
 Apache-2.0，见 [LICENSE（英文原文）](LICENSE)。
 
 托管 IM 支持 DSH、OpenAI Codex、AGY 和 Claude Code；参见[自定义端点](docs/custom-providers.zh.md)与[语音转写](docs/voice.zh.md)。
+
+### 包更新
+
+默认不自动安装。`azimuthctl doctor` 可通过 24 小时只读缓存提示正式新版。
+在 `config.json` 写入 `"auto_update": true` 或运行 `azimuthctl update --enable`
+开启；`azimuthctl update --dry-run` 可预览。Slack／QQ 可用 `!update status`
+查状态，owner 可用 `!update every 6h` 调节节奏。Git／editable、容器、系统托管
+Python 和只读环境不会被改动。`AZIMUTHD_NO_AUTO_UPDATE=1` 停止安装，
+`AZIMUTHD_NO_UPDATE_CHECK=1` 停止注册表探测。详见
+[快速开始](docs/quickstart.zh.md#包更新)和 [DSH 插件](docs/dsh-plugin.zh.md#插件更新)。

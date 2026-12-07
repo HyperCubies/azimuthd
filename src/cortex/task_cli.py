@@ -118,6 +118,7 @@ def main(argv=None):
         m.add_argument('--session', dest='session_id')
         t = sub.add_parser('targets', help='Find authorized targets')
         t.add_argument('--query')
+        sub.add_parser('update-status', help='Read Azimuthd update state').add_argument('--json', action='store_true')
         sub.add_parser('docs', help='Read the action and API contract')
         op = sub.add_parser('op', help='Call an adapter operation; read docs for its schema',
                             description='Call a task-bound adapter operation (e.g. QQ forward.search or forward.quote). '
@@ -168,6 +169,8 @@ def main(argv=None):
             return request(prefix + cmd, query={k: v for k, v in vars(args).items() if k not in {'token', 'command'}})
         if cmd == 'op':
             return request(prefix + 'operation', method='POST', body={'operation': args.name, 'payload': payload(args)})
+        if cmd == 'update-status':
+            return request(prefix + 'update')
         if cmd == 'status':
             return request(prefix + 'status/' + segment(args.delivery_id), query={'version': args.version, 'wait': args.wait})
         if cmd == 'retry':

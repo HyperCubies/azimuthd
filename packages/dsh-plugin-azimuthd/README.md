@@ -38,3 +38,16 @@ Tools follow the DSH host-access policy: outside danger-full-access they request
 ## Release verification
 
 From the package source, run `DSH_RUNTIME_ROOT=/path/to/dsh /path/to/dsh/node/bin/node --test` and `scripts/install-e2e.sh /path/to/dsh`. The latter creates a disposable profile, packs the bundle, installs the tarball, boots the real loader, executes a registry call, and cleans up. With the release CLI on PATH, run `node scripts/check-cli.mjs --with-onboarding` to exercise real initialization, diagnosis, catalogs and Dreaming against temporary data. To remove the installed bundle: `dsh plugin --profile tui remove dsh-plugin-azimuthd`.
+
+## Automatic npm updates (optional)
+
+Add `autoUpdate: true` under the existing `azimuthd` plugin's `config` in
+`cordis.patch.yml`. The default is off. Optional keys:
+`autoUpdateIntervalHours` (1–168, default 24), `autoUpdateScope`
+(`stable`, `minor`, or `patch`), `autoUpdateProfile` (normally inferred),
+and `npmRegistryUrl` (HTTP(S) origin). It calls `dsh plugin --profile <name> add`
+with a pinned stable version and uses Linux `flock`; no active DSH session is
+restarted. `desktop`, public/semi-public and managed tasks never auto-install.
+Use `AZIMUTHD_NO_AUTO_UPDATE=1` to stop installs or `AZIMUTHD_NO_UPDATE_CHECK=1`
+to stop registry checks. `cortex_status` and `cortex_control update_status`
+show local, latest and drift information.

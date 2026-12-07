@@ -26,6 +26,7 @@ PUBLIC_TREES = ('src', 'packages', 'deploy', 'docs', '.github')
 PUBLIC_TESTS = (
     'test_claude_harness.py',
     'test_onboarding_and_mock.py',
+    'test_update.py',
     'test_qq_local_gateway.py',
     'test_calibration.py',
     'test_task_mcp_startup.py',
@@ -55,6 +56,7 @@ PUBLIC_FILES = (
     'docker-compose.yml',
     'scripts/release_audit.py',
     'scripts/verify_publish_artifacts.py',
+    'scripts/smoke_update.py',
     'bin/cortex-task-mcp.py',
     'scripts/export_public_snapshot.py',
     'tests/cortex/conftest.py',

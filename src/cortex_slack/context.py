@@ -126,11 +126,17 @@ async def history(session,item,cfg,*,web=None):
         if session.native_session_id and not session.config.get('context_snapshot'):
             seen|=store.seen_records(db,history_key(session.harness,None,session.session_id))
     after_bound=anchor['reply_ts'] if anchor else settings['bootstrap_after']
+    generation=session.config.get('workspace_generation')
+    if generation:
+        after_bound=str(generation) if float(stamp) > generation else None
+        anchor=None
     external_ts=_external_display_timestamps(
         core_db,session.session_id,target.channel,root,before_ts=stamp,after_ts=after_bound
     )
     seen_ids={mid for mid,_ in seen}
     unseen_ext={ts for ts in external_ts if f"{cfg['team_id']}:{target.channel}:{ts}" not in seen_ids}
+    if generation:
+        unseen_ext=set()  # External posts do not carry a user-admission receipt.
     only_external=not settings['enabled']
     if only_external and not unseen_ext:
         return None
@@ -141,9 +147,16 @@ async def history(session,item,cfg,*,web=None):
     reader=Reader(web,cfg['team_id'],Budget(settings['max_pages'],settings['max_messages'],settings['seconds']))
     result=await asyncio.to_thread(reader.fetch,target.channel,before=stamp,after=after_bound,
         thread_ts=root or None,include_threads=scope=='channel',include_ts=unseen_ext)
+    if generation:
+        from cortex.workspace_history import admitted_message_ids
+        fields=('messages','structural_context')
+        allowed=admitted_message_ids(core_db,'slack',target.channel,generation,
+                                     (row.get('ts') for field in fields for row in result.get(field, ())))
+        result={**result, **{field:[row for row in result.get(field, ()) if row.get('ts') in allowed]
+                             for field in fields}}
     with closing(connect(source,core_db=core_db)) as db:result=enrich(db,result)
     seen=visual_seen(result,seen)
-    questionnaires,gaps=((),()) if only_external else await asyncio.to_thread(read_context,cfg,target.channel,stamp,scope,root,item.actor)
+    questionnaires,gaps=((),()) if only_external or generation else await asyncio.to_thread(read_context,cfg,target.channel,stamp,scope,root,item.actor)
     pack=build_context(result,request_ts=stamp,anchor=anchor,n=settings['n'],max_chars=settings['max_chars'],seen=seen,
         own_user=cfg['bot_user_id'],questionnaires=None if only_external else questionnaires,questionnaire_gaps=gaps,
         external_ts=unseen_ext,only_external=only_external)

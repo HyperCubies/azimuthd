@@ -559,8 +559,9 @@ def main(argv=None):
     from .plugins import cli as plugins_cli
     from .events import cli as events_cli
     from . import onboarding
+    from .update import cli as update_cli
     from .adapters import mock_cli
-    for module in (policy_packs, dream_cli, plugins_cli, events_cli, onboarding, mock_cli):
+    for module in (policy_packs, dream_cli, plugins_cli, events_cli, onboarding, mock_cli, update_cli):
         module.register(sub)
     args = parser.parse_args(argv)
     if hasattr(args, 'handler'):

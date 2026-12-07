@@ -52,6 +52,8 @@ class NativeHost(BaseNativeHost):
         async with self.admission_scope():
             if self.stop.is_set():raise CortexError('slack_ingress_draining',category='transport',retryable=True)
             cfg=self.config()
+            if payload.get('update_slash') is True:
+                return await self.ingress.receive(payload, config=cfg)
             cutover=getattr(self,'event_cutover',None)
             legacy=bool(cutover and cutover.captured_before(payload.get('event_id')))
             nominated=self.range.admit(payload,cfg)
@@ -219,6 +221,7 @@ class NativeHost(BaseNativeHost):
         watch=lambda item:loop.call_soon_threadsafe(self.indicators.watch,item)
         self.ledger.watch=watch
         self.ingress=SlackIngress(self.core,self.bindings,self.cfg,web,prepare_media=self.provider.media_adapter.prepare,watch=watch,prepare_immediately=False)
+        self.ingress.update_config_path = self.root.get('_config_path')
         self.ingress.login.clean_orphans()
         self.range=Intake(self.ledger,self.cfg,web,runtime=self.path.parent)
         from .forks import Forks

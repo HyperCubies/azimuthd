@@ -15,6 +15,7 @@ export const actions = [
   'events_list',
   'events_publish',
   'plugins_list',
+  'update_status',
 ]
 export async function control(config, { action, event, id }, signal) {
   if (!actions.includes(action)) throw Error('Unknown Azimuthd action')
@@ -24,6 +25,10 @@ export async function control(config, { action, event, id }, signal) {
       !['packs', 'dream_status', 'dream_plan'].includes(action))
   )
     throw Error('Invalid pack/job identifier')
+  if (action === 'update_status') {
+    const { updateStatus } = await import('./update.js')
+    return { ok: true, result: await updateStatus(config, signal) }
+  }
   if (action === 'events_list' || action === 'events_publish') {
     const publish = action === 'events_publish'
     if (

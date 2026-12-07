@@ -8,6 +8,7 @@ import time
 
 from cortex.contracts import (
     ControlNotice,
+    UpdateCommand,
     IngressContext,
     InterruptTurn,
     ModelCommand,
@@ -82,6 +83,12 @@ def _attach_control_reply_to(store, session_id: str, item_id: str, cmd_mid: str 
 
 
 async def receive(ingress, event, *, catalog=None, interrupt=None, force_stop=None):
+    from cortex.update.im_commands import parse as update_parse, host_config
+    raw = event.get('text', event.get('content', ''))
+    if isinstance(raw, list):
+        raw = ''.join(str((part.get('data') or {}).get('text') or '') for part in raw
+                      if isinstance(part, dict) and part.get('type') == 'text')
+    update = update_parse(str(raw or ''))
     text = _extract_command_text(event)
     alias = MODEL_ALIAS.fullmatch(text)
     if alias:
@@ -95,10 +102,10 @@ async def receive(ingress, event, *, catalog=None, interrupt=None, force_stop=No
             matched = COMMAND.fullmatch('/model' + (' ' + alias_arg if alias_arg else ''))
     else:
         matched = COMMAND.fullmatch(text)
-    if not matched:
+    if not matched and update is None:
         return None
 
-    operation, argument = matched.group(1), (matched.group(2) or '').strip()
+    operation, argument = ('update', update) if update is not None else (matched.group(1), (matched.group(2) or '').strip())
     gid = str(ingress.route['group_id'])
     binding = ingress.config.bindings[gid]
     sender = str(event.get('sender_id') or '')
@@ -118,7 +125,11 @@ async def receive(ingress, event, *, catalog=None, interrupt=None, force_stop=No
     is_model_status = operation == 'model' and argument == ''
     is_model_mutation = (operation == 'model' and not is_model_status and not is_model_list) or operation == 'reset'
 
-    if is_model_list and not binding.model_list_enabled:
+    if operation == 'update':
+        settings = (ingress.root or {}).get('_config_path')
+        request = UpdateCommand(target=base_session.target, session_id=base_session.session_id,
+                                argument=argument, config_path=host_config(ingress.store, settings))
+    elif is_model_list and not binding.model_list_enabled:
         request = ControlNotice(
             target=target_session.target,
             session_id=target_session.session_id,
@@ -158,7 +169,7 @@ async def receive(ingress, event, *, catalog=None, interrupt=None, force_stop=No
                     qqbot_base_url=ingress.config.qqbot_base_url,
                     max_hops=max_hops,
                 )
-            if quoted_sid and (quoted_sid == f'qq:{gid}' or quoted_sid.startswith(f'qq:{gid}:s:')):
+            if quoted_sid and (quoted_sid in (f'qq:{gid}', base_session.session_id) or quoted_sid.startswith(f'qq:{gid}:s:')):
                 quoted_session = refresh_private_session(
                     ingress.store,
                     quoted_sid,
@@ -169,7 +180,7 @@ async def receive(ingress, event, *, catalog=None, interrupt=None, force_stop=No
 
         if operation in ('model', 'reset'):
             arg = 'reset' if operation == 'reset' else argument
-            if quoted_session is not None and quoted_session.session_id != f'qq:{gid}':
+            if quoted_session is not None and quoted_session.session_id != base_session.session_id:
                 target_session = quoted_session
             else:
                 target_session = base_session

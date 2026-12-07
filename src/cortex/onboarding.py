@@ -123,6 +123,8 @@ def initialize(args):
         'host': '127.0.0.1',
         'port': (parsed.port or 80) if parsed.scheme == 'http' and parsed.hostname == '127.0.0.1' else 18184,
     }
+    if getattr(args, 'auto_update', False):
+        config['auto_update'] = True
     if dsh:
         config['dsh_executable'] = dsh
         config['harnesses']['dsh'] = {'executable': dsh}
@@ -391,7 +393,16 @@ def diagnose(args):
         else:
             add('dreaming_config', 'pass', 'not configured (optional)')
 
-    order = ('python_version', 'config_file', 'config_permissions', 'routes_schema', 'harness_executable',
+    if cfg is None:
+        unavailable('update_status')
+    else:
+        from .update.cli import doctor_update
+        try:
+            status, detail = doctor_update(path)
+        except (OSError, ValueError, TypeError) as exc:
+            status, detail = 'fail', str(exc)
+        add('update_status', status, detail)
+    order = ('update_status', 'python_version', 'config_file', 'config_permissions', 'routes_schema', 'harness_executable',
              'dsh_credentials', 'custom_provider_transport', 'claude_auth', 'api_health', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file')
     checks.sort(key=lambda c: order.index(c['id']))
     return dict(ok=all(c['status'] != 'fail' for c in checks), version=__version__,
@@ -412,6 +423,7 @@ def register(sub):
     init.add_argument('--owner-user-id', help='Owner identity for the profile registry (default: owner)')
     init.add_argument('--enable-dreaming', action='store_true')
     init.add_argument('--dream-preset', choices=('starter', *PRESETS))
+    init.add_argument('--auto-update', action='store_true', help='opt into stable package updates')
     init.add_argument('--no-bundled', action='store_true', help='do not project the official local CLI tools')
     init.add_argument('--api-url', default=API_URL)
     init.add_argument('--dry-run', action='store_true')

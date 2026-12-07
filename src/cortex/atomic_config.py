@@ -10,16 +10,16 @@ import tempfile
 from cortex.config_guard import require_service_user, check_file
 
 
-def write_json(path, data):
+def write_json(path, data, *, mode=None):
     path = Path(path)
     uid = require_service_user(path.parent)
     try:
         metadata = check_file(path, uid)
-        mode = stat.S_IMODE(metadata.st_mode)
+        mode = mode if mode is not None else stat.S_IMODE(metadata.st_mode)
     except FileNotFoundError:
         # New files belong to the service account's configuration directory.
         metadata = path.parent.stat()
-        mode = 0o600
+        mode = mode if mode is not None else 0o600
     fd, temporary = tempfile.mkstemp(prefix=path.name + '.', dir=path.parent)
     try:
         with os.fdopen(fd, 'w') as output:

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { origin, status } from './runtime.js'
 import { setup } from './setup.js'
 import { actions, control } from './control.js'
+import { autoUpdate, validateUpdate } from './update.js'
 
 export const inject = ['tools', 'systemPrompt', 'sandboxPolicy']
 const instructions =
@@ -131,9 +132,15 @@ export function apply(ctx, config = {}) {
         enum: ['public', 'semi_public', 'private'],
       },
       dreamConfig: string,
+      autoUpdate: bool,
+      autoUpdateIntervalHours: { type: 'number' },
+      autoUpdateScope: { type: 'string', enum: ['stable', 'minor', 'patch'] },
+      autoUpdateProfile: string,
+      npmRegistryUrl: string,
     }),
     'configuration',
   )
+  validateUpdate(config)
   if (config.apiUrl !== undefined) origin(config.apiUrl)
   if (
     (config.accessTier && config.accessTier !== 'private') ||
@@ -142,6 +149,18 @@ export function apply(ctx, config = {}) {
     process.env.CORTEX_PLUGIN_WORKSPACE
   )
     return
+  if (config.autoUpdate === true) ctx.effect(() => {
+    let stopped = false, timer
+    const check = async () => {
+      const result = await autoUpdate(config).catch(() => ({}))
+      if (!stopped && result.status !== 'disabled') {
+        timer = setTimeout(check, result.retryAfterMs ?? (config.autoUpdateIntervalHours ?? 24) * 3600_000)
+        timer.unref()
+      }
+    }
+    void check()
+    return () => { stopped = true; clearTimeout(timer) }
+  })
   ctx.effect(() =>
     ctx.systemPrompt.section({
       name: 'azimuthd',

@@ -88,12 +88,19 @@ class SlackIngress:
             for f in event.get('files',[]) if not f.get('local_path'))
         parts=local_media(event)+tuple(Part('image' if f.get('mimetype','').startswith('image/') else 'audio' if f.get('mimetype','').startswith('audio/') else 'file',path=f['local_path'],name=f.get('name','')) for f in event.get('files',[]) if f.get('local_path'))
         text=str(event.get('text') or '')
+        raw_text = text
         if self.bot_user_id:text=text.replace('<@'+self.bot_user_id+'>','').strip()
         from .commands import calibration, parse, receive
-        command=parse(text);root=event.get('thread_ts') or str(ts)
+        command=parse(text)
+        if command and command.name == 'update':
+            command = parse(raw_text)  # update requires a literal command at column one
+        slash = payload.get('update_slash') is True
+        if slash and (not command or command.name != 'update'):
+            return None
+        root = None if slash else event.get('thread_ts') or str(ts)
         target=Target('slack',str(channel),root)
         source_context={**(source_context or {}),'scope':'thread','scope_thread':root,'is_top_level':not bool(event.get('thread_ts'))}
-        if command and command.name in ('m','model','interrupt','stop','goal','h','help','login','calibrate'):
+        if command and command.name in ('m','model','interrupt','stop','goal','h','help','login','calibrate','update'):
             item=await receive(self,command,target=target,ts=str(ts),actor=event.get('user'),parts=parts,references=references,mode=mode,source_context=source_context)
         elif event.get('thread_ts') and text and not parts and not references and not command:
             from cortex.calibration.slack_flow import has_draft
@@ -106,7 +113,7 @@ class SlackIngress:
             item = None
         else:
             item = None
-        if item is None and not (command and command.name in ('m','model','interrupt','stop','goal','h','help','login','calibrate')):
+        if item is None and not (command and command.name in ('m','model','interrupt','stop','goal','h','help','login','calibrate','update')):
             context=IngressContext(source_key='slack:'+str(channel)+':'+str(ts),actor=event.get('user'),source_context=source_context or {})
             selected=None
             if not event.get('thread_ts'):
@@ -148,14 +155,16 @@ async def run(config,store,stop):
     from slack_sdk.socket_mode import SocketModeClient
     from slack_sdk.socket_mode.response import SocketModeResponse
     from slack_sdk.web import WebClient
+    from .socket import update_slash
     cfg=config['ingress']['slack'];keys=credentials(cfg['credential_file'])
     from cortex_slack.media import MediaAdapter
     media=MediaAdapter.from_config(cfg,artifact_dir=config['state_dir']+'/inbound-media')
     from .bindings import spawn_session
     ingress=SlackIngress(store,StoredBindings(store,spawn=lambda base,target,model=None:spawn_session(store,base,target,model)),bot_user_id=cfg.get('bot_user_id'),prepare_media=media.prepare,prepare_immediately=False)
+    ingress.update_config_path = config.get('_config_path')
     loop=asyncio.get_running_loop()
-    async def accept(request):
-        body=request.payload;event=body.get('event',{})
+    async def accept(body):
+        event=body.get('event',{})
         if cfg.get('team_id') and body.get('team_id')!=cfg['team_id']:
             return
         # Preserve the binding's existing actor restrictions; this is not a new
@@ -165,8 +174,10 @@ async def run(config,store,stop):
         await ingress.receive(body)
     def receive(client,request):
         try:
-            if request.type=='events_api':
-                future=asyncio.run_coroutine_threadsafe(accept(request),loop)
+            body = request.payload if request.type == 'events_api' else (
+                update_slash(request.payload) if request.type == 'slash_commands' else None)
+            if body is not None:
+                future=asyncio.run_coroutine_threadsafe(accept(body),loop)
                 future.result(timeout=30)
             client.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
         except Exception as exc:

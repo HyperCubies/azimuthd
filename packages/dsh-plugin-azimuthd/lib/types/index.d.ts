@@ -9,6 +9,11 @@ export interface Config {
   controllerId?: string
   accessTier?: 'public' | 'semi_public' | 'private'
   dreamConfig?: string
+  autoUpdate?: boolean
+  autoUpdateIntervalHours?: number
+  autoUpdateScope?: 'stable' | 'minor' | 'patch'
+  autoUpdateProfile?: string
+  npmRegistryUrl?: string
 }
 export declare const inject: readonly string[]
 export declare function apply(ctx: Context, config?: Config): void

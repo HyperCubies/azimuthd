@@ -161,6 +161,7 @@ export async function status(config, args, signal) {
     live.ok &&
     typeof live.data === 'object' &&
     (live.data.service === 'cortex' || typeof live.data.ok === 'boolean')
+  const updates = await (await import('./update.js')).updateStatus(config, signal)
   const adapters = Object.keys(cfg?.providers ?? {})
   const remote = summary.ok ? summary.data : null
   const names = (list) =>
@@ -190,6 +191,7 @@ export async function status(config, args, signal) {
     workspaces: [...new Set([...workspaces, ...names(remote?.workspaces)])],
     managed: Boolean(process.env.CORTEX_SESSION_ID),
     doctor: diagnosis,
+    updates,
     next: !ctl
       ? 'Use cortex_setup for the installation plan.'
       : !cfg

@@ -2,7 +2,7 @@
 import re
 from typing import NamedTuple
 from cortex.contracts import (Part,IngressContext,ModelCommand,
-    InterruptTurn,ControlNotice,GoalCommand,CalibrationCommand)
+    InterruptTurn,ControlNotice,GoalCommand,CalibrationCommand,UpdateCommand)
 from cortex.model_selection import route_backend_label
 from .models.harness_selection import thread_input,ThreadOptionError
 from .model_presentation import shorthand_note,model_not_found
@@ -14,6 +14,9 @@ class Command(NamedTuple):
     body:str
 
 def parse(text):
+    from cortex.update.im_commands import parse as update
+    body = update(text)
+    if body is not None:return Command('update', body)
     if text.startswith('！'):text='!'+text[1:]
     match=_COMMAND.fullmatch(text)
     return Command(match[1].lower(),match[2].strip()) if match else None
@@ -29,6 +32,7 @@ HELP_TEXT='''Cortex 命令速查（直接由控制层处理，无需模型登录
 - `!m list`：列出可用模型；`!m <模型ID或简写>`：设置以后新线程默认；`!m reset`：恢复继承。
 - 顶层发 `-m <模型> 任务正文` 或 `--model <模型> 任务正文`：仅为这条新线程选模型。
   也支持 `--harness <codex|agy|dsh> 任务正文`；只发选项会创建待输入线程。
+- `!update`：查看版本、检查和调整自动更新节奏（修改仅限 owner）。
 - `!calibrate`：自愿校准表达偏好；加 `status` 查看、`reset` 清空、`cancel` 放弃草稿。
 - 线程内 `!interrupt`：打断当前轮。
 - 线程内 `!goal`：进入持续推进模式；`!goal start <目标>`：启动；`!goal status`：查看；`!goal pause`：暂停。
@@ -39,7 +43,11 @@ async def receive(ingress,command,*,target,ts,actor,parts=(),references=(),mode=
         source_context=source_context or {},presenter='cortex_slack.commands:present')
     core=ingress.core
     session=await core.resolve(target)
-    if command.name in ('h','help'):
+    if command.name == 'update':
+        from cortex.update.im_commands import host_config
+        request = UpdateCommand(target=target, argument=command.body,
+                                config_path=host_config(ingress.store, getattr(ingress, 'update_config_path', None)))
+    elif command.name in ('h','help'):
         request=ControlNotice(target=target,text=HELP_TEXT)
     elif command.name=='login':
         # Retried Slack input must reuse the original response, not restart OAuth.

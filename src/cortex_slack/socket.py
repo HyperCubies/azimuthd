@@ -272,14 +272,28 @@ class SocketModeClient(_BuiltinSocketModeClient):
             self.message_workers.submit(self.run_message_listeners, message, raw_message)
 
 
+def update_slash(payload):
+    if payload.get('command') != '/update':
+        return None
+    team, channel, actor, trigger, text = (payload.get(k) for k in
+        ('team_id', 'channel_id', 'user_id', 'trigger_id', 'text'))
+    if not all(isinstance(v, str) and v for v in (team, channel, actor, trigger)) or not isinstance(text, str):
+        return None
+    # Only retain routing identity and command text, never Slack's token or
+    # response_url. The trigger gives retries a stable operation identity.
+    return {'event_id': 'update-slash:' + trigger, 'team_id': team, 'update_slash': True,
+            'event': {'type': 'app_mention', 'channel': channel, 'user': actor,
+                      'ts': 'update-slash:' + trigger, 'text': '/update ' + text}}
+
+
 def event_receiver(loop, admit, interactive):
     """Acknowledge each envelope after admission finishes, without blocking SDK workers."""
-    async def admit_and_ack(client, req, started):
-        event = req.payload.get('event', {})
-        identity = (req.payload.get('event_id'), req.envelope_id,
+    async def admit_and_ack(client, req, payload, started):
+        event = payload.get('event', {})
+        identity = (payload.get('event_id'), req.envelope_id,
                     event.get('channel'), event.get('ts'))
         try:
-            await admit(req.payload)
+            await admit(payload)
         except Exception:
             log.exception('Event admission failed; ACK withheld event_id=%s envelope_id=%s '
                           'channel=%s message_ts=%s', *identity)
@@ -300,10 +314,12 @@ def event_receiver(loop, admit, interactive):
         if req.type == 'interactive':
             interactive.handle(client, req)
             return
-        if req.type != 'events_api':
+        payload = (req.payload if req.type == 'events_api' else
+                   update_slash(req.payload) if req.type == 'slash_commands' else None)
+        if payload is None:
             client.send_socket_mode_response(SocketModeResponse(envelope_id=req.envelope_id))
             return
-        work = admit_and_ack(client, req, time.monotonic())
+        work = admit_and_ack(client, req, payload, time.monotonic())
         try:
             return asyncio.run_coroutine_threadsafe(work, loop)
         except Exception:

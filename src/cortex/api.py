@@ -126,6 +126,7 @@ Returns 202 {delivery_id,status_url,state}. Accepted is NOT delivered.
 Keep source files available until delivered. Do not create a second request after a timeout.
 Retry using the same request_key. Never reuse a key for a different operation; retries resolve to its original delivery. Active payload/target conflicts return 409.
 
+GET /cortex/v1/update (read-only updates; public sessions denied)
 GET /cortex/v1/status/{delivery_id}?version=1&wait=20
 Returns durable state, per-part receipts, errors and, for C2C, target consumption/disposition.
 An unchanged version may wait boundedly; retry_after suggests when to check again.
@@ -234,12 +235,16 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     async def lifespan(app):
         from .egress import OutputProcessor
         from .maintenance import Maintenance
+        from .onboarding import config_path
+        from .update.scheduler import AutoUpdateScheduler
         notify_state = (Path(service_config['state_dir']) / 'learning-feed-notify.json'
                         if isinstance(service_config, dict) and service_config.get('state_dir') else None)
         notify_cfg = (Path(service_config.get('config_file') or (Path(service_config['state_dir']) / 'config.json'))
                       if notify_state is not None else None)
         maintenance=Maintenance(store, state_dir=service_config.get('state_dir') if isinstance(service_config, dict) else None,
-                                notify_config_path=notify_cfg, notify_state_path=notify_state)
+                                notify_config_path=notify_cfg, notify_state_path=notify_state,
+                                update_scheduler=(AutoUpdateScheduler(config_path(service_config.get('_config_path') or notify_cfg))
+                                                  if service_config and not service_config.get('checkout') else None))
         maintenance_task=asyncio.create_task(maintenance.run()) if run_delivery else None
         output = OutputProcessor(store)
         formatter = asyncio.create_task(output.run()) if run_delivery else None
@@ -464,6 +469,30 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         except PermissionError as exc:
             raise HTTPException(401 if str(exc)=='task_lease_unknown' else 410, detail={'code': str(exc)}) from exc
 
+    @app.get('/cortex/v1/update')
+    async def update_status(x_cortex_task: str | None = Header(None)):
+        from .update.config import Context
+        from .update.engine import view
+        from .update.im_commands import privacy
+        session = store.session(lease(x_cortex_task)['session_id'])
+        policy = dict(session.config)
+        if session.target.platform == 'slack' and route_table is not None:
+            from .context_rebuild.control import with_slack_route
+            current = with_slack_route(session, route_table.slack_context_policy(session.target.channel)).config
+            for field in ('public', 'semi_public'):
+                policy[field] = policy.get(field) or current.get(field)
+        scope = privacy(policy)
+        if scope == 'public':
+            raise HTTPException(403, detail={'code': 'unavailable_in_public'})
+        cfg = service_config or {}
+        try:
+            from .onboarding import config_path
+            p = config_path(cfg.get('_config_path') or cfg.get('config_file') or (
+                Path(store.path).parent / 'config.json' if store.path not in ('', ':memory:') else None))
+            return await asyncio.to_thread(lambda: view(Context.load(p), scope))
+        except (OSError, ValueError, TypeError):
+            raise HTTPException(503, detail={'code': 'update_status_unavailable'}) from None
+
     from .events.http import mount as mount_events
     mount_events(app, store, service_principal=service_principal, lease=lease, permitted=permitted, bindings=session_bindings)
 
@@ -651,6 +680,15 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                         channel_template=None
                     matches=([channel_template] if channel_template else
                         [s for s in store.route_sessions() if not s.config.get('ephemeral') and s.target==target])
+                    cutover_route = (route_table.route(target.platform, target.channel)
+                                     if route_table and target.platform in {'slack','qq'} else None)
+                    if (not channel_template and session_bindings and
+                            ((cutover_route or {}).get('workspace_generation') or
+                             any(s.config.get('workspace_generation') for s in matches))):
+                        binding = session_bindings.resolve(target)
+                        matches = [binding] if binding else []
+                        if binding:
+                            request={**request,'target_session':binding.session_id,'source_turn_id':context['task_id']}
                     # Core-created threads already own their exact binding;
                     # the legacy router may only know the channel session.
                     if not matches and session_bindings and target.platform in {'slack','qq'}:

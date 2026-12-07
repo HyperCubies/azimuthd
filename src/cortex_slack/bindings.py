@@ -48,6 +48,9 @@ class SlackBindings:
         return replace(template,config={**template.config,'channel_template':True})
 
     def spawn_session(self,base,target,model=None):
+        route = self.routes.slack_channel(target.channel) if self.routes else None
+        if (route or {}).get('workspace_generation'):
+            return self.resolve(target, _model=model)
         if not base.config.get('channel_template'):
             # Accepted old SpawnSession/Outbox operations retain their IDs.
             return spawn_session(self.core,base,target,model)
@@ -115,7 +118,11 @@ class SlackBindings:
         # lookup, but never derive a new thread from a channel's native history.
         if target.thread:policy={**policy,'scope':'thread'}
         conv=session_key(cfg['team_id'],target.channel,target.thread,policy,time.time()) if _persist else cfg['team_id']+':'+target.channel+':defaults'
-        if _persist and target.thread and self._has('thread_requests'):
+        route=self.routes.slack_channel(target.channel) if self.routes else None
+        workspace_generation=(route or {}).get('workspace_generation')
+        from cortex.routes import generation_key
+        conv=generation_key(conv,route)
+        if _persist and not workspace_generation and target.thread and self._has('thread_requests'):
             old=self._read("SELECT r.conversation FROM thread_requests r JOIN tasks t USING(event_id) WHERE t.channel=? AND r.root_ts=? AND r.state='prepared'",(target.channel,target.thread))
             if old:conv=old[0]['conversation']
         candidates=[];explicit=[]
@@ -127,7 +134,7 @@ class SlackBindings:
             session=self.core.session(row[0]);data=session.config
             if session.target.platform!='slack':continue
             key=data.get('channel_session_key',data.get('legacy_session'))
-            if target.thread and session.target==target and key==cfg['team_id']+':'+target.channel+':'+target.thread:
+            if not workspace_generation and target.thread and session.target==target and key==cfg['team_id']+':'+target.channel+':'+target.thread:
                 explicit.append(session)
             if key==conv or session.session_id=='slack:'+conv:candidates.append(session)
         if explicit:candidates=explicit
@@ -137,8 +144,10 @@ class SlackBindings:
             session=next(iter(unique.values()))
             # Mutable source selectors refresh each turn without changing the
             # accepted workspace, home, native identity, mode or model choice.
+            if workspace_generation and session.workspace != route['workspace']:
+                raise CortexError('session_binding_changed', session.session_id, category='routing')
             return self.refresh(session)
-        if _persist and target.thread:
+        if _persist and target.thread and not workspace_generation:
             # Old channel-scoped work may have replied under a native thread.
             # Constrain that historical lookup by the existing session_id index;
             # do not scan the whole site's Inbox for every new root message.
@@ -153,28 +162,29 @@ class SlackBindings:
                     AND (source_key=? OR json_extract(target,'$.thread')=?) LIMIT 1""",
                     (root['session_id'],'slack:'+target.channel+':'+target.thread,target.thread)).fetchone()
                 if previous:return self.refresh(self.core.session(root['session_id']))
-        route=self.routes.slack_channel(target.channel) if self.routes else None
         from cortex_slack.ops.workspace_routes import resolve_workspace
         workspace=route or resolve_workspace(cfg,target.channel)
-        if _persist and self._has('session_runtimes'):
+        if _persist and not workspace_generation and self._has('session_runtimes'):
             recorded=self._read('SELECT workspace,codex_home FROM session_runtimes WHERE conversation=?',(conv,))
             if recorded:workspace=recorded[0]
         runtime={**cfg,**workspace,'session_key':conv}
         from cortex_slack.models.harness_selection import apply_channel_model,selection
         runtime=apply_channel_model(runtime);chosen=selection(runtime,conv)
         backend=chosen['backend'];native=None
-        if _persist and backend=='codex' and self._has('sessions'):
+        if _persist and not workspace_generation and backend=='codex' and self._has('sessions'):
             rows=self._read('SELECT thread_id FROM sessions WHERE conversation=?',(conv,));native=rows[0]['thread_id'] if rows else None
-        elif _persist and self._has('harness_sessions'):
+        elif _persist and not workspace_generation and self._has('harness_sessions'):
             rows=self._read('SELECT native_id FROM harness_sessions WHERE conversation=? AND harness=?',(conv,backend));native=rows[0]['native_id'] if rows else None
         from cortex_slack.base_instructions import configured_base
         options={k:runtime[k] for k in ('model','effort','codex_home','codex_executable','team_id','owner_user_id','owner_user_ids','profile_preferences_file','voice_model','voice_timeout','file_fetching','model_capacity_recovery','transient_retry') if runtime.get(k) is not None}
-        for key in ('profile_preferences_file', 'team_id', 'owner_user_id', 'custom_providers', 'mcp_image_max_bytes', 'service_ingress_url', 'service_ingress_available', 'voice', 'data_dir', 'state_dir', 'voice_local_model',
+        for key in ('profile_preferences_file', 'team_id', 'owner_user_id', 'owner_user_ids', 'custom_providers', 'mcp_image_max_bytes', 'service_ingress_url', 'service_ingress_available', 'voice', 'data_dir', 'state_dir', 'voice_local_model',
                     'voice_model', 'voice_timeout', 'deepseek_api_key_file', 'dsh_api_key_file'):
             if key in self.root:
                 options.setdefault(key, self.root[key])
             if key in runtime:
                 options[key] = runtime[key]
+        if workspace_generation:
+            options['workspace_generation']=workspace_generation
         self._policy(options, target, cfg)
         options.update(channel_session_key=conv,session_scope=policy['scope'],session_rotation=policy['rotation'],native_binding_authority='cortex',input_parts_retention='source',core_db=str(self.core.path),voice_recorder='cortex_slack.voice:record',voice_cache_reader='cortex_slack.voice:available',context_provider='cortex_slack.context:sections',context_consumer='cortex_slack.context:consumed',turn_executor='cortex.goals:GoalExecutor',goal_provider='cortex_slack.goals:GoalPolicy',
             base_instructions_config=str(self.path),

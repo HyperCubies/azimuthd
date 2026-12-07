@@ -29,6 +29,7 @@ from cortex_qq.bindings import (
     _resolve_qq_tuning,
     build_subthread_session,
     refresh_private_session,
+    qq_session_key,
 )
 from cortex_qq.protocol.identities import extract_receipt_message_ids, signed_message_id
 
@@ -1701,11 +1702,13 @@ def list_candidate_threads(
     *,
     max_candidates: int = DEFAULT_QQ_ROUTER_MAX_CANDIDATES,
     now: float | None = None,
+    workspace_generation: int | None = None,
 ) -> list[dict[str, Any]]:
     """Collect and summarize candidate persistent task threads in a private/semi-public QQ group."""
     gid = str(group_id)
     current_now = float(now if now is not None else time.time())
-    root_sid = f'qq:{gid}'
+    active_route = {'workspace_generation': workspace_generation}
+    root_sid = qq_session_key(gid, active_route)
     sub_prefix = f'qq:{gid}:s:'
 
     candidates: list[dict[str, Any]] = []
@@ -1714,6 +1717,8 @@ def list_candidate_threads(
             continue
         sid = session.session_id
         if _is_observation_or_internal(sid, session) or session.config.get('ephemeral'):
+            continue
+        if session.config.get('workspace_generation') != workspace_generation:
             continue
         if sid != root_sid and not sid.startswith(sub_prefix):
             continue
@@ -1798,7 +1803,9 @@ def list_candidate_threads(
 
     existing_sids = {c['session_id'] for c in candidates}
     for rec in load_external_display_records(store.db, gid, since_updated=max(0.0, current_now - 2 * 86400.0)):
-        sub_sid = f'qq:{gid}:s:{rec.root_mid}'
+        if workspace_generation and rec.updated < workspace_generation:
+            continue
+        sub_sid = qq_session_key(gid, active_route, rec.root_mid)
         if sub_sid in existing_sids:
             continue
         existing_sids.add(sub_sid)
@@ -1899,6 +1906,7 @@ async def route_private_message(
     max_hops = int(tuning['qq_reply_chain_max_hops'])
     base_url = qqbot_base_url or (getattr(config, 'qqbot_base_url', None) if config is not None else None)
 
+    workspace_generation = route.get('workspace_generation')
     # 1. Explicit reply_to -> 0ms deterministic routing into existing thread (or shared external briefing subthread)
     if reply_to_mid:
         quoted_sid = await resolve_quoted_session(
@@ -1911,7 +1919,7 @@ async def route_private_message(
             max_hops=max_hops,
             timeout=router_timeout,
         )
-        if quoted_sid and (quoted_sid == f'qq:{gid}' or quoted_sid.startswith(f'qq:{gid}:s:')):
+        if quoted_sid and (quoted_sid in (f'qq:{gid}', qq_session_key(gid, route)) or quoted_sid.startswith(f'qq:{gid}:s:')):
             session = refresh_private_session(store, quoted_sid, route, config, root)
             return session, 'steer', {'reason': 'reply_to_existing_thread', 'session_id': session.session_id}
         ext_rec = await resolve_quoted_external_display(
@@ -1942,7 +1950,8 @@ async def route_private_message(
             }
 
     # 2. Gather candidate task threads in gid
-    candidates = list_candidate_threads(store, gid, max_candidates=max_candidates, now=now)
+    candidates = list_candidate_threads(store, gid, max_candidates=max_candidates, now=now,
+                                        workspace_generation=workspace_generation)
     if not candidates:
         # CRITICAL 0ms FAST-PATH: brand-new group / first task thread -> zero subprocess/network calls
         fresh = build_subthread_session(
@@ -1983,6 +1992,11 @@ async def route_private_message(
                 limit=window_k,
                 timeout=router_timeout,
             )
+            if workspace_generation:
+                from cortex.workspace_history import admitted_message_ids
+                allowed = admitted_message_ids(store.path, 'qq', gid, workspace_generation,
+                                               (m.get('message_id') for m in recent_messages))
+                recent_messages = [m for m in recent_messages if str(m.get('message_id', '')) in allowed]
             if recent_messages:
                 from .external_display import index_external_displays_by_mid, load_external_display_records
                 ext_map = index_external_displays_by_mid(load_external_display_records(store.db, gid))

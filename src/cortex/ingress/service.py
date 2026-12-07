@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ..contracts import (CortexError, Part, Session, Target, ControlResult, ControlRequest,
     IngressContext, IngressResult, MessageRequest, ModelCommand, CatalogQuery,
-    SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand)
+    SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand,UpdateCommand)
 from ..store import dumps
 from .commands import ControlExecutor, interrupt_worker
 from .messages import MessageIntake
@@ -24,7 +24,7 @@ def request_from_dict(value):
     value.pop('result', None)
     operation = value.pop('operation')
     types = {'catalog': CatalogQuery, 'model': ModelCommand, 'set_model': SetModelChoice,
-             'spawn': SpawnSession, 'interrupt': InterruptTurn, 'barrier': QueueBarrier, 'notice':ControlNotice,'goal':GoalCommand,'calibrate':CalibrationCommand}
+             'spawn': SpawnSession, 'interrupt': InterruptTurn, 'barrier': QueueBarrier, 'notice':ControlNotice,'goal':GoalCommand,'calibrate':CalibrationCommand,'update':UpdateCommand}
     cls = types.get(operation)
     if cls is None:
         raise CortexError('unknown_control_operation', operation, category='command')

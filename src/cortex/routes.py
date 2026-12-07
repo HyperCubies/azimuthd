@@ -64,6 +64,7 @@ def validate_routes_payload(raw: Any) -> dict[str, Any]:
     for cid, entry in channels.items():
         if not isinstance(entry, dict) or not entry.get('workspace'):
             raise ValueError(f'slack channel {cid} missing workspace')
+        _validate_generation(entry)
         ch = dict(entry)
         if not ch.get('codex_home') and default_slack_home:
             ch['codex_home'] = default_slack_home
@@ -85,6 +86,9 @@ def validate_routes_payload(raw: Any) -> dict[str, Any]:
         mode = entry.get('session_mode') or ('per_request' if entry['scope'] == 'public' else 'persistent')
         if mode not in {'persistent', 'per_request'}:
             raise ValueError(f'qq group {gid} requires session_mode in persistent|per_request')
+        _validate_generation(entry)
+        if entry.get('workspace_generation') and (entry['scope'] != 'private' or mode != 'persistent'):
+            raise ValueError('QQ workspace_generation requires a private persistent route')
         if not entry.get('workspace'):
             raise ValueError(f'qq group {gid} missing workspace')
         norm_groups[str(gid)] = {**entry, 'group_id': str(gid), 'session_mode': mode}
@@ -99,6 +103,20 @@ def validate_routes_payload(raw: Any) -> dict[str, Any]:
         'slack': slack,
         'qq': qq,
     }
+
+
+def generation_key(key: str, route: dict | None) -> str:
+    generation = (route or {}).get('workspace_generation')
+    return f'{key}:g:{generation}' if generation else key
+
+
+def _validate_generation(entry):
+    if 'workspace_generation' in entry:
+        generation = entry['workspace_generation']
+        if type(generation) is not int or generation <= 0:
+            raise ValueError('workspace_generation must be a positive Unix second')
+        if not entry.get('codex_home'):
+            raise ValueError('workspace_generation requires an explicit codex_home')
 
 
 class RouteTable:

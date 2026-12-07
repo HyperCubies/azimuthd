@@ -543,7 +543,8 @@ class Store:
 
     def take_box(self, session_id):
         with self.tx():
-            if self.active_turn(session_id):
+            from .update.gate import admission_paused
+            if self.active_turn(session_id) or admission_paused(self.path):
                 return None
             pending = self.db.execute("SELECT * FROM inbox WHERE session_id=? AND state IN ('queued','preparing') AND turn_id IS NULL "
                                    'ORDER BY created,rowid', (session_id,)).fetchall()
@@ -970,7 +971,8 @@ class Store:
             return None
         with self.tx():
             row = self.db.execute(due, (now,)).fetchone()
-            if row is None:
+            from .update.gate import admission_paused
+            if row is None or admission_paused(self.path):
                 return None
             self.set_delivery(row[0], 'sending', attempts=True)
             return self.delivery(row[0])

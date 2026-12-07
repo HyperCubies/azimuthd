@@ -19,7 +19,7 @@ DOCTOR_FIELDS = {
     'preferred_harness', 'platforms', 'checks',
 }
 CHECKS = {
-    'python_version', 'config_file', 'config_permissions', 'routes_schema',
+    'update_status', 'python_version', 'config_file', 'config_permissions', 'routes_schema',
     'harness_executable', 'api_health', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file',
 }
 

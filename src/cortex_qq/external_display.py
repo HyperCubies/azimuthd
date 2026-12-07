@@ -37,6 +37,7 @@ def is_same_group_session(group_id: str, session_id: str | None) -> bool:
         return False
     return (
         sid == f'qq:{gid}'
+        or sid.startswith(f'qq:{gid}:g:')
         or sid.startswith(f'qq:{gid}:s:')
         or sid.startswith(f'qq:{gid}:req:')
         or sid.startswith(f'qq:obs:{gid}')

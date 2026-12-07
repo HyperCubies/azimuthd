@@ -19,3 +19,22 @@ dsh plugin --profile tui add dsh-plugin-azimuthd
 | `cortex_control` | 查看策略包、Dreaming 计划与状态、插件目录；使用有权的任务租约或服务凭据访问事件。 |
 
 进程内的可选 `enableTurnCritic` 默认关闭；它只在最终回复为空时请求补答，不做事实核查。不要在不可信的 DSH profile 中安装这个宿主管理插件；它不会在 Azimuthd 的公开或桥接环境中注册。设置、验证和卸载方法见[插件包中文说明](../packages/dsh-plugin-azimuthd/README.zh.md)。
+
+## 插件更新
+
+npm 插件可独立开启更新。在目标 profile 的 `cordis.patch.yml` 插件条目中加入：
+
+```yaml
+- id: azimuthd
+  config:
+    autoUpdate: true
+    autoUpdateScope: stable
+    autoUpdateIntervalHours: 24
+```
+
+只有无法推断安装目录时才需要指定 `autoUpdateProfile`。更新调用本机
+`dsh plugin`，用 `flock` 防止同 profile 并发修改，下次启动生效；跳过
+`desktop`、公开／半公开和托管任务会话。Python 更新也可联动对齐已安装插件。
+[快速开始](quickstart.zh.md#包更新)中的两个急停开关对两端都有效。
+`cortex_status` 或 `cortex_control` 的 `action: "update_status"` 只报告
+插件、Core 版本与漂移，不启动安装。

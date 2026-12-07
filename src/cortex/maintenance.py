@@ -86,7 +86,8 @@ def release_transport(store, delivery_id=None, *, sweep_assets=True):
 
 class Maintenance:
     def __init__(self,store,*,grace_seconds=3600,ephemeral_retention=None,batch_size=100,state_dir=None,
-                 notify_config_path=None,notify_state_path=None):
+                 notify_config_path=None,notify_state_path=None,update_scheduler=None):
+        self.update_scheduler = update_scheduler
         self.store=store;self.grace=grace_seconds;self.batch=batch_size;self.stop=asyncio.Event()
         self.ephemeral_grace=grace_seconds if ephemeral_retention is None else ephemeral_retention
         self.state_dir=Path(state_dir) if state_dir else Path(store.path).resolve().parent
@@ -385,6 +386,8 @@ class Maintenance:
                         await self.flush_preference_notifications()
                     except Exception:
                         pass
+            if self.update_scheduler is not None:
+                await asyncio.to_thread(self.update_scheduler.tick)
             first_cycle = False
             try:await asyncio.wait_for(self.stop.wait(),30)
             except TimeoutError:pass

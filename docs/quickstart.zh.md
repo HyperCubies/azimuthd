@@ -55,3 +55,51 @@ azimuthctl chat --config ./dsh-demo/config.json --harness dsh --once "Say hello"
 - **QQ / OneBot v11：**安装 `azimuthd[qq]`，按 [QQ 适配器指南](qq-adapter.zh.md) 配置桥接、监听和各群路由。
 
 按适配器要求配置凭据文件。Compose 可以把部分宿主环境变量传给容器，但仅设置变量不会完成适配器配置或启动其进程。
+
+## 包更新
+
+新建配置可用 `azimuthctl init --auto-update`；已有配置可执行
+`azimuthctl update --enable`，或在 `config.json` 顶层写
+`"auto_update": true`。缺省、`false` 和 `"notify"` 都默认只提醒，不自动装。
+要连提醒也关闭，设 `{"enabled": false, "notify": false}`。进阶示例：
+
+```json
+{
+  "auto_update": {
+    "enabled": true,
+    "scope": "minor",
+    "check_interval_hours": 6,
+    "restart_policy": "idle",
+    "sync_dsh_plugin": true
+  }
+}
+```
+
+`stable` 跟随全部新版正式版；`minor` 不跨大版本；`patch` 只跟同一小版本
+的修订。跳过预发布和 PyPI 已撤回的版本。自动检查周期 1–168 小时，默认 6 小时；
+doctor 提醒默认缓存 24 小时，注册表探测最长 2 秒。`azimuthctl update --status`
+只读状态，`--check` 刷新检查，`--dry-run` 预览，裸 `azimuthctl update` 请求
+立即安装。`--version <版本> --force` 重新尝试范围内已失败的版本。`--disable`
+关安装和提醒，`--notify` 恢复仅提醒。
+
+支持 `uv tool`、`pipx` 和可写虚拟环境；Git／editable、容器、系统托管 Python
+和只读环境不改包。升级等执行与发送空闲，在线备份 SQLite，并启动新进程验真。
+失败会尝试回滚并记录失败版本，后续不会自动重复试装。设 `restart_policy: "idle"`
+后，可识别的 systemd 服务或本地显式配置的动作可在验真后重启，前台进程请手动
+重启。重启动作在前台执行到交接完成，不要另起后台后提前返回。venv 会预先
+保全受影响包的旧版 wheel；镜像必须仍提供相应版本。
+
+镜像可设 `pypi_index_url`（环境变量 `AZIMUTHD_PYPI_URL` 优先）：填 PyPI 根
+地址或 `/simple` 地址，但要同时提供 `/pypi/azimuthd/json`；npm 填
+`npm_registry_url`（环境变量 `AZIMUTHD_NPM_REGISTRY_URL` 优先）的 origin。
+`restart_command`（参数数组）、`systemd_units`、`dsh_profiles` 和注册表地址
+仅在本地配置修改。`AZIMUTHD_NO_AUTO_UPDATE=1` 或 `CI=true` 停安装和重启；
+`AZIMUTHD_NO_UPDATE_CHECK=1` 停版本网络探测。
+
+Slack／QQ：`!update status` 看状态，`!update check` 即时检查。owner 可发
+`!update on`、`off`、`notify`、`every 6h`（或 `every 3d`）、
+`scope stable|minor|patch`、`restart idle|manual`、`dsh on|off` 或
+`now`；立即更新要等回执送达才启动。公开群不可查，半公开群不返回安装细节。
+QQ 同时识别 `/update` 和 `！update`。Slack 原生 `/update` 需采用配套 app
+manifest（已有 app 重授权 `commands` scope），结果发到发起频道。
+`azimuth-task update-status --json` 按当前任务租约只读。

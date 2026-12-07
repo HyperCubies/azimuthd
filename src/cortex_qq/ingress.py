@@ -142,6 +142,19 @@ class QQIngress:
         message_id = event.get('message_id') or event.get('id')
         if not group or message_id is None:
             raise CortexError('qq_input_identity_missing', category='input')
+        if not self.route:
+            from cortex.update.im_commands import parse, host_config
+            if (argument := parse(plain_text)) is not None:
+                from cortex.contracts import UpdateCommand
+                from .commands import _attach_control_reply_to
+                target = session.target if session else Target('qq', str(group))
+                result = await self.core.submit(UpdateCommand(
+                    target=target, session_id=session.session_id if session else None, argument=argument,
+                    config_path=host_config(self.store, getattr(self, 'update_config_path', None))),
+                    context=IngressContext(source_key=f'qq:{group}:{message_id}',
+                        actor=str(event.get('sender_id') or ''), presenter='cortex_qq.commands:present'))
+                _attach_control_reply_to(self.store, result.session_id, result.item_id, str(message_id))
+                return result.item_id
         if self.route and session is None:
             gid = str(self.route['group_id'])
             mid = str(message_id)
@@ -181,8 +194,10 @@ class QQIngress:
                         # inline reply/media enrichment below can await.
                         session = self.session(source_key, source_context=src_ctx,persist=False)
                 else:
+                    from .bindings import qq_session_key
+                    root_sid = qq_session_key(gid, self.route)
                     try:
-                        self.store.session('qq:' + gid)
+                        self.store.session(root_sid)
                     except KeyError:
                         self.session('route-check')
                     binding = self.config.bindings.get(gid) if self.config is not None else None
@@ -195,7 +210,7 @@ class QQIngress:
                         from .bindings import refresh_private_session
                         session = refresh_private_session(
                             self.store,
-                            'qq:' + gid,
+                            root_sid,
                             self.route,
                             self.config,
                             self.root,
@@ -528,6 +543,7 @@ async def run(config,store,stop):
     from cortex_qq.media import MediaAdapter
     media=MediaAdapter.from_config(cfg,artifact_dir=config['state_dir']+'/inbound-media')
     ingress=QQIngress(store,StoredBindings(store),prepare_media=media.prepare,prepare_immediately=False,bot_user_id=cfg.get('bot_user_id') or cfg.get('bot_qq_id'),gateway=gateway)
+    ingress.update_config_path = config.get('_config_path')
     def report(error):store.incident('qq-intake',{'code':type(error).__name__,'detail':str(error)})
     receivers=[QQReliableIntake(gateway,ingress,consumer_id=b['consumer_id'],group_id=b['group_id'],channel=b['channel'],
                                modes=b.get('modes',['all']),actors=b.get('actors',[]),admin_ids=b.get('admin_ids',[]),on_error=report,

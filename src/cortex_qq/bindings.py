@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from cortex.routes import generation_key
 from cortex.paths import resolve_codex_executable
 from cortex.contracts import Session, Target
 from cortex.model_selection import apply_choice, baseline, default_choice, dialogue_choice
@@ -38,6 +39,11 @@ def _sync_policy(cfg, route):
 def resolved_route(routes, gid, route=None):
     route = route if route is not None else routes.qq_group(gid)
     return {**route, **routes.session_policy('qq', gid)} if route else None
+
+
+def qq_session_key(group_id, route, thread=None):
+    base = f'qq:{group_id}' if thread is None else f'qq:{group_id}:s:{thread}'
+    return generation_key(base, route)
 
 
 def normalize_qq_thread_id(group_id: str, thread_id: str | None) -> str | None:
@@ -212,7 +218,7 @@ def _build_persistent_qq_base(
 ) -> tuple[Session, Session | None]:
     defaults = defaults or {}
     gid = str(route['group_id'])
-    sid = sid or ('qq:' + gid)
+    sid = sid or qq_session_key(gid, route)
     target = target or Target('qq', gid)
     try:
         existing = store.session(sid)
@@ -220,9 +226,10 @@ def _build_persistent_qq_base(
         existing = None
     if existing and Path(existing.workspace).resolve() != Path(route['workspace']).resolve():
         raise ValueError('QQ route would move an existing workspace binding: ' + sid)
+    generation = route.get('workspace_generation')
     primary_agent = str(route.get('agent') or 'codex')
     agent = existing.harness if existing else primary_agent
-    native = existing.native_session_id if existing else (None if is_subthread else route.get('initial_native_session_id'))
+    native = existing.native_session_id if existing else (None if is_subthread or generation else route.get('initial_native_session_id'))
     codex_cfg = dict(route.get('codex') or {})
     agy_cfg = dict(route.get('agy') or {})
     env, home = binding_environment(
@@ -234,6 +241,7 @@ def _build_persistent_qq_base(
     initial_model = selected.get('model') or (default_agy_model(defaults, route) if agent == 'agy' else None)
     cfg: dict[str, Any] = {
         **(existing.config if existing else {}),
+        **({'workspace_generation': generation} if generation else {}),
         'codex_home': home,
         'environment': env,
         'model': existing.config.get('model', initial_model) if existing else initial_model,
@@ -329,6 +337,21 @@ def build_persistent_qq_session(store, route: dict[str, Any], defaults: dict[str
     return session
 
 
+def _sync_update_owners(cfg, route, root):
+    # Sender admission can include ordinary members. Don't treat it as an
+    # owner list, and never use a Slack owner ID as a QQ identity.
+    if not isinstance(root, dict):
+        return
+    configured = route.get('owner_user_ids', root.get('owner_user_ids')) or ()
+    if isinstance(configured, (str, int)):
+        configured = (configured,)
+    single = route.get('qq_owner_user_id') or root.get('qq_owner_user_id') or route.get(
+        'owner_user_id', root.get('owner_user_id'))
+    ids = sorted({str(v) for v in (*configured, single) if str(v).isdigit()})
+    cfg['owner_user_ids'] = ids
+    cfg.pop('owner_user_id', None)
+
+
 def _enrich_qq_session_config(
     core,
     base: Session,
@@ -372,6 +395,7 @@ def _enrich_qq_session_config(
         public_owner_model_switch=binding.public_owner_model_switch,
         transfer_limit_bytes=config.public_task_transfer_limit_bytes if binding.is_public else None,
     )
+    _sync_update_owners(cfg, route, root)
     _sync_policy(cfg, route)
     cfg.setdefault('context_provider', 'cortex_qq.context:sections')
     cfg.setdefault('context_consumer', 'cortex_qq.context:consumed')
@@ -572,7 +596,16 @@ def build_subthread_session(
     tid = normalize_qq_thread_id(gid, thread_id)
     if not tid:
         raise ValueError('QQ subthread requires a non-empty thread_id')
-    sid = f'qq:{gid}:s:{tid}'
+    sid = qq_session_key(gid, route, tid)
+    if route.get('workspace_generation'):
+        parent_sid = qq_session_key(gid, route)
+        try:
+            core.session(parent_sid)
+        except KeyError:
+            if config is not None:
+                build_session(core, route, config, root or {})
+            else:
+                build_persistent_qq_session(core, route, root or {})
     target = Target('qq', gid, tid)
     root_cfg = root or {}
     converted = session_route(route, config) if config is not None else route
@@ -603,6 +636,8 @@ def build_subthread_session(
         cfg.setdefault('control_presenter', 'cortex_qq.commands:present')
         _apply_qq_subthread_metadata(cfg, gid, tid, title=title)
 
+    if route.get('workspace_generation'):
+        cfg['parent_session_id'] = parent_sid
     if existing is None:
         from cortex.execution_scope import WORK_STATE
         for field in WORK_STATE:
@@ -672,10 +707,17 @@ def refresh_private_session(
         return core.session(session_id)
     gid = str(route['group_id'])
     prefix = f'qq:{gid}:s:'
-    if session_id.startswith(prefix):
-        tid = session_id.removeprefix(prefix)
+    generation = route.get('workspace_generation')
+    suffix = f':g:{generation}' if generation else ''
+    if generation and not session_id.endswith(suffix):
+        return core.session(session_id)
+    logical_id = session_id.removesuffix(suffix) if suffix else session_id
+    if not generation and ':g:' in logical_id:
+        return core.session(session_id)
+    if logical_id.startswith(prefix):
+        tid = logical_id.removeprefix(prefix)
         return build_subthread_session(core, route, config, root, tid, title=title)
-    if session_id == f'qq:{gid}':
+    if logical_id == f'qq:{gid}':
         if config is not None:
             return build_session(core, route, config, root or {})
         return build_persistent_qq_session(core, route, root or {})
@@ -761,7 +803,7 @@ class QQBindings:
                     return build_session(self.core, route, cfg_obj, self.root)
                 return build_persistent_qq_session(self.core, route, self.routes.defaults)
             norm_target = Target('qq', target.channel, norm_tid)
-            for existing in self.core.route_sessions():
+            for existing in (() if route.get('workspace_generation') else self.core.route_sessions()):
                 if existing.target == norm_target and not existing.session_id.startswith(f'qq:{target.channel}:s:'):
                     return existing
             return build_subthread_session(self.core, route, cfg_obj, self.root, norm_tid)
@@ -801,7 +843,7 @@ class QQBindings:
     def catalog(self, query=''):
         from dataclasses import asdict
         return [
-            {'session_id': 'qq:' + gid, 'target': asdict(Target('qq', gid))}
+            {'session_id': qq_session_key(gid, row), 'target': asdict(Target('qq', gid))}
             for gid, row in self.routes.qq_groups(scope='private').items()
             if query in gid + str(row.get('controller_id', '')) + str(row.get('name', ''))
         ]
@@ -810,6 +852,14 @@ class QQBindings:
         if not sid.startswith('qq:'):
             return None
         rest = sid.removeprefix('qq:')
+        route = self.routes.qq_group(rest.split(':', 1)[0])
+        if ':g:' in rest or (route or {}).get('workspace_generation'):
+            try:
+                return self.core.session(sid)
+            except KeyError:
+                if sid == qq_session_key(rest.split(':', 1)[0], route):
+                    return self.resolve(Target('qq', rest.split(':', 1)[0]))
+                return None
         if ':s:' in rest:
             gid, tid = rest.split(':s:', 1)
             if gid and tid:

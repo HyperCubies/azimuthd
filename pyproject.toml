@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "azimuthd"
-version = "0.2.1"
+version = "0.2.2"
 description = "Azimuthd: one multi-IM, multi-harness agent execution and delivery system"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -26,6 +26,7 @@ dependencies = [
   "PyYAML>=6,<7",
   "uvicorn>=0.30,<1",
   "jsonschema>=4.23,<5",
+  "packaging>=24,<27",
 ]
 
 [project.urls]

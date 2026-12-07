@@ -457,7 +457,7 @@ def string_base64(value):
     return value
 
 
-def create_app(settings: Settings):
+def create_app(settings: Settings, *, update_config_path=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.inbox = await asyncio.to_thread(Inbox, settings.data_dir)
@@ -479,11 +479,15 @@ def create_app(settings: Settings):
             app.state.source = Source(settings, internal, app.state.onebot)
             stop = asyncio.Event()
             source_task = asyncio.create_task(app.state.source.run(stop), name="local-onebot-source")
+            update_task = None
+            if update_config_path is not None:
+                from cortex.update.scheduler import AutoUpdateScheduler
+                update_task = asyncio.create_task(AutoUpdateScheduler(update_config_path, gateway=True).run(stop))
             try:
                 yield
             finally:
                 stop.set()
-                await source_task
+                await asyncio.gather(source_task, *([update_task] if update_task else []))
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     # Image resolver callers accept a URL only. Use a short-lived, per-media
@@ -755,7 +759,7 @@ def main(argv=None):
         parser.error(f"cannot load QQ Gateway configuration: {exc}")
     if not loopback(settings.host):
         log.warning("QQ Gateway is listening outside loopback; restrict network access and use TLS termination")
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, access_log=False, proxy_headers=False)
+    uvicorn.run(create_app(settings, update_config_path=args.config.absolute()), host=settings.host, port=settings.port, access_log=False, proxy_headers=False)
 
 
 if __name__ == "__main__":

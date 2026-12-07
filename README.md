@@ -85,3 +85,16 @@ credential boundaries.
 Apache-2.0. See [LICENSE](LICENSE).
 
 Managed IM supports DSH, OpenAI Codex, AGY and Claude Code. See [custom endpoints](docs/custom-providers.md) and [voice transcription](docs/voice.md).
+
+### Package updates
+
+Automatic installation is off by default. `azimuthctl doctor` can report a
+new stable release from a 24-hour read-only cache. Opt in with
+`"auto_update": true` in `config.json`, or run
+`azimuthctl update --enable`. Preview with `azimuthctl update --dry-run`;
+from Slack or QQ, use `!update status` and (owner only) `!update every 6h`.
+Git/editable installs, containers, system-managed Python and read-only
+environments are not modified. Set `AZIMUTHD_NO_AUTO_UPDATE=1` to stop installs
+or `AZIMUTHD_NO_UPDATE_CHECK=1` to stop registry checks. See the
+[quickstart](docs/quickstart.md#package-updates) and
+[DSH plugin settings](docs/dsh-plugin.md#plugin-updates).

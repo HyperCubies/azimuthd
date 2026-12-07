@@ -20,6 +20,7 @@ SERVICES = {
 
 def load_config(path):
     config = json.loads(Path(path).read_text())
+    config['_config_path'] = str(Path(path).absolute())
     checkout = Checkout(config['checkout'], config['state_dir'])
     with checkout.locked():
         image = GenerationImage.capture(checkout).install()

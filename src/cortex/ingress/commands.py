@@ -4,7 +4,7 @@ from dataclasses import asdict, replace
 import json
 
 from ..contracts import (CortexError, Target, ControlResult, CatalogQuery, ModelCommand,
-                         SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand)
+                         SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand,UpdateCommand)
 from ..model_selection import (CLAUDE_MODEL_NAME, dialogue_choice, DSH_MODELS, SUPPORTED_HARNESSES, _match_dsh_model, baseline,
                                default_choice, default_harness_choice, dsh_catalog,
                                is_direct_claude_choice, is_direct_dsh_choice, apply_choice, read_catalog, resolve_spawn_choice,
@@ -44,6 +44,9 @@ class ControlExecutor:
             raise CortexError('workspace_binding_mismatch', category='routing')
         if isinstance(request, ControlNotice):
             return ControlResult(True,'adapter_reply',{'text':request.text})
+        if isinstance(request, UpdateCommand):
+            from ..update.im_commands import control
+            return await control(self.store, session, request, self.context)
         if isinstance(request, CalibrationCommand):
             from ..calibration.slack_flow import control
             return await control(self.store, session, request, self.context)

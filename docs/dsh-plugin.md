@@ -29,3 +29,25 @@ follow-up on an empty final response, not a fact check. Keep this host managemen
 plugin out of untrusted DSH profiles; it does not register in Azimuthd public or
 bridge contexts. See the [package README](../packages/dsh-plugin-azimuthd/README.md)
 for settings, verification and uninstall.
+
+## Plugin updates
+
+The npm plugin is independently opt-in. In the chosen profile's
+`cordis.patch.yml`, add to its plugin entry:
+
+```yaml
+- id: azimuthd
+  config:
+    autoUpdate: true
+    autoUpdateScope: stable
+    autoUpdateIntervalHours: 24
+```
+
+Use `autoUpdateProfile` only if the installed profile cannot be inferred.
+The updater never modifies `desktop`, public/semi-public or managed task
+sessions. It uses the local `dsh plugin` manager and an advisory `flock`;
+changes take effect on next launch. The Python updater can also align an
+installed profile with the Python release. Both respect the installation and
+network kill switches described in the [quickstart](quickstart.md#package-updates).
+`cortex_status` and `cortex_control` with `action: "update_status"` report
+plugin/Core versions and drift without initiating installation.

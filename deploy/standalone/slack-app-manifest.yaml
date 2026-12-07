@@ -3,6 +3,10 @@ display_information:
   description: Shared Cortex AI engineering assistant (DSH + Codex + AGY)
   background_color: "#1e293b"
 features:
+  slash_commands:
+    - command: /update
+      description: Inspect Azimuthd updates and configure its update cadence
+      usage_hint: "status | check | every 6h"
   app_home:
     home_tab_enabled: false
     messages_tab_enabled: true
@@ -22,6 +26,7 @@ oauth_config:
       - channels:read
       - channels:write.invites
       - chat:write
+      - commands
       - files:read
       - files:write
       - groups:history

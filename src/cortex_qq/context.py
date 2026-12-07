@@ -1636,6 +1636,30 @@ def _sanitize_qq_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _snapshot_after_generation(snapshot, generation, database, channel):
+    if not generation:
+        return snapshot
+    from cortex.workspace_history import admitted_message_ids
+    reply = snapshot.get('reply') or {}
+    messages = [entry for field in ('recent', 'after_current') for entry in snapshot.get(field) or ()]
+    messages.append(snapshot.get('current'))
+    if isinstance(reply, dict):
+        messages.append(reply.get('message'))
+    allowed = admitted_message_ids(database, 'qq', channel, generation,
+                                   (entry.get('message_id') for entry in messages if isinstance(entry, dict)))
+    def current(entry):
+        return isinstance(entry, dict) and str(entry.get('message_id', '')) in allowed
+    snapshot = dict(snapshot)
+    for field in ('recent', 'after_current'):
+        if isinstance(snapshot.get(field), list):
+            snapshot[field] = [entry for entry in snapshot[field] if current(entry)]
+    if isinstance(snapshot.get('reply'), dict) and not current(snapshot['reply'].get('message')):
+        snapshot.pop('reply')
+    if not current(snapshot.get('current')):
+        snapshot.pop('current', None)
+    return snapshot
+
+
 async def _qq_dynamic_pieces_with_snapshot(session) -> tuple[list[str | ContextSection], dict[str, Any] | None]:
     from cortex_qq.protocol.identities import signed_message_id
 
@@ -1659,7 +1683,8 @@ async def _qq_dynamic_pieces_with_snapshot(session) -> tuple[list[str | ContextS
     sanitized_snapshot: dict[str, Any] | None = None
     member_labels: dict[str, str] = {}
     if isinstance(snapshot, dict):
-        sanitized_snapshot = _sanitize_qq_snapshot(snapshot)
+        sanitized_snapshot = _sanitize_qq_snapshot(_snapshot_after_generation(snapshot, cfg.get('workspace_generation'),
+                                                                          cfg.get('core_db'), session.target.channel))
         from cortex_qq.protocol.profile_store import enabled as profiles_enabled
 
         if cfg.get('member_context_enabled') or profiles_enabled(workspace):
@@ -1844,6 +1869,7 @@ async def sections(session, *, box=None, generation=None):
         and not old_thread
         and session.native_session_id is None
         and rendered_snapshot is None
+        and not cfg.get('workspace_generation')
     ):
         fallback_section = await _fallback_private_history_section(cfg, session.target.channel)
         if fallback_section is not None:

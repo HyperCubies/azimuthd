@@ -11,7 +11,9 @@ from ..service import media_reader_from, providers_from_config
 def main():
     import uvicorn
 
-    cfg = _read(config_path())
+    path = config_path()
+    cfg = _read(path)
+    cfg['_config_path'] = str(path)
     with closing(open_store(cfg)) as store:
         bindings = session_bindings(cfg, store)
         try:
