@@ -381,8 +381,11 @@ class ControllerConfig(FrozenConfigModel):
             # This host deliberately shares one Python environment across IMs
             # and public/private sessions. Sharing dependencies does not make
             # that environment a public writable root (see native_roots.py).
-            if (binding.env_path.resolve() != SHARED_PYTHON_ENV.resolve()
-                    and not strict_descendant(binding.env_path, binding.workspace)):
+            uses_shared_env = (
+                SHARED_PYTHON_ENV is not None
+                and binding.env_path.resolve() == SHARED_PYTHON_ENV.resolve()
+            )
+            if not uses_shared_env and not strict_descendant(binding.env_path, binding.workspace):
                 raise ValueError(
                     f"binding {binding.group_id}: public env_path must be inside its workspace "
                     "or use the shared Python environment"

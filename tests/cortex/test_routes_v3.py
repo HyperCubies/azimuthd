@@ -113,6 +113,7 @@ def test_im_switch_native_safety_and_role_hot_upgrade(tmp_path):
 
 
 def test_cli_init_routes_models_qq_and_doctor(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr("cortex_qq.configs.runtime.SHARED_PYTHON_ENV", None)
     data = tmp_path/'instance'
     main(['init','--data-dir',str(data),'--platform','qq','--harness','codex',
           '--model','model-a','--effort','medium','--no-bundled'])
