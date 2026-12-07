@@ -6,11 +6,17 @@ from contextlib import contextmanager
 import fcntl
 import json
 from pathlib import Path
+from cortex.model_roles import pack_session
 from dataclasses import asdict,replace
+import time
 from ..store import dumps
 
-from ..contracts import CortexError, Part, Target, part_media_paths
+from ..contracts import CortexError, Part, ReadbackPending, Target, part_media_paths
 from ..rendering import is_markdown_image_part
+
+# Several backoff cycles for eventual consistency, below the 900s production
+# backlog alarm. This is not a TTL on queued work or known-safe write retries.
+UNCERTAIN_RETRY_WINDOW = 300
 
 
 def _slack_work_thread_parts(parts):
@@ -123,7 +129,7 @@ class Delivery:
             existing_row = self.store.db.execute('SELECT data FROM sessions WHERE session_id=?', (fresh.session_id,)).fetchone()
             if existing_row is None:
                 self.store.db.execute('INSERT INTO sessions VALUES(?,?,?)',
-                                      (fresh.session_id,dumps(asdict(fresh)),fresh.config.get('input_mode','steer')))
+                                      (fresh.session_id,dumps(pack_session(asdict(fresh))),fresh.config.get('input_mode','steer')))
             elif extra_cfg:
                 saved_data = json.loads(existing_row['data'])
                 saved_cfg = dict(saved_data.get('config') or {})
@@ -293,6 +299,12 @@ class Delivery:
                 raw=json.loads(saved['transport_payload']) if saved.get('transport_payload') else delivery['parts'][i]
                 part = Part(**raw)
                 ordinal=i
+                writing=False
+                previous = delivery.get('error') or {}
+                previous = previous if previous.get('ordinal') == ordinal else {}
+                deadline = previous.get('uncertain_deadline')
+                if deadline is not None and deadline <= time.time():
+                    raise CortexError('delivery_reconciliation_expired', category='delivery', uncertain=True)
                 key = f'{delivery_id}:{i}'
                 receipt = saved['receipt']
                 fork_root = i == 0 and isinstance(request, dict) and request.get('slack_native_fork')
@@ -311,10 +323,16 @@ class Delivery:
                 confirmed = None
                 if saved['receipt'] or delivery['attempts'] > 1:
                     operation='inspect'
-                    confirmed = await provider.inspect(target, part, key, receipt)
+                    if deadline is None:
+                        confirmed = await provider.inspect(target, part, key, receipt)
+                    else:
+                        async with asyncio.timeout(max(0, deadline - time.time())):
+                            confirmed = await provider.inspect(target, part, key, receipt)
                 if not confirmed:
+                    if previous.get('readback_only'):
+                        raise ReadbackPending(previous['readback_only'])
                     if fork_root and receipt.get('stage') == 'message' and not receipt.get('fork_post_rejected'):
-                        raise CortexError('fork_root_awaiting_readback', category='delivery', retryable=True, uncertain=True)
+                        raise ReadbackPending('fork_root_awaiting_readback')
                     if part.kind != 'diff':
                         for media_path in part_media_paths(part):
                             if not Path(media_path).is_file():
@@ -330,8 +348,7 @@ class Delivery:
                     operation='inspect'
                     confirmed = receipt if receipt.get('confirmed') is True else await provider.inspect(target, part, key, receipt)
                 if not confirmed:
-                    raise CortexError('delivery_not_confirmed', 'Platform result has not been confirmed',
-                                      category='delivery', retryable=True, uncertain=True)
+                    raise ReadbackPending('delivery_not_confirmed', 'Platform result has not been confirmed')
                 self.store.checkpoint(delivery_id, i, confirmed, delivered=True)
                 if new_thread and i==0:
                     delivery=self._bind_conversation(delivery,provider.conversation_target(target,confirmed))
@@ -372,7 +389,8 @@ class Delivery:
             # Error notices confirm only notification delivery. The incident
             # bridge reconciles the failed task's own business result separately.
         except asyncio.CancelledError:
-            self.store.set_delivery(delivery_id, 'delivery_unknown', error={'code': 'delivery_owner_stopped'})
+            self.store.set_delivery(delivery_id, 'delivery_unknown',
+                                    error=delivery.get('error') or {'code': 'delivery_owner_stopped'})
             raise
         except Exception as exc:
             if planned and not plan_committed and session:
@@ -390,11 +408,38 @@ class Delivery:
             error={**error, 'attempt':delivery['attempts'], 'ordinal':ordinal,
                    'operation':operation, **failure_diagnostics(exc)}
             if not error.get('detail'):
-                error['detail']=' -> '.join(error['exception_chain'])
+                error['detail']=str(exc) or ' -> '.join(error['exception_chain'])
+            previous = delivery.get('error') or {}
+            if ordinal is None:
+                # A pre-part transport failure must not erase recovery state.
+                ordinal = previous.get('ordinal')
+                error['ordinal'] = ordinal
+            if previous.get('ordinal') != ordinal:
+                previous = {}
+            first_failure = previous.get('first_failure') or {
+                k: v for k, v in (previous or error).items()
+                if k not in {'uncertain_deadline', 'readback_only'}
+            }
+            error['first_failure'] = first_failure
+            readback_only = previous.get('readback_only') or (exc.code if isinstance(exc, ReadbackPending) else None)
+            if readback_only:
+                error['readback_only'] = readback_only
+            deadline = previous.get('uncertain_deadline')
+            if uncertain or deadline is not None:
+                now = time.time()
+                deadline = deadline if deadline is not None else now + UNCERTAIN_RETRY_WINDOW
+                uncertain = error['uncertain'] = True
+                error['uncertain_deadline'] = deadline
+                if now >= deadline:
+                    retryable = error['retryable'] = False
+                    error['code'] = 'delivery_reconciliation_expired'
+                    error['detail'] = 'Could not confirm the platform outcome within the reconciliation window'
             exhausted = self.max_attempts is not None and delivery['attempts'] >= self.max_attempts
             state = ('delivery_failed' if not retryable or exhausted else
                      'delivery_unknown' if uncertain else 'retrying')
             delay = max(retry_after, min(60, 2 ** min(delivery['attempts'], 6)))
+            if deadline is not None:
+                delay = min(delay, max(0, deadline - time.time()))
             self.store.set_delivery(delivery_id, state, error=error, delay=delay)
             self.store.incident('delivery:'+delivery_id,error)
             if state == 'delivery_failed':

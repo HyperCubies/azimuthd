@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-import tempfile
+from .fast_role import FastUnavailable, call as call_fast_structured, configured as configured_fast
 from typing import Any
 
 import httpx
@@ -197,11 +197,20 @@ def _verified_group_session(store, group_id: str, session_id: str | None) -> Ses
         session = store.session(str(session_id))
     except KeyError:
         return None
-    if _is_observation_or_internal(session.session_id, session):
+    if session.config.get('calibration_control_only') or _is_observation_or_internal(session.session_id, session):
         return None
     if session.target.platform != 'qq' or str(session.target.channel) != str(group_id):
         return None
     return session
+
+
+def _matches_request_domain(session, route):
+    if not session or not (route or {}).get('_schema_v3'):
+        return bool(session)
+    cfg = session.config
+    return (bool(cfg.get('public')) == (route['access'] == 'public')
+            and bool(cfg.get('semi_public')) == (route['access'] == 'semi_public')
+            and Path(session.workspace).resolve() == Path(route['workspace']).resolve())
 
 
 def _receipt_matches_message_id(receipt: dict[str, Any], target_mid: str, raw_mid: str) -> bool:
@@ -686,49 +695,6 @@ def _turn_result_snippet(raw_result: str | None) -> str:
     return _parts_items_snippet(parsed.get('parts'))
 
 
-async def call_fast_structured(
-    *,
-    prompt: str,
-    system_prompt: str,
-    schema: dict[str, Any],
-    timeout: float = DEFAULT_QQ_ROUTER_TIMEOUT_SECONDS,
-    state_path: Path | str | None = None,
-    env: dict[str, str] | None = None,
-    provider_order: tuple[str, ...] = ('deepseek_http', 'agy', 'dsh'),
-    work_root: Path | None = None,
-) -> dict[str, Any]:
-    """Run stateless fast structured classification with automatic AGY -> DSH failover."""
-    from cortex_harness.availability import run_structured_with_failover
-
-    # Authentication is shared; classifier conversations and prompt parts are
-    # temporary. Reuse distillation's isolated-home pattern, on the data disk.
-    parent = Path(work_root) if work_root is not None else (
-        Path(state_path).parent / 'qq-router-work' if state_path else Path.cwd() / 'data-workspace')
-    if state_path and work_root is None:
-        parent.mkdir(parents=True, exist_ok=True)
-    if not parent.is_dir():
-        raise FileNotFoundError(f'QQ router work root unavailable: {parent}')
-    original_env = dict(os.environ if env is None else env)
-    source_home = Path(original_env.get('HOME') or Path.home())
-    from cortex_harness.storage_autonomy import link_ephemeral_agy_home
-
-    with tempfile.TemporaryDirectory(prefix='qq-router-', dir=parent) as raw_work:
-        work = Path(raw_work)
-        home = link_ephemeral_agy_home(work / 'home', source_home)
-        isolated = {k: v for k, v in original_env.items()
-                    if not k.startswith(('CORTEX_TASK', 'STATION_', 'QQ_AGENT_'))}
-        isolated.update(HOME=str(home), TMPDIR=str(work))
-        parsed, _provider, _model = await run_structured_with_failover(
-            prompt=prompt, system_prompt=system_prompt, schema=schema, role='fast',
-            provider_order=provider_order, timeout=float(timeout),
-            state_path=Path(state_path) if state_path else None,
-            env=isolated, dsh_home=str(work / 'dsh-home'), cwd=str(work), temp_root=work,
-        )
-    if not isinstance(parsed, dict):
-        raise ValueError('fast router returned non-object response')
-    return parsed
-
-
 def _deterministic_public_followup_fallback(
     text: str,
     elapsed_seconds: float,
@@ -754,6 +720,8 @@ async def classify_public_inflight_followup(
     env: dict[str, str] | None = None,
     router_fn=None,
     context_info: dict[str, Any] | None = None,
+    route=None,
+    root=None,
 ) -> tuple[str, str]:
     """Classify whether an unquoted public message from the same actor steers their in-flight turn."""
     assistant_summary = _truncate_snippet(last_assistant_snippet or '', 280)
@@ -796,6 +764,7 @@ async def classify_public_inflight_followup(
             timeout=timeout,
             state_path=state_path,
             env=env,
+            role=configured_fast(route, root), route=route, root=root,
         )
         decision = parsed.get('decision')
         if decision in ('steer', 'new_request'):
@@ -1210,7 +1179,7 @@ def list_public_actor_candidates(
     for row in rows:
         sid = str(row['session_id'])
         session = _verified_group_session(store, gid, sid)
-        if session is None or session.config.get('compacted'):
+        if not _matches_request_domain(session, route) or session.config.get('compacted'):
             continue
         if _session_user_actors(store, sid) != {actor}:
             continue
@@ -1414,7 +1383,7 @@ async def route_public_message(
         )
         if quoted_sid and quoted_sid.startswith(f'qq:{gid}:req:'):
             quoted_session = _verified_group_session(store, gid, quoted_sid)
-            if quoted_session is not None and not quoted_session.config.get('compacted'):
+            if _matches_request_domain(quoted_session, route) and not quoted_session.config.get('compacted'):
                 # Governance boundary: non-owner cannot inherit G-eligible owner session.
                 if session_had_g_eligible_owner(store, quoted_sid) and not is_g_eligible(sender_id, metadata):
                     return None, None, {'reason': 'g_eligible_isolation_new_request', 'quoted_session_id': quoted_sid}
@@ -1467,7 +1436,7 @@ async def route_public_message(
 
     async def _classify_single_inflight(inflight_sid: str, last_created: float) -> tuple[Session | None, str | None, dict[str, Any]]:
         inflight_session = _verified_group_session(store, gid, inflight_sid)
-        if inflight_session is None or inflight_session.config.get('compacted'):
+        if not _matches_request_domain(inflight_session, route) or inflight_session.config.get('compacted'):
             return None, None, {'reason': 'new_request'}
         if session_had_g_eligible_owner(store, inflight_sid) and not is_g_eligible(sender_id, metadata):
             return None, None, {'reason': 'g_eligible_isolation_new_request'}
@@ -1503,6 +1472,7 @@ async def route_public_message(
         decision, cls_reason = await classify_public_inflight_followup(
             prior_messages=prior_msgs,
             new_text=text,
+            route=route, root=root,
             elapsed_seconds=max(0.0, current_now - last_created),
             last_assistant_snippet=assistant_snip,
             inflight_elapsed_seconds=turn_elapsed,
@@ -1597,7 +1567,7 @@ async def route_public_message(
             'short_burst_seconds': short_burst_seconds,
         }
 
-    # Same-actor multi-candidate fast structured router (deepseek_http -> agy -> dsh).
+    # Same-actor multi-candidate router uses only the configured fast role.
     candidate_map = {c['session_id']: c for c in candidates}
     prompt_candidates = [
         {k: v for k, v in c.items() if k != 'last_activity_ts'}
@@ -1657,6 +1627,7 @@ async def route_public_message(
                 schema=PUBLIC_ROUTER_SCHEMA,
                 timeout=router_timeout,
                 state_path=_router_state_path(root),
+                role=configured_fast(route, root), route=route, root=root,
             )
 
         if not isinstance(parsed, dict):
@@ -1677,7 +1648,8 @@ async def route_public_message(
             }
         raise ValueError(f'invalid public router decision: action={action!r} session_id={chosen_sid!r}')
     except Exception as exc:
-        log.warning('Public multi-candidate router fell back deterministically (group=%s): %s', gid, exc)
+        if not isinstance(exc, FastUnavailable):
+            log.debug('Public multi-candidate router fell back deterministically: %s', type(exc).__name__)
         fb_action, fb_sid, fb_reason = _deterministic_public_router_fallback(
             candidates,
             text,
@@ -2027,6 +1999,7 @@ async def route_private_message(
                 schema=PRIVATE_ROUTER_SCHEMA,
                 timeout=router_timeout,
                 state_path=_router_state_path(root),
+                role=configured_fast(route, root), route=route, root=root,
             )
 
         if not isinstance(parsed, dict):
@@ -2061,7 +2034,8 @@ async def route_private_message(
             }
         raise ValueError(f'invalid router decision: action={action!r} session_id={chosen_sid!r}')
     except Exception as exc:
-        log.warning('Private subthread router fell back deterministically (group=%s): %s', gid, exc)
+        if not isinstance(exc, FastUnavailable):
+            log.debug('Private subthread router fell back deterministically: %s', type(exc).__name__)
         fb_action, fb_sid, fb_reason = _deterministic_private_fallback(
             candidates, sender_id, reuse_seconds=reuse_seconds
         )

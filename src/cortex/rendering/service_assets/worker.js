@@ -4,15 +4,16 @@
 
 const fs = require("fs");
 const path = require("path");
+const { fontStyles, monoFamily, markEmojiSequences } = require("./fonts.js");
 const readline = require("readline");
 const { createRequire } = require("module");
 
 const chromiumPath = process.env.RENDER_CHROMIUM;
 const playwrightEntrypoint = process.env.RENDER_PLAYWRIGHT_ENTRYPOINT;
-if (!chromiumPath || !playwrightEntrypoint) throw new Error("renderer runtime paths are required");
-const runtimeRequire = createRequire(fs.realpathSync(path.resolve(playwrightEntrypoint)));
+if (!chromiumPath) throw new Error("renderer runtime paths are required");
+const runtimeRequire = playwrightEntrypoint ? createRequire(fs.realpathSync(path.resolve(playwrightEntrypoint))) : require;
 const { chromium } = runtimeRequire("playwright-core");
-const { renderDailyReport } = require("./daily_report.js");
+const { renderDailyReport, capturePages } = require("./daily_report.js");
 
 const LAYOUTS = {
   1: {
@@ -90,10 +91,10 @@ function itemHtml(item) {
 function buildHtml(trace, layout) {
   const items = trace.items.map(itemHtml).join("");
   return `<!doctype html><html><head><meta charset="utf-8"><style>
-    @font-face { font-family: TermMono; src: url('file:///usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc'); }
+    ${fontStyles()}
     * { box-sizing: border-box; }
     html, body { margin: 0; background: #0b0f14; color: #d7e0e8; }
-    body { font-family: TermMono, "Noto Sans Mono CJK SC", "DejaVu Sans Mono", monospace; }
+    body { font-family: ${monoFamily}; }
     .page { background: #10161d; overflow: hidden; border: 1px solid #26313d; }
     .page + .page { margin-top: 24px; }
     .page-head { display: flex; align-items: baseline; justify-content: space-between; border-bottom: 1px solid #2a3541; }
@@ -200,7 +201,7 @@ async function launch() {
   browser = await chromium.launch({
     headless: true,
     executablePath: chromiumPath,
-    args: ["--no-sandbox", "--allow-file-access-from-files", "--disable-dev-shm-usage"],
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
   });
   generation += 1;
   browser.on("disconnected", () => {
@@ -210,13 +211,17 @@ async function launch() {
 }
 
 async function render(frame) {
-  if (frame.renderer === "daily-report" && frame.version === 1) {
+  if (["daily-report", "markdown"].includes(frame.renderer) && frame.version === 1) {
     if (!browser || !browser.isConnected()) await launch();
     const inputPath = fs.realpathSync(frame.input_path);
     const requestRoot = path.dirname(inputPath);
     const outputDir = assertContained(frame.output_dir, requestRoot);
     const input = JSON.parse(fs.readFileSync(inputPath, "utf8"));
     for (const resource of input.resources) resource.path = assertContained(resource.path, requestRoot);
+    if (frame.renderer === "markdown") {
+      const { prepareMarkdown } = require("./markdown.js");
+      Object.assign(input, prepareMarkdown(input));
+    }
     const result = await renderDailyReport(browser, input, outputDir, frame.max_pages);
     return { status: "ok", ...result, generation, rss: process.memoryUsage().rss };
   }
@@ -232,11 +237,13 @@ async function render(frame) {
   }
   const context = await browser.newContext({
     viewport: { width: layout.width, height: layout.viewportHeight },
-    deviceScaleFactor: 1,
+    deviceScaleFactor: 1, serviceWorkers: "block",
   });
   try {
     const page = await context.newPage();
+    await page.route("**/*", route => route.abort());
     await page.setContent(buildHtml(trace, layout), { waitUntil: "load" });
+    await page.evaluate(markEmojiSequences, "body");
     await page.evaluate(async () => { await document.fonts.ready; });
     const dimensions = await page.evaluate(paginationScript, {
       limit: frame.max_pages,
@@ -244,15 +251,8 @@ async function render(frame) {
       maxHeight: layout.maxPageHeight ?? layout.pageHeight,
       shrinkToContent: layout.shrinkToContent ?? false,
     });
-    const pages = [];
-    for (let index = 0; index < dimensions.length; index += 1) {
-      const name = `page-${String(index + 1).padStart(3, "0")}.png`;
-      await page.locator(".page").nth(index).screenshot({
-        path: path.join(outputDir, name),
-        type: "png",
-      });
-      pages.push({ name, ...dimensions[index] });
-    }
+    const captures = await capturePages(context, page, outputDir);
+    const pages = captures.map((capture, index) => ({ ...capture, ...dimensions[index] }));
     return { status: "ok", pages, generation, rss: process.memoryUsage().rss };
   } finally {
     await context.close();
@@ -290,7 +290,12 @@ async function main() {
       } catch (error) {
         process.stderr.write(`render worker error: ${error.stack || error}\n`);
         const restart = !browser || !browser.isConnected();
-        send({ id: frame && frame.id, status: "error", error: renderErrorCode(error), restart });
+        const boundedLayoutError = frame?.renderer === "markdown" &&
+          /daily_report_(page_limit|block_cannot_fit|image_cannot_fit)/.test(error.message);
+        const code = frame?.renderer === "markdown" && error.code ? error.code :
+          (boundedLayoutError ? (error.message.includes("page_limit") ? "markdown_page_limit" : "markdown_block_cannot_fit") : renderErrorCode(error));
+        send({ id: frame && frame.id, status: "error", error: code,
+          details: frame?.renderer === "markdown" ? error.details || (boundedLayoutError ? { message: error.message } : undefined) : undefined, restart });
       }
     });
   });

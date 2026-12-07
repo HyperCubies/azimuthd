@@ -53,7 +53,7 @@ request. An unconfirmed submitted outcome cannot be retried or switched.
 The default AGY order is primary model on the primary account, the
 same model on each signed-in secondary account, the alternate family
 on primary then each secondary, then DSH and Codex. Same-model account
-changes are silent. The default alternate is `claude-opus-5-5-high`;
+changes are silent. Set an alternate in the deployment configuration if needed;
 `agy_family_fallback_model` can override it or disable it with an empty
 value. Carbon and explicit `fallback_harnesses=[]` never auto-switch.
 Secondary `HOME` and native conversation keys (`agy@acct:<id>`) are

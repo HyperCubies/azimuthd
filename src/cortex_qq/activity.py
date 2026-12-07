@@ -13,12 +13,12 @@ from .progress_box import CoordinatorProgressReporter, strip_commentary_noise, t
 log = logging.getLogger(__name__)
 
 class QQActivity(Indicators):
-    def __init__(self,store,provider,groups,*,renderer_url=None,state_dir=None,progress_reporter=None,**kwargs):
+    def __init__(self,store,provider,groups,*,renderer_url=None,state_dir=None,progress_reporter=None,model_config=None,**kwargs):
         super().__init__(store,'qq',accepts=lambda s:s.target.platform=='qq' and s.target.channel in groups,**kwargs)
         self.provider,self.groups=provider,groups;self.last_tools={};self.due={}
         self.commentary={}
         self.progress_reporter=progress_reporter or CoordinatorProgressReporter(
-            store,self.hub,renderer_url=renderer_url,state_dir=state_dir,
+            store,self.hub,renderer_url=renderer_url,state_dir=state_dir,model_config=model_config,
         )
 
     def _raw_commentary_allowed(self,session,config,turn_id):
@@ -85,9 +85,9 @@ class QQActivity(Indicators):
                 await provider.set_reaction(anchor,desired)
             for old in active-({desired} if desired else set()):await provider.set_reaction(anchor,old,set_reaction=False)
         except CortexError as exc:
-            if exc.code!='qq_reaction_target_missing':raise
+            if exc.code not in {'qq_reaction_target_missing','qq_reaction_unsupported'}:raise
             await checkpoint({'unavailable':{'code':exc.code,'message_id':str(anchor)}})
-            log.info('QQ reaction target unavailable: item=%s message=%s; business input retained',row['item_id'],anchor)
+            log.info('QQ reaction unavailable (%s): item=%s message=%s; business input retained',exc.code,row['item_id'],anchor)
             return
         await checkpoint({'active':[desired] if desired else [],'converged':True})
 

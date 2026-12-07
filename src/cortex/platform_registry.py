@@ -16,6 +16,11 @@ class PlatformAdapter:
     bind_root: Callable | None = None
     continuation: Callable | None = None
     integration_bindings: Callable | None = None
+    normalize_route: Callable | None = None
+    check_route: Callable | None = None
+    discover_routes: Callable | None = None
+    configure_route: Callable | None = None
+    mount_task_controls: Callable | None = None
     # receipt name -> (configuration key, callable(source configuration, epoch))
     ticks: Mapping[str, tuple[str, Callable]] = field(default_factory=dict)
 

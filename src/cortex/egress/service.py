@@ -269,8 +269,7 @@ class Egress:
             self.store.db.execute('UPDATE turns SET result=coalesce(result,?) WHERE turn_id=?',(dumps(asdict(result)),turn_id))
             self.store.db.execute('UPDATE leases SET active=0 WHERE task_id=?', (turn_id,))
             if result.native_session_id and turn['state']=='running':
-                data = asdict(self.store.session(turn['session_id'])); data['native_session_id'] = result.native_session_id
-                self.store.db.execute('UPDATE sessions SET data=? WHERE session_id=?', (dumps(data), turn['session_id']))
+                self.store.update_native(turn['session_id'], result.native_session_id)
 
             if delivery_id and not explicit_handled:
                 self.store.db.executemany('INSERT OR IGNORE INTO generated_assets VALUES(?,?,?)',[(str(path),delivery_id,time.time()) for path in generated])
@@ -292,7 +291,6 @@ class Egress:
                                   (dumps(asdict(result)),now,turn_id))
             self.store.db.execute('UPDATE leases SET active=0 WHERE task_id=?',(turn_id,))
             if result.native_session_id:
-                value=asdict(self.store.session(turn[0]));value['native_session_id']=result.native_session_id
-                self.store.db.execute('UPDATE sessions SET data=? WHERE session_id=?',(dumps(value),turn[0]))
+                self.store.update_native(turn[0], result.native_session_id)
             self.store._resolve_turns()
             return True

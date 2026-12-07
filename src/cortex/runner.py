@@ -32,6 +32,9 @@ class WorkerHandler:
         from cortex_harness import create_harness
         self.context,self.config=context,config
         self.store=Store(config['db_path'])
+        if config.get('routes_file'):
+            from .routes import RouteTable
+            self.store.event_route_table = RouteTable(config['routes_file'], root=config.get('route_root'))
         self.session=session_from_dict(context.session)
         from .audio import TurnTranscriber
         self.harness=create_harness(self.session,transcriber_factory=lambda backend:TurnTranscriber(self.session,backend))

@@ -26,7 +26,7 @@ from cortex_harness.common import load_env_value
 from .agy_models import (AGY_FAST_MODEL, AGY_REVIEW_MODEL, DEFAULT_AGY_MODEL,
                          DEFAULT_AGY_FAMILY_FALLBACK_MODEL)
 from .errors import agy_envelope_diagnostic, classify_harness_error, cooldown_reason
-from cortex_harness.custom_provider import upstream_model_id
+from cortex_harness.custom_provider import definition, upstream_model_id
 from cortex_harness.dsh_provider import DEFAULT_DSH_PROVIDER
 from cortex_harness.dsh_driver import (
     DshDriver, DshError, DEFAULT_DSH_EXECUTABLE, DEFAULT_DSH_HOME,
@@ -45,13 +45,13 @@ def default_fallbacks(primary):
     return list(DEFAULT_ORDER[index + 1:] + DEFAULT_ORDER[:index])
 
 
-CARBON_FAMILY_PREFIX = 'gemini-4-carbon'
+CARBON_FAMILY = re.compile(r'^gemini-\d+(?:\.\d+)*-carbon(?:-|$)')
 
 
 def is_carbon_model(model):
     """Owner rule: a Carbon-family thread keeps its selected model on failure."""
     value = str(model or '').strip().lower().rsplit('/', 1)[-1]
-    return value == CARBON_FAMILY_PREFIX or value.startswith(CARBON_FAMILY_PREFIX + '-')
+    return bool(CARBON_FAMILY.match(value))
 
 
 # AGY bills Gemini and Claude families from independent quota buckets. When a
@@ -73,6 +73,14 @@ def agy_family_fallback_model(cfg, model, route_provider=None):
         value = agy_route.get('agy_family_fallback_model')
     else:
         value = cfg_map.get('agy_family_fallback_model', DEFAULT_AGY_FAMILY_FALLBACK_MODEL)
+        if value is None:
+            from cortex.model_roles import role_spec
+            candidate = role_spec(cfg_map, 'fast')
+            if candidate['harness'] == 'agy':
+                family = str(model).split('-',1)[0]
+                value = next((s['model'] for s in [candidate, *candidate.get('fallbacks', [])]
+                              if s['harness'] == 'agy' and s['model'] != 'default'
+                              and not s['model'].startswith(family+'-')), None)
     value = str(value or '').strip()
     if not value or is_carbon_model(value):
         return None
@@ -135,7 +143,7 @@ DEFAULT_EXECUTABLES = {
 }
 
 
-def default_agy_model(*configs) -> str:
+def default_agy_model(*configs) -> str | None:
     """Return the configured default AGY model, falling back to DEFAULT_AGY_MODEL."""
     for cfg in configs:
         if not isinstance(cfg, Mapping):
@@ -161,9 +169,9 @@ def default_agy_model(*configs) -> str:
 
 DEFAULT_DEEPSEEK_HTTP_URL = 'https://api.deepseek.com/chat/completions'
 ROLE_MODELS = {
-    'execution': {'codex': 'gpt-6.1-sol', 'agy': DEFAULT_AGY_MODEL, 'dsh': DEFAULT_DSH_MODEL},
-    'fast': {'deepseek_http': 'deepseek-chat', 'codex': 'gpt-6-luna', 'agy': AGY_FAST_MODEL, 'dsh': DEFAULT_DSH_MODEL},
-    'distill': {'codex': 'gpt-6-luna', 'agy': AGY_REVIEW_MODEL, 'dsh': DEFAULT_DSH_MODEL},
+    'execution': {'codex': None, 'agy': DEFAULT_AGY_MODEL, 'dsh': DEFAULT_DSH_MODEL},
+    'fast': {'deepseek_http': 'deepseek-chat', 'codex': None, 'agy': AGY_FAST_MODEL, 'dsh': DEFAULT_DSH_MODEL},
+    'distill': {'codex': None, 'agy': AGY_REVIEW_MODEL, 'dsh': DEFAULT_DSH_MODEL},
 }
 QUOTA_AUTH_COOLDOWN = 900.0
 PROBE_SECONDS = 180.0
@@ -259,7 +267,16 @@ def _write_state_unlocked(path, data):
         tmp.unlink(missing_ok=True)
 
 
-def availability_domain(provider, model=None, route_provider=None, *, account=None):
+def gateway_auth_domain(provider, route_provider, cfg=None):
+    """Stable credential scope shared by both protocols; ignores legacy 403 pollution."""
+    if provider in {'codex', 'dsh'} and route_provider:
+        entry = definition(route_provider, cfg)
+        if entry and entry.get('isolate_fallback') is True:
+            return f'custom-provider:{route_provider}:auth'
+    return None
+
+
+def availability_domain(provider, model=None, route_provider=None, *, account=None, cfg=None):
     """Return the cooldown key for one provider/model route.
 
     Independent DSH endpoints have independent credentials and quotas. Multi-family
@@ -267,6 +284,8 @@ def availability_domain(provider, model=None, route_provider=None, *, account=No
     etc. with independent upstream channels/quotas. Keep auth/transport cooldowns
     on the endpoint/provider key; model-scoped failures use the family key.
     """
+    if gateway_auth_domain(provider, route_provider, cfg):
+        return f'{provider}:{route_provider}:{upstream_model_id(model, route_provider)}'
     if provider == 'dsh':
         base = 'dsh:' + (route_provider or DEFAULT_DSH_PROVIDER)
         if route_provider not in {None, DEFAULT_DSH_PROVIDER, 'volcengine-ark'} and isinstance(model, str) and model.strip():
@@ -289,20 +308,20 @@ def availability_domain(provider, model=None, route_provider=None, *, account=No
         return provider
     # API routes use independent credentials, not the primary OAuth account.
     account = account or ('gemini-api' if route_provider == 'gemini-api' else None)
-    name = str(model or DEFAULT_AGY_MODEL).lower().rsplit('/', 1)[-1]
+    name = str(model or DEFAULT_AGY_MODEL or 'gemini').lower().rsplit('/', 1)[-1]
     family = next((f for f in ('claude', 'gemini', 'gpt-oss')
                    if name == f or name.startswith(f + '-')), 'unknown')
     return 'agy:' + family + ('@acct:' + account if account and account != 'primary' else '')
 
 
-def _route_scope(provider, domain):
+def _route_scope(provider, domain, auth_domain=None):
     """Return (quota key, auth key, account for audit, family for audit)."""
     if provider == 'agy':
         quota = domain if domain and domain.startswith('agy:') else availability_domain('agy')
         base, _, suffix = quota.partition('@acct:')
         return quota, 'agy:auth' + ('@acct:' + suffix if suffix else ''), suffix or 'primary', base[4:]
     quota = domain or availability_domain(provider)
-    auth = ':'.join(quota.split(':')[:2]) if provider == 'dsh' else quota
+    auth = auth_domain or (':'.join(quota.split(':')[:2]) if provider == 'dsh' else quota)
     family = quota.rsplit(':', 1)[-1] if quota != auth else None
     return quota, auth, None, family
 
@@ -318,11 +337,13 @@ class ProviderAvailability:
         # Atomic replacement lets read-only callers avoid even creating a lock file.
         return _read_state_unlocked(self.path)
 
-    def cooldown(self, provider, model=None, route_provider=None, *, now=None, domain=None):
+    def cooldown(self, provider, model=None, route_provider=None, *, now=None, domain=None,
+                 auth_domain=None):
         """Return active scoped cooldown/evidence for a route."""
         domain = domain or availability_domain(provider, model, route_provider)
+        auth_domain = auth_domain or gateway_auth_domain(provider, route_provider)
         ts = time.time() if now is None else float(now)
-        entries = self._route_entries(self.snapshot()['providers'], provider, domain)
+        entries = self._route_entries(self.snapshot()['providers'], provider, domain, auth_domain)
         active = [(key, entry) for key, entry in entries
                   if max(float(entry.get('until', 0)), float(entry.get('probe_until', 0))) > ts]
         if not active:
@@ -331,34 +352,38 @@ class ProviderAvailability:
                                                       float(item[1].get('probe_until', 0))))
         return {**entry, 'domain': key}
 
-    def _route_entries(self, providers, provider, domain):
-        quota, auth, _, _ = _route_scope(provider, domain)
+    def _route_entries(self, providers, provider, domain, auth_domain=None):
+        quota, auth, _, _ = _route_scope(provider, domain, auth_domain)
         entries = []
         for key in dict.fromkeys((quota, auth)):
             entry = providers.get(key)
             if not isinstance(entry, dict) or not entry.get('until'):
                 continue
-            failure = classify_harness_error(entry.get('reason') or '', code=entry.get('kind') or entry.get('code'))
-            if failure.cooldown_eligible:
+            # Scope-specific kinds are normalized at write time. Keep legacy
+            # diagnostic decoding for entries written before this schema.
+            if (auth_domain and entry.get('kind') in {'auth_failed', 'model_forbidden', 'quota_exhausted'}
+                    or classify_harness_error(entry.get('reason') or '',
+                        code=entry.get('kind') or entry.get('code')).cooldown_eligible):
                 entries.append((key, entry))
         return entries
 
     def candidates(self, order=DEFAULT_ORDER, *, now=None, claim_probe=False, limit=None,
-                   domains=None, backends=None):
+                   domains=None, backends=None, auth_domains=None):
         """Skip active cooldowns; only interactive callers lease expired routes.
 
         A lease belongs to the selected attempt. Read-only callers neither claim
         nor clear leases, and do not make forced calls to still-cooled routes.
         """
         ts = time.time() if now is None else float(now)
-        domains, backends = domains or {}, backends or {}
+        domains, backends, auth_domains = domains or {}, backends or {}, auth_domains or {}
         with (_locked_state(self.path) if claim_probe else nullcontext(self.path)) as path:
             data = _read_state_unlocked(path)
             providers = data['providers']
             ready = []
             dirty = False
             for name in dict.fromkeys(order):
-                entries = self._route_entries(providers, backends.get(name, name), domains.get(name))
+                entries = self._route_entries(providers, backends.get(name, name), domains.get(name),
+                                              auth_domains.get(name))
                 if any(max(float(entry.get('until', 0)), float(entry.get('probe_until', 0))) > ts
                        for _, entry in entries):
                     continue
@@ -379,23 +404,23 @@ class ProviderAvailability:
         return available[0][0] if available else order[0]
 
     def record_failure(self, provider, exc_or_code, *, cooldown=None, selected_at=None, now=None,
-                       domain=None, source='interactive'):
-        failure = classify_harness_error(exc_or_code)
+                       domain=None, auth_domain=None, source='interactive'):
+        failure = classify_harness_error(exc_or_code, gateway=bool(auth_domain))
         if not failure.cooldown_eligible or getattr(exc_or_code, 'uncertain', False):
             return False
         ts = time.time() if now is None else float(now)
         duration = (failure.quota_reset or QUOTA_AUTH_COOLDOWN) if cooldown is None else float(cooldown)
         if duration <= 0:
             return False
-        quota, auth, account, family = _route_scope(provider, domain)
-        key = quota if failure.kind == 'quota_exhausted' else auth
+        quota, auth, account, family = _route_scope(provider, domain, auth_domain)
+        key = auth if failure.kind == 'auth_failed' else quota
         with _locked_state(self.path) as path:
             data = _read_state_unlocked(path)
             providers = data['providers']
             providers.pop('agy', None)
             # A later failure with a shorter horizon must not shorten an
             # independently observed cooldown already in effect.
-            previous = dict(self._route_entries(providers, provider, domain)).get(key, {})
+            previous = dict(self._route_entries(providers, provider, domain, auth_domain)).get(key, {})
             if float(previous.get('until', 0)) > ts + duration:
                 return False
             providers[key] = {
@@ -406,7 +431,7 @@ class ProviderAvailability:
             _write_state_unlocked(path, data)
         return True
 
-    def release_probe(self, provider, *, selected_at, domain=None, recovered=True):
+    def release_probe(self, provider, *, selected_at, domain=None, auth_domain=None, recovered=True):
         """Settle only this attempt's probe; never erase a newer failure/lease."""
         if selected_at is None or not self.path.is_file():
             return
@@ -414,7 +439,7 @@ class ProviderAvailability:
             data = _read_state_unlocked(path)
             providers = data['providers']
             dirty = False
-            for key, entry in self._route_entries(providers, provider, domain):
+            for key, entry in self._route_entries(providers, provider, domain, auth_domain):
                 if (float(entry.get('probe_until', 0)) == selected_at + self.probe_seconds
                         and float(entry.get('until', 0)) <= selected_at
                         and float(entry.get('failed_at', 0)) <= selected_at):
@@ -574,7 +599,7 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
                 refs.append(str(dest))
             full_prompt += '\n\nInspect these local image files before answering:\n' + '\n'.join(refs)
         settings = json.dumps({'permissions': {'deny': deny}})
-        cmd = [str(executable), '--model', str(model), '--input-format', 'text',
+        cmd = [str(executable), *(['--model', str(model)] if model not in (None, 'default') else []), '--input-format', 'text',
                '--output-format', 'json', '--disable-slash-commands', '--settings', settings]
         if no_tools:
             agent = work / '.agents/agents/calibration.md'
@@ -823,6 +848,18 @@ async def run_structured_with_failover(
     """
     exec_map = {**DEFAULT_EXECUTABLES, **(executables or {})}
     model_map = {**ROLE_MODELS.get(role, ROLE_MODELS['fast']), **(models or {})}
+    if provider_config and provider_config.get('model_roles') and role in provider_config['model_roles'] and not models:
+        from cortex.model_roles import role_spec
+        selected = role_spec(provider_config, role)
+        chain = [selected, *selected.get('fallbacks', [])]
+        configured = list(dict.fromkeys(spec['harness'] for spec in chain))
+        compatible = [name for name in configured if name in provider_order]
+        if compatible:
+            provider_order = compatible
+            for spec in reversed(chain):
+                model_map[spec['harness']] = spec['model'] if spec['model'] != 'default' else None
+                if spec.get('executable'):
+                    exec_map[spec['harness']] = spec['executable']
     if timeout_scope not in ('chain', 'provider'):
         raise ValueError('timeout_scope must be chain or provider')
     order = [p for p in provider_order if p != 'codex' or codex_call is not None]
@@ -830,17 +867,19 @@ async def run_structured_with_failover(
         # Preserve image fidelity: skip text-only DSH/HTTP fallback when visual input is required.
         order = [p for p in order if p not in ('dsh', 'deepseek_http')]
     availability = ProviderAvailability(state_path)
+    auth_domains = {'dsh': gateway_auth_domain('dsh', dsh_provider, provider_config)}
     domains = {
-        name: availability_domain(name, model_map.get(name), route_provider=dsh_provider if name == 'dsh' else None)
+        name: availability_domain(name, model_map.get(name), route_provider=dsh_provider if name == 'dsh' else None,
+                                  cfg=provider_config)
         for name in order
     }
     resolvers = model_resolvers or {}
     # A dynamic model can use a different family than the role default.
     # Skip known account failures before resolution, then check the actual
     # quota domain without acquiring a probe or spending a provider call.
-    initial_domains = {name: _route_scope(name, domain)[1] if name in resolvers else domain
+    initial_domains = {name: _route_scope(name, domain, auth_domains.get(name))[1] if name in resolvers else domain
                        for name, domain in domains.items()}
-    candidates = availability.candidates(order, domains=initial_domains, claim_probe=False)
+    candidates = availability.candidates(order, domains=initial_domains, claim_probe=False, auth_domains=auth_domains)
     effective_timeout = _effective_structured_timeout(prompt, timeout, per_provider_timeout)
     deadline = time.monotonic() + effective_timeout
     last_exc = None
@@ -866,8 +905,10 @@ async def run_structured_with_failover(
             if resolver is not None:
                 chosen_model = await asyncio.wait_for(resolver(), timeout=attempt_timeout)
                 domain = availability_domain(provider, chosen_model,
-                                             route_provider=dsh_provider if provider == 'dsh' else None)
-                if not availability.candidates((provider,), domains={provider: domain}, claim_probe=False):
+                                             route_provider=dsh_provider if provider == 'dsh' else None,
+                                             cfg=provider_config)
+                if not availability.candidates((provider,), domains={provider: domain}, claim_probe=False,
+                                               auth_domains=auth_domains):
                     continue
                 attempt_timeout = max(0.05, attempt_budget - (time.monotonic() - attempt_started))
             if provider == 'codex':

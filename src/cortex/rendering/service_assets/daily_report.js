@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { fontStyles, sansFamily, monoFamily, markEmojiSequences } = require("./fonts.js");
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -52,16 +53,16 @@ function chartHtml(chart) {
 }
 
 function buildHtml(input) {
+  const basePageHeight = input.page_height || input.max_height;
   const metadata = input.metadata.map((item) => `<span><b>${escapeHtml(item.label)}</b>${escapeHtml(item.value)}</span>`).join("");
   return `<!doctype html><html><head><meta charset="utf-8"><style>
-    @font-face { font-family: ReportSans; src: url('file:///usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc'); }
-    @font-face { font-family: ReportSans; src: url('file:///usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc'); font-weight: 700; }
+    ${fontStyles()}
     * { box-sizing: border-box; }
     html, body { margin: 0; background: #e8efef; color: #173848; }
-    body { font-family: ReportSans, "Noto Sans CJK SC", "DejaVu Sans", sans-serif; font-size: 25px; line-height: 1.62; }
+    body { font-family: ${sansFamily}; font-size: 25px; line-height: 1.62; }
     #source { width: ${input.width - 104}px; }
     #pages { width: ${input.width}px; }
-    .page { position: relative; width: ${input.width}px; height: ${input.max_height}px; overflow: hidden; padding: 48px 52px 38px; background: #fbfaf6; display: flex; flex-direction: column; }
+    .page { position: relative; width: ${input.width}px; height: ${basePageHeight}px; overflow: hidden; padding: 48px 52px 38px; background: #fbfaf6; display: flex; flex-direction: column; }
     .page::before { content: ""; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(28deg, transparent 0 65%, rgba(80,145,151,.10) 65% 75%, transparent 75%), linear-gradient(150deg, rgba(82,137,168,.09) 0 15%, transparent 15%); }
     .page + .page { margin-top: 16px; }
     .page-head, .content, .page-foot { position: relative; z-index: 1; }
@@ -79,7 +80,7 @@ function buildHtml(input) {
     ul, ol { padding-left: 38px; }
     blockquote { margin-left: 0; padding: 8px 0 8px 20px; border-left: 4px solid #8dbab1; color: #446675; }
     pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #edf3f2; border-left: 4px solid #75a8a0; padding: 17px 19px; font-size: 22px; line-height: 1.52; }
-    code { font-family: "Noto Sans Mono CJK SC", "DejaVu Sans Mono", monospace; }
+    code { font-family: ${monoFamily}; }
     table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 21px; }
     th, td { border: 1px solid #afc9c6; padding: 9px 11px; text-align: left; vertical-align: top; }
     th { background: #e5efed; color: #215a69; }
@@ -117,12 +118,14 @@ function buildHtml(input) {
   </body></html>`;
 }
 
-function paginationScript({ maxPages, maxHeight, minHeight }) {
+function paginationScript({ maxPages, pageHeight, maxHeight, minHeight }) {
+  const baseHeight = pageHeight || maxHeight;
   const source = document.querySelector("#source");
   const headerTemplate = document.querySelector("#header-template");
   const root = document.querySelector("#pages");
   const canonicalText = (value) => value.replace(/\s+/gu, " ").trim();
   const original = canonicalText(source.textContent);
+  const originalMath = [...source.querySelectorAll('.katex')].map(n => n.outerHTML);
   const placedText = [];
   let current;
 
@@ -130,7 +133,7 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
     if (root.children.length >= maxPages) throw new Error("daily_report_page_limit");
     const page = document.createElement("article");
     page.className = "page";
-    page.style.height = `${maxHeight}px`;
+    page.style.height = `${baseHeight}px`;
     const head = headerTemplate.cloneNode(true);
     head.removeAttribute("id");
     head.className = "page-head";
@@ -142,6 +145,26 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
     root.append(page);
     current = main;
     return main;
+  }
+
+  function trailingHeadings(main) {
+    const headings = [];
+    for (let node = main.lastElementChild; node && /^H[1-6]$/.test(node.tagName); node = node.previousElementSibling) {
+      headings.unshift(node);
+    }
+    return headings;
+  }
+
+  // A page break is decided by actual layout, so keep trailing headings with
+  // the content that caused that break. Do not guess from a text prefix.
+  function nextPage() {
+    const prior = current;
+    const headings = trailingHeadings(prior);
+    if (headings.length === prior.children.length && headings.length) {
+      throw new Error("daily_report_block_cannot_fit");
+    }
+    fresh();
+    current.append(...headings);
   }
 
   function fits(node) {
@@ -160,7 +183,7 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
     let last;
     while ((textNode = walker.nextNode())) {
       const next = position + textNode.length;
-      if (!first && start <= next) first = [textNode, Math.max(0, start - position)];
+      if (!first && start < next) first = [textNode, Math.max(0, start - position)];
       if (end <= next) { last = [textNode, Math.max(0, end - position)]; break; }
       position = next;
     }
@@ -170,8 +193,10 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
     }
     if (first && last) {
       const range = document.createRange();
-      range.setStart(...first);
-      range.setEnd(...last);
+      const fm = first[0].parentElement.closest('.math-inline, .katex');
+      const lm = last[0].parentElement.closest('.math-inline, .katex');
+      if (fm) range.setStartBefore(fm); else range.setStart(...first);
+      if (lm) range.setEndAfter(lm); else range.setEnd(...last);
       clone.append(range.cloneContents());
     }
     return clone;
@@ -202,11 +227,13 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
         const prior = current;
         const priorTable = active;
         if (!active.childNodes.length) active.remove();
-        fresh();
+        const headings = trailingHeadings(prior);
+        nextPage();
         newTable(true);
         active.append(piece);
         if (current.scrollHeight <= current.clientHeight + 0.5) { placedText.push(row.textContent); continue; }
         piece.remove();
+        prior.append(...headings);
         current.parentElement.remove();
         current = prior;
         active = priorTable;
@@ -254,7 +281,7 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
     let shell = newChart(false);
     if (rows.length && !fitsTogether(shell, rows[0]) && current.childNodes.length > 1) {
       shell.remove();
-      fresh();
+      nextPage();
       shell = newChart(false);
     }
     for (const row of rows) {
@@ -263,7 +290,7 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
       if (current.scrollHeight <= current.clientHeight + 0.5) { placedText.push(row.textContent); continue; }
       clone.remove();
       if (!activeRows.children.length) shell.remove();
-      fresh();
+      nextPage();
       shell = newChart(true);
       activeRows.append(clone);
       if (current.scrollHeight > current.clientHeight + 0.5) throw new Error("daily_report_chart_row_cannot_fit");
@@ -280,6 +307,7 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
   }
 
   function place(node) {
+    if (current.dataset.sealed === "true") fresh();
     if (node.nodeType === Node.TEXT_NODE) {
       const span = document.createElement("span");
       span.textContent = node.textContent;
@@ -290,15 +318,58 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
     if (node.tagName === "TABLE") { placeTable(node); return; }
     if (current.childNodes.length) {
       const prior = current;
-      fresh();
-      if (fits(node)) { current.append(node); placedText.push(node.textContent); return; }
-      current.parentElement.remove();
-      current = prior;
+      const headings = trailingHeadings(prior);
+      // If only headings are present, moving to an identical empty page
+      // cannot help; split the following content on this page instead.
+      if (headings.length !== prior.children.length) {
+        fresh();
+        current.append(...headings);
+        if (fits(node)) { current.append(node); placedText.push(node.textContent); return; }
+        prior.append(...headings);
+        current.parentElement.remove();
+        current = prior;
+      }
     }
-    if (node.matches?.(".resource-figure")) throw new Error("daily_report_image_cannot_fit");
+    if (node.matches?.(".resource-figure, .math-block, .mermaid-figure")) {
+      if (maxHeight > baseHeight) {
+        const prior = current;
+        const headings = trailingHeadings(prior);
+        const moved = headings.length !== prior.children.length;
+        if (moved) {
+          fresh();
+          current.append(...headings);
+        }
+        current.parentElement.style.height = `${maxHeight}px`;
+        current.parentElement.dataset.grown = "true";
+        if (fits(node)) {
+          current.append(node);
+          current.dataset.sealed = "true";
+          placedText.push(node.textContent);
+          return;
+        }
+        if (moved) {
+          prior.append(...headings);
+          current.parentElement.remove();
+          current = prior;
+        } else {
+          current.parentElement.style.height = `${baseHeight}px`;
+          delete current.parentElement.dataset.grown;
+        }
+      }
+      throw new Error("daily_report_image_cannot_fit");
+    }
     const text = node.textContent;
-    const offsets = [0];
+    const mathRanges = [];
+    let cursor = 0;
+    function scan(n) {
+      if (n.nodeType === Node.TEXT_NODE) { cursor += n.length; return; }
+      if (n.matches?.('.math-inline, .katex')) { mathRanges.push([cursor, cursor + n.textContent.length]); cursor += n.textContent.length; return; }
+      for (const child of n.childNodes) scan(child);
+    }
+    scan(node);
+    let offsets = [0];
     for (const { segment } of new Intl.Segmenter("zh", { granularity: "grapheme" }).segment(text)) offsets.push(offsets.at(-1) + segment.length);
+    offsets = offsets.filter(p => !mathRanges.some(([a,b]) => p > a && p < b));
     let at = 0;
     while (at < offsets.length - 1) {
       let low = at + 1;
@@ -309,7 +380,12 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
         if (fits(slice(node, offsets[at], offsets[middle]))) { best = middle; low = middle + 1; } else high = middle - 1;
       }
       if (best === at) {
-        if (current.childNodes.length) { fresh(); continue; }
+        if (current.childNodes.length && trailingHeadings(current).length !== current.children.length) { nextPage(); continue; }
+        if (maxHeight > baseHeight && current.parentElement.dataset.grown !== "true") {
+          current.parentElement.style.height = `${maxHeight}px`;
+          current.parentElement.dataset.grown = "true";
+          continue;
+        }
         throw new Error("daily_report_block_cannot_fit");
       }
       if (node.tagName === "PRE" && best < offsets.length - 1) {
@@ -322,11 +398,18 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
         const boundary = offsets.indexOf(offsets[at] + gap + 1);
         if (gap > 0 && prefix.length - gap < 100 && boundary > at) best = boundary;
       }
+      if (node.tagName !== 'PRE' && best < offsets.length - 1) {
+        const prefix = text.slice(offsets[at], offsets[best]);
+        const stop = Math.max(...['。','；','！','？'].map(mark => prefix.lastIndexOf(mark)));
+        const boundary = offsets.indexOf(offsets[at] + stop + 1);
+        if (stop >= 0 && prefix.length - stop < 160 && boundary > at) best = boundary;
+      }
       const piece = slice(node, offsets[at], offsets[best]);
       current.append(piece);
       placedText.push(piece.textContent);
       at = best;
-      if (at < offsets.length - 1) fresh();
+      if (at < offsets.length - 1) nextPage();
+      else if (current.parentElement.dataset.grown === "true") current.dataset.sealed = "true";
     }
     if (!text && !fits(node)) throw new Error("daily_report_block_cannot_fit");
   }
@@ -339,26 +422,23 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
       placedText.push(node.textContent);
       continue;
     }
-    const isHeading = node.nodeType === 1 && /^H[1-6]$/.test(node.tagName);
-    const nextContent = nodes.slice(index + 1).find((candidate) => candidate.nodeType === 1 || candidate.textContent.trim());
-    if (isHeading && nextContent && current.childNodes.length) {
-      const wrapper = document.createElement("div");
-      wrapper.append(node.cloneNode(true), nextContent.cloneNode(true));
-      if (!fits(wrapper)) fresh();
-    }
     place(node.cloneNode(true));
   }
   if (canonicalText(placedText.join("")) !== original) throw new Error("daily_report_text_coverage_mismatch");
-  if (!current.textContent.trim() && root.children.length > 1) current.parentElement.remove();
+  if (!current.children.length && !current.textContent.trim() && root.children.length > 1) current.parentElement.remove();
 
   const pages = [...root.children];
   for (let index = 0; index < pages.length; index += 1) {
     const page = pages[index];
     const main = page.querySelector(".content");
     const last = main.lastElementChild;
-    const used = last ? last.getBoundingClientRect().bottom - main.getBoundingClientRect().top : 0;
+    // Math glyphs (notably radicals) can extend below their CSS line box.
+    // Keep their actual scroll extent when shrinking the last page.
+    const lastBox = last?.getBoundingClientRect();
+    const used = last ? Math.max(lastBox.bottom, lastBox.top + last.scrollHeight) - main.getBoundingClientRect().top : 0;
     const chrome = page.getBoundingClientRect().height - main.getBoundingClientRect().height;
-    page.style.height = `${Math.min(maxHeight, Math.max(minHeight, Math.ceil(chrome + used + 2)))}px`;
+    const ceiling = page.dataset.grown === "true" ? maxHeight : baseHeight;
+    page.style.height = `${Math.min(ceiling, Math.max(minHeight, Math.ceil(chrome + used + 2)))}px`;
     page.querySelector(".page-foot").textContent = `${index + 1} / ${pages.length}`;
   }
   for (const page of pages) {
@@ -366,19 +446,60 @@ function paginationScript({ maxPages, maxHeight, minHeight }) {
     if (main.scrollHeight > main.clientHeight + 1) throw new Error("daily_report_vertical_overflow");
     if (/^H[1-6]$/.test(main.lastElementChild?.tagName || "")) throw new Error("daily_report_orphan_heading");
     for (const element of main.querySelectorAll("*")) {
+      if (element.closest(".katex-mathml")) continue;
+      const formula = element.closest(".math-node");
+      if (formula && element !== formula) continue; // Formula visual width was checked before pagination.
+      const mermaid = element.closest(".mermaid-figure");
+      if (mermaid && element !== mermaid && element.tagName?.toLowerCase() !== "svg") continue;
       if (element.getBoundingClientRect().right > main.getBoundingClientRect().right + 1) throw new Error("daily_report_horizontal_overflow");
+    }
+  }
+  const actualMath = [...root.querySelectorAll('.katex')].filter(n => !n.closest('[data-repeated]')).map(n => n.outerHTML);
+  if (JSON.stringify(actualMath) !== JSON.stringify(originalMath)) throw new Error('math_integrity_mismatch');
+  const mermaidBoxes = [];
+  for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
+    const page = pages[pageIndex];
+    const pageRect = page.getBoundingClientRect();
+    for (const fig of page.querySelectorAll('.mermaid-figure[data-rendered="true"]')) {
+      const figRect = fig.getBoundingClientRect();
+      mermaidBoxes.push({
+        page: pageIndex + 1,
+        name: `page-${String(pageIndex + 1).padStart(3, "0")}.png`,
+        x: Math.max(0, Math.floor(figRect.left - pageRect.left)),
+        y: Math.max(0, Math.floor(figRect.top - pageRect.top)),
+        width: Math.min(Math.round(pageRect.width), Math.ceil(figRect.width)),
+        height: Math.min(Math.round(pageRect.height), Math.ceil(figRect.height)),
+      });
     }
   }
   source.remove();
   headerTemplate.remove();
-  return { text_preserved: true, characters: original.length, page_count: pages.length, overflow_checked: true, orphan_headings_checked: true };
+  return {
+    math_preserved: true,
+    math_count: originalMath.length,
+    mermaid_count: mermaidBoxes.length,
+    mermaid_boxes: mermaidBoxes,
+    text_preserved: true,
+    characters: original.length,
+    page_count: pages.length,
+    overflow_checked: true,
+    orphan_headings_checked: true,
+  };
 }
 
 async function renderDailyReport(browser, input, outputDir, maxPages) {
-  const context = await browser.newContext({ viewport: { width: input.width, height: input.max_height }, deviceScaleFactor: 1 });
+  const started = performance.now();
+  const timings = {};
+  const context = await browser.newContext({ viewport: { width: input.width, height: input.max_height }, deviceScaleFactor: 1, serviceWorkers: "block" });
   try {
     const page = await context.newPage();
-    await page.setContent(buildHtml(input), { waitUntil: "load" });
+    await page.route("**/*", route => route.abort());
+    const html = input.math
+      ? buildHtml(input).replace("</style>", require("./markdown.js").mathStyles() + "</style>")
+      : buildHtml(input);
+    await page.setContent(html, { waitUntil: "load" });
+    await page.evaluate(markEmojiSequences, "body");
+    await page.evaluate(() => document.fonts.ready);
     await page.evaluate(({ charts, resources }) => {
       const chartMap = new Map(charts.map((chart) => [chart.id, chart.html]));
       for (const slot of document.querySelectorAll(".chart-slot")) {
@@ -418,23 +539,92 @@ async function renderDailyReport(browser, input, outputDir, maxPages) {
         image.addEventListener("error", reject, { once: true });
       })));
     });
+    if (input.math) {
+      const md = require("./markdown.js");
+      await md.renderMermaidDiagrams(page, input);
+      await page.evaluate(markEmojiSequences, "#source");
+      await page.evaluate(() => document.fonts.ready);
+      await md.expandMarkdownWidth(page, input);
+      await md.fitMermaidFigures(page, input);
+      await md.validateFormulaGeometry(page, input);
+    }
+    timings.prepare_ms = performance.now() - started;
+    const paginationStarted = performance.now();
     const evidence = await page.evaluate(paginationScript, {
       maxPages,
+      pageHeight: input.page_height || input.max_height,
       maxHeight: input.max_height,
       minHeight: input.min_height,
     });
-    const pages = [];
-    for (let index = 0; index < evidence.page_count; index += 1) {
-      const name = `page-${String(index + 1).padStart(3, "0")}.png`;
-      const locator = page.locator(".page").nth(index);
-      await locator.screenshot({ path: path.join(outputDir, name), type: "png" });
-      const box = await locator.boundingBox();
-      pages.push({ name, width: Math.round(box.width), height: Math.round(box.height) });
-    }
+    timings.pagination_ms = performance.now() - paginationStarted;
+    const captureStarted = performance.now();
+    const pages = await capturePages(context, page, outputDir, { checkRegions: true });
+    timings.capture_ms = performance.now() - captureStarted;
+    timings.total_ms = performance.now() - started;
+    evidence.capture_viewport_checked = true;
+    evidence.timings_ms = Object.fromEntries(Object.entries(timings).map(([name, ms]) => [name.replace(/_ms$/, ""), Math.round(ms)]));
     return { pages, evidence };
   } finally {
     await context.close();
   }
 }
 
-module.exports = { buildHtml, chartHtml, paginationScript, renderDailyReport };
+async function capturePages(context, page, outputDir, { checkRegions = false } = {}) {
+  // A document-coordinate clip after scrollTo can land partly outside the
+  // compositor's viewport even when the DOM reports the new scroll position.
+  // Keep the screenshot surface page-sized, but lay out only the selected
+  // article at the origin. This makes every capture independent of scrolling.
+  const articles = page.locator("#pages > .page");
+  const dimensions = await articles.evaluateAll(nodes => nodes.map(node => {
+    const { width, height } = node.getBoundingClientRect();
+    return { width, height };
+  }));
+  const client = await context.newCDPSession(page);
+  let isolation;
+  try {
+    isolation = await page.addStyleTag({ content: `
+      #pages > .page:not([data-capture-page]) { display: none; }
+      #pages > .page[data-capture-page] { margin-top: 0; }
+    ` });
+    const pages = [];
+    for (let index = 0; index < dimensions.length; index += 1) {
+      const name = `page-${String(index + 1).padStart(3, "0")}.png`;
+      const clip = await articles.nth(index).evaluate((article, { expected, checkRegions }) => {
+        const root = article.parentElement;
+        root.querySelector("[data-capture-page]")?.removeAttribute("data-capture-page");
+        article.setAttribute("data-capture-page", "");
+        const rect = article.getBoundingClientRect();
+        const { width, height, x, y } = rect;
+        const viewport = window.visualViewport;
+        if (x !== 0 || y !== 0 || viewport.pageLeft !== 0 || viewport.pageTop !== 0
+            || width !== expected.width || height !== expected.height
+            || width <= 0 || height <= 0 || width > viewport.width || height > viewport.height) {
+          throw new Error("render_page_outside_capture_viewport");
+        }
+        if (checkRegions) {
+          for (const region of article.children) {
+            const box = region.getBoundingClientRect();
+            if (box.left < 0 || box.top < 0 || box.right > width || box.bottom > height) {
+              throw new Error("render_page_region_outside_capture");
+            }
+          }
+        }
+        return { x, y, width, height, scale: 1 };
+      }, { expected: dimensions[index], checkRegions });
+      const { data } = await client.send("Page.captureScreenshot", {
+        format: "png", fromSurface: true, captureBeyondViewport: false, clip,
+      });
+      fs.writeFileSync(path.join(outputDir, name), Buffer.from(data, "base64"));
+      pages.push({ name, width: Math.round(clip.width), height: Math.round(clip.height) });
+    }
+    return pages;
+  } finally {
+    await client.detach();
+    if (isolation) await isolation.evaluate(style => {
+      document.querySelector("#pages > .page[data-capture-page]")?.removeAttribute("data-capture-page");
+      style.remove();
+    });
+  }
+}
+
+module.exports = { buildHtml, chartHtml, paginationScript, renderDailyReport, capturePages };

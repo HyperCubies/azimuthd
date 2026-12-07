@@ -10,6 +10,8 @@ from cortex.provider_refusal import PROVIDER_CONTENT_REFUSAL_CODES
 
 
 TIMEOUT_CODES = frozenset({'turn_timeout', 'print_timeout', 'TimeoutError', 'TimeoutExpired'})
+INVALID_NATIVE_MEDIA = 'invalid_native_media'
+_INVALID_MEDIA_DETAIL = 'the file or media data is empty, corrupted, or malformed'
 _QUOTA = {'quota_exhausted', 'usagelimitexceeded', 'usage_limit_exceeded',
           'sessionbudgetexceeded', 'insufficient_quota', 'quota_exceeded',
           'billing_hard_limit_reached'}
@@ -42,6 +44,7 @@ def _rx(pattern):
 _STATUS = _rx(r'(?:^\s*|\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?:[_ ]code)?|httpStatusCode|error|code)["\x27:=\s]+)'
               r'(401|403|429|502|503)\b|\b(401|403|429|502|503)\s+'
               r'(?:unauthorized|forbidden|too many requests|bad gateway|service unavailable)\b')
+_GATEWAY_STATUS = _rx(r'\b(?:turn|request) failed:\s*(401|403)\s*:')
 _QUOTA_TEXT = _rx(r'\b(?:individual quota reached|third-party quota reached|(?:AI credits )?balance is too low|'
                   r'insufficient balance|usage limit exceeded|hit your usage limit|'
                   + '|'.join(sorted(_QUOTA)) + r')\b')
@@ -53,6 +56,10 @@ _AUTH_TEXT = _rx(
     r'|\b(?:oauth (?:access )?token|access token|api[_ ]key)(?:\s+is)?\s+'
     r'(?:invalid|missing|required|expired|rejected|not[_ ]set|empty)\b'
     r"|\bmissing environment variable\s*[:=]?\s*[`'\"]?[A-Z0-9_]*(?:API_KEY|TOKEN)\b")
+_KEY_FAILURE = _rx(
+    r'\b(?:invalid|missing|expired|revoked|incorrect)[ _-]+(?:api[ _-]+key|(?:oauth|access)[ _-]+token)\b'
+    r'|\b(?:api[ _-]+key|(?:oauth|access)[ _-]+token)(?:\s+is)?[ _-]+'
+    r'(?:invalid|missing|expired|revoked|incorrect)\b|(?:访问令牌|认证令牌|密钥)\s*(?:无效|已过期)')
 _MODEL_TEXT = _rx(r'\b(?:invalid model selection|model_unavailable|model_not_found|'
                   r'model[^\n]{0,160}? (?:is not recognized as a known model|is not supported)|'
                   r'pi-ai provider [^\n]+ has no configured model)\b')
@@ -80,7 +87,7 @@ class ErrorClassification:
 
     @property
     def cooldown_eligible(self):
-        return self.kind in {'quota_exhausted', 'auth_failed'}
+        return self.kind in {'quota_exhausted', 'auth_failed', 'model_forbidden'}
 
 
 def is_content_refusal(value):
@@ -101,7 +108,7 @@ def _quota_reset(text):
     return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
-def classify_harness_error(exc_or_text, *, code=None, http_status=None, rpc_error=None):
+def classify_harness_error(exc_or_text, *, code=None, http_status=None, rpc_error=None, gateway=False):
     """Classify evidence, not permission to retry a particular native turn.
 
     Local explicit errors and deadlines take precedence over arbitrary text
@@ -113,7 +120,10 @@ def classify_harness_error(exc_or_text, *, code=None, http_status=None, rpc_erro
         return ErrorClassification('local_config_error', 'canceled')
     if getattr(exc, '_verified_stage', None) == 'delivery':
         return ErrorClassification('local_config_error', 'delivery_error')
-    rpc = rpc_error or getattr(exc, 'rpc_error', None) or getattr(exc, 'error', None)
+    native_terminal = getattr(exc, 'native_terminal', {}) if gateway else {}
+    cause = getattr(exc, '__cause__', None) if gateway else None
+    rpc = (rpc_error or getattr(exc, 'rpc_error', None) or getattr(exc, 'error', None)
+           or getattr(cause, 'rpc_error', None) or getattr(cause, 'error', None))
     rpc = rpc if isinstance(rpc, dict) else {}
     data = rpc.get('data')
     data = data if isinstance(data, dict) else {}
@@ -127,20 +137,36 @@ def classify_harness_error(exc_or_text, *, code=None, http_status=None, rpc_erro
     key = str(code or text).lower()
     native_key = str(native or '').lower()
     status = (http_status or getattr(exc, 'http_status', None)
-              or data.get('httpStatusCode') or data.get('http_status'))
+              or data.get('httpStatusCode') or data.get('http_status')
+              or native_terminal.get('http_status'))
     if not status:
-        match = _STATUS.search(text)
-        status = int(match.group(1) or match.group(2)) if match else None
+        match = _GATEWAY_STATUS.search(text) if gateway else None
+        if match:
+            status = int(match.group(1))
+        else:
+            match = _STATUS.search(text)
+            status = int(match.group(1) or match.group(2)) if match else None
 
     if key in _LOCAL or native_key in _LOCAL:
         local = _LOCAL.get(key) or _LOCAL[native_key]
         return ErrorClassification('local_config_error', 'model_unavailable' if local == 'model_not_found' else local)
+    if key == INVALID_NATIVE_MEDIA or (
+        _INVALID_MEDIA_DETAIL in text.casefold()
+        and (str(status) == '400' or native_key == 'invalid_argument'
+             or re.search(r'\binvalid_argument\b', text, re.I))
+    ):
+        return ErrorClassification('local_config_error', INVALID_NATIVE_MEDIA)
     if key == 'cancelled' or re.fullmatch(r'(?:(?:request|operation|turn) )?(?:cancelled|canceled|interrupted)(?: by (?:the )?(?:caller|user|owner))?\.?', text, re.I):
         return ErrorClassification('local_config_error', 'interrupted' if key == 'interrupted' else 'canceled')
     if isinstance(exc, ValueError) or getattr(exc, 'errno', None) == errno.E2BIG:
         return ErrorClassification('local_config_error', 'argument_list_too_long' if getattr(exc, 'errno', None) == errno.E2BIG else 'validation_error')
     if is_content_refusal(text):
         return ErrorClassification('local_config_error', 'content_refused')
+    if gateway:
+        if str(status) == '401' or _KEY_FAILURE.search(text):
+            return ErrorClassification('auth_failed', 'authentication_required')
+        if str(status) == '403' or key == 'model_forbidden':
+            return ErrorClassification('model_forbidden', 'model_forbidden')
     if _MODEL_TEXT.search(text):
         return ErrorClassification('local_config_error', 'model_unavailable')
     if str(code) in {'-32600', '-32601', '-32602'} or rpc.get('code') in (-32600, -32601, -32602):
@@ -155,7 +181,7 @@ def classify_harness_error(exc_or_text, *, code=None, http_status=None, rpc_erro
     generic_quota = not per_minute and re.search(r'\bquota exceeded\b', text, re.I)
     if key in _QUOTA or native_key in _QUOTA or reset:
         return ErrorClassification('quota_exhausted', 'quota_exhausted', quota_reset=reset)
-    if key in _AUTH or native_key in _AUTH or str(status) in {'401', '403'} or _AUTH_TEXT.search(text):
+    if not gateway and (key in _AUTH or native_key in _AUTH or str(status) in {'401', '403'} or _AUTH_TEXT.search(text)):
         return ErrorClassification('auth_failed', 'authentication_required')
     if _QUOTA_TEXT.search(text) or generic_quota:
         return ErrorClassification('quota_exhausted', 'quota_exhausted')

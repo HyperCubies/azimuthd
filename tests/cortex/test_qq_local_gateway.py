@@ -1,7 +1,7 @@
 """Exercise the installed adapter contract across real loopback HTTP and WS."""
 import asyncio
 import base64
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 import io
 import json
@@ -19,11 +19,15 @@ import pytest
 import uvicorn
 
 from cortex.routes import validate_routes_payload
+from cortex.contracts import CortexError, Part, Session, Target
+from cortex.store import Store
+from cortex_qq.activity import QQActivity
 from cortex_qq.configuration import parse_route
 from cortex_qq.local_gateway import Settings, create_app, main
 from cortex_qq.local_gateway_media import GatewayError, Media, origin, http_url, voice_wav
 from cortex_qq.local_gateway_store import Inbox
 from cortex_qq.media import MediaAdapter
+from cortex_qq.protocol.attachments import AttachmentService, AttachmentUnavailable
 from cortex_qq.provider import QQGateway
 
 BOT, GROUP, OTHER = 100000001, 100000011, 100000012
@@ -72,6 +76,122 @@ def event(mid, message, group=GROUP):
     return {"post_type": "message", "message_type": "group", "self_id": BOT,
             "group_id": group, "message_id": mid, "time": 1700000000,
             "user_id": 100000003, "sender": {"nickname": "fixture", "role": "admin"}, "message": message}
+
+
+async def test_real_loopback_reaction_receipts_policy_and_reply(tmp_path):
+    mock = FastAPI()
+    writes, lookups = [], []
+    archive = OTHER + 1
+    data = {1: None, 2: {}, 3: {"result": 0}, 8: {"result": 42, "extra": "upstream"}}
+    wording = {
+        4: "OIDB error 65002 on 0x9082_1: 已经设置过该表情",
+        5: "OIDB error 65003 on 0x9082_2: 未设置过该表情",
+        6: "OIDB error 65018 on 0x9082_1: 群消息不存在",
+    }
+
+    @mock.websocket("/ws")
+    async def ws(conn: WebSocket):
+        await conn.accept()
+        await conn.receive()
+
+    @mock.post("/get_msg")
+    async def get_msg(request: Request):
+        mid = (await request.json())["message_id"]
+        lookups.append(mid)
+        if mid == 91:
+            return Response(status_code=404)
+        if mid == 94 and lookups.count(mid) == 1:
+            return {"status": "failed", "retcode": 100, "wording": "temporarily busy"}
+        return {"status": "ok", "retcode": 0, "data": {
+            "message_id": mid, "message_type": "group",
+            "group_id": {90: OTHER, 92: archive}.get(mid, GROUP)}}
+
+    @mock.post("/set_msg_emoji_like")
+    async def emoji(request: Request):
+        payload = await request.json()
+        writes.append(payload)
+        assert type(payload["message_id"]) is int and type(payload["emoji_id"]) is str
+        assert type(payload["set"]) is bool
+        reaction = int(payload["emoji_id"])
+        if reaction == 7 or (reaction == 128064 and payload["message_id"] == 13):
+            return Response(status_code=404)
+        if reaction == 128064:
+            return {"status": "ok", "retcode": 0, "data": None}
+        if reaction in wording:
+            return {"status": "failed", "retcode": 100, "wording": wording[reaction], "data": None}
+        return {"status": "ok", "retcode": 0, "data": data[reaction]}
+
+    @mock.post("/send_group_msg")
+    async def send_message(request: Request):
+        assert (await request.json())["message"] == [{"type": "text", "data": {"text": "normal reply"}}]
+        return {"status": "ok", "retcode": 0, "data": {"message_id": 123}}
+
+    async with serve(lambda _: mock) as upstream:
+        def app(url):
+            return create_app(Settings(tmp_path / "gateway", upstream,
+                upstream.replace("http:", "ws:") + "/ws", base_url=url, bot_user_id=str(BOT),
+                groups={str(GROUP): {}, str(archive): {"archive_only": True}}))
+        async with serve(app) as url, httpx.AsyncClient(trust_env=False) as client:
+            gateway = QQGateway(url, client=client)
+            Inbox(tmp_path / "gateway").record({"chat_id": str(GROUP), "message_id": "-15"}, archive=False)
+            assert (await gateway.set_reaction(-15, 1))["status"] == "ok"
+            assert lookups == []
+            assert (await gateway.set_reaction(13, 2, set_reaction=False))["status"] == "ok"
+            assert writes[-1] == {"message_id": 13, "emoji_id": "2", "set": False}
+            assert (await gateway.set_reaction(13, 3))["status"] == "ok"
+            assert (await gateway.set_reaction(13, 4))["confirmation_basis"] == "native_already_set"
+            assert (await gateway.set_reaction(13, 5, set_reaction=False))["confirmation_basis"] == "native_already_absent"
+            with pytest.raises(CortexError) as missing:
+                await gateway.set_reaction(13, 6)
+            assert missing.value.code == "qq_reaction_target_missing"
+            with pytest.raises(httpx.HTTPStatusError) as rejected:
+                await gateway.set_reaction(13, 8)
+            assert rejected.value.response.json()["gateway_action"]["response"] == {
+                "status": "ok", "retcode": 0, "data": data[8]}
+            with pytest.raises(CortexError) as unsupported:
+                await gateway.set_reaction(13, 7)
+            assert unsupported.value.code == "qq_reaction_unsupported" and not unsupported.value.retryable
+            call_count = len(writes)
+            for mid, code in [(90, 403), (91, 422), (92, 403)]:
+                response = await client.post(url + "/api/delivery/reaction",
+                    json={"source_message_id": mid, "emoji_id": 1})
+                assert response.status_code == code
+                if mid == 92:
+                    assert response.json()["gateway_action"] == {
+                        "type": "set_reaction", "status": "skipped", "reason": "archive_only"}
+            assert len(writes) == call_count
+            for override in [{"source_message_id": True}, {"emoji_id": 0}, {"set_reaction": "false"}]:
+                assert (await client.post(url + "/api/delivery/reaction",
+                    json={"source_message_id": 13, "emoji_id": 1, **override})).status_code == 422
+
+            from cortex_qq.provider import QQProvider
+            with closing(Store(tmp_path / "core.db")) as store:
+                session = Session("q", Target("qq", str(GROUP)), str(tmp_path))
+                store.put_session(session)
+                item = store.ingest("q", f"qq:{GROUP}:13", (Part("text", text="hello"),))
+                sink = QQActivity(store, QQProvider(gateway), {str(GROUP): {}})
+                sink.watch(item)
+                await sink.once()
+                await sink.once()
+                assert len(writes) == call_count + 1
+                assert store.take_box("q").items[0].item_id == item
+                for mid in (91, 94):
+                    tracked = store.ingest("q", f"qq:{GROUP}:{mid}", (Part("text", text="hello"),))
+                    sink.watch(tracked)
+                with pytest.raises(httpx.HTTPStatusError) as busy:
+                    await sink.once()
+                assert busy.value.response.status_code == 502
+                assert len(writes) == call_count + 1
+                missing_checks = lookups.count(91)
+                assert missing_checks == 2  # Explicit lookup plus the indicator's first attempt.
+                receipt = await client.post(url + "/api/send_group", json={"group_id": GROUP,
+                    "message": [{"type": "text", "data": {"text": "normal reply"}}]})
+                assert receipt.json()["message_id"] == 123
+                await asyncio.sleep(1.05)  # Normal indicator retry backoff.
+                await sink.once()
+                assert lookups.count(91) == missing_checks
+                assert lookups.count(94) == 2
+                assert writes[-1] == {"message_id": 94, "emoji_id": "128064", "set": True}
 
 
 @pytest.mark.asyncio
@@ -311,12 +431,17 @@ def test_documented_routes_and_cross_links(tmp_path):
     for doc, other in (("qq-adapter.md", "qq-adapter.zh.md"), ("qq-adapter.zh.md", "qq-adapter.md")):
         content = (docs / doc).read_text(encoding="utf-8")
         assert f"]({other})" in content
-        config, routes = (json.loads(raw) for raw in re.findall(r"```json\n(.*?)\n```", content, re.S))
-        route = validate_routes_payload(routes)["qq"]["groups"][str(GROUP)]
-        parsed = parse_route(route, {"db_path": str(tmp_path / "core.db"), "state_dir": str(tmp_path)})
+        config, private, public = (json.loads(raw) for raw in re.findall(r"```json\n(.*?)\n```", content, re.S))
+        routes = {'schema_version': 3, 'platforms': {'qq': {'groups': {**private, **public}}}}
+        root = {**config, 'data_dir': str(tmp_path), 'state_dir': str(tmp_path)}
+        groups = validate_routes_payload(routes, root=root)["qq"]["groups"]
+        route = groups[str(GROUP)]
+        parsed = parse_route(route, root)
         assert parsed.qqbot_base_url == config["providers"]["qq"]["base_url"]
         assert parsed.napcat_base_url is None
         assert parsed.reliable_consumer_ids[str(GROUP)] == route["reliable_consumer_id"]
+        assert parsed.bindings[str(GROUP)].qq_thread_mode == 'coordinator'
+        assert groups['100000022']['qq_text_forward_threshold'] == 450
         examples.append((config, routes))
     assert examples[0] == examples[1]
 
@@ -349,3 +474,30 @@ async def test_optional_pilk_decodes_real_silk_to_pcm_wav(tmp_path):
     with wave.open(io.BytesIO(output), "rb") as decoded:
         assert (decoded.getframerate(), decoded.getsampwidth(), decoded.getnchannels()) == (24000, 2, 1)
         assert decoded.getnframes() > 0
+
+
+async def test_silk_normalizes_both_fetched_and_cached_history_bytes(tmp_path, monkeypatch):
+    pilk = pytest.importorskip("pilk")
+    pcm, mislabeled = tmp_path / "sample.pcm", tmp_path / "cache.mp3"
+    pcm.write_bytes(bytes(2400 * 2))
+    pilk.encode(str(pcm), str(mislabeled), pcm_rate=24000, tencent=True)
+    service = AttachmentService(SimpleNamespace(attachment_min_free_bytes=0), None)
+    monkeypatch.setattr(service, "_owned_roots", lambda binding: (tmp_path, tmp_path))
+    monkeypatch.setattr(service, "_binding_for_task", lambda task: None)
+    calls = []
+
+    async def source(*args, **kwargs):
+        calls.append(kwargs)
+        return mislabeled.read_bytes(), "audio/mpeg"
+
+    monkeypatch.setattr(service, "_fetch_voice_content", source)
+    identity = dict(source_group_id="1", source_message_id="2", media_index=1, part={}, limit=16000)
+    for kwargs in ({}, {"cached_silk": mislabeled}):
+        media, mime = await service._voice_content({}, **identity, **kwargs)
+        assert mime == "audio/wav"
+        with wave.open(io.BytesIO(media), "rb") as decoded:
+            assert decoded.getframerate() == 24000 and decoded.getnframes() > 0
+    assert len(calls) == 1
+    mislabeled.write_bytes(b"\x02#!SILK_V3")
+    with pytest.raises(AttachmentUnavailable, match="silk_decode_failed"):
+        await service._voice_content({}, **identity, cached_silk=mislabeled)

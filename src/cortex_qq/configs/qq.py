@@ -15,7 +15,7 @@ from cortex_qq.configs.permissions import ServiceIngressConfig
 AccessMode = Literal["private", "public", "semi_public"]
 SubscriptionMode = Literal["all", "at", "admin_at"]
 CodexThreadMode = Literal["persistent", "per_request"]
-QQThreadMode = Literal["routed", "coordinator"]
+QQThreadMode = Literal["routed", "coordinator", "direct"]
 EngineeringMethodologyMode = Literal["off", "prerelease", "enabled"]
 QQContextFormat = Literal["pure-v1", "snapshot-v1", "compact-v1"]
 
@@ -143,6 +143,7 @@ class GroupBinding(FrozenConfigModel):
     visible_source_groups: dict[str, str] = Field(default_factory=dict)
     public_owner_model_switch: bool = False
     model_list_enabled: bool = True
+    allow_member_calibration: bool = False
     service_ingress: ServiceIngressConfig | None = None
     write_workspace_guidance: bool = True
     mobile_presence: MobilePresenceConfig | None = None

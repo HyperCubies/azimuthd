@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "azimuthd"
-version = "0.2.2"
+version = "0.3.0"
 description = "Azimuthd: one multi-IM, multi-harness agent execution and delivery system"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -38,7 +38,7 @@ Releases = "https://github.com/iceglint/azimuthd/releases"
 [project.optional-dependencies]
 cli = []
 docs = ["PyMuPDF>=1.24,<2"]
-rendering = ["markdown-it-py>=4,<5", "Pillow>=12,<13"]
+rendering = ["markdown-it-py>=4,<5", "Pillow>=12,<13", "python-multipart>=0.0.20,<1"]
 slack = ["azimuthd[rendering]", "slack-sdk>=3.45,<4", "emoji>=2,<3"]
 qq = ["azimuthd[rendering]", "websockets>=14,<17"]
 all = ["azimuthd[slack,qq,voice-local,voice-realtime]"]
@@ -90,6 +90,8 @@ trace-view = "azimuthd_tools.entrypoints:trace_view"
 azimuth-trace-view = "azimuthd_tools.entrypoints:trace_view"
 trace-search = "azimuthd_tools.entrypoints:trace_search"
 azimuth-trace-search = "azimuthd_tools.entrypoints:trace_search"
+md-render = "azimuthd_tools.entrypoints:md_render"
+azimuth-md-render = "azimuthd_tools.entrypoints:md_render"
 # Keep the installed command aliases for existing deployments.
 cortexctl = "cortex.cli:main"
 cortex-task = "cortex.task_cli:main"

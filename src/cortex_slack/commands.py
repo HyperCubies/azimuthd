@@ -2,7 +2,7 @@
 import re
 from typing import NamedTuple
 from cortex.contracts import (Part,IngressContext,ModelCommand,
-    InterruptTurn,ControlNotice,GoalCommand,CalibrationCommand,UpdateCommand)
+    InterruptTurn,ControlNotice,GoalCommand,CalibrationCommand,UpdateCommand,HelpCommand)
 from cortex.model_selection import route_backend_label
 from .models.harness_selection import thread_input,ThreadOptionError
 from .model_presentation import shorthand_note,model_not_found
@@ -17,26 +17,14 @@ def parse(text):
     from cortex.update.im_commands import parse as update
     body = update(text)
     if body is not None:return Command('update', body)
+    # Support literal /help when the adapter receives it as a message.
     if text.startswith('！'):text='!'+text[1:]
+    if re.match(r"^/help(?:\s|$)", text, re.I):text="!" + text[1:]
     match=_COMMAND.fullmatch(text)
     return Command(match[1].lower(),match[2].strip()) if match else None
 
 READY_TEXT='在这里发送任务即可。'
 
-HELP_TEXT='''Cortex 命令速查（直接由控制层处理，无需模型登录）：
-- `!h` / `!help`：显示本帮助（也支持全角 `！`；命令须在消息开头顶格发送）。
-- `!login`：查看服务器模型状态（DSH/Codex/AGY）；`!login codex`：设备码登录；`!login agy`：Google 授权。
-- `!login agy <授权码或回调URL>`：在原线程回填；`!login cancel`：取消本线程登录等待。
-  登录由已配置管理员操作，更新服务器共享账号；取消不登出旧账号。若已启用默认 DSH（DeepSeek），也可直接在对话中让 AI 逐步引导登录。
-- `!m` / `!model`：查看频道新线程默认模型及当前线程选择。
-- `!m list`：列出可用模型；`!m <模型ID或简写>`：设置以后新线程默认；`!m reset`：恢复继承。
-- 顶层发 `-m <模型> 任务正文` 或 `--model <模型> 任务正文`：仅为这条新线程选模型。
-  也支持 `--harness <codex|agy|dsh> 任务正文`；只发选项会创建待输入线程。
-- `!update`：查看版本、检查和调整自动更新节奏（修改仅限 owner）。
-- `!calibrate`：自愿校准表达偏好；加 `status` 查看、`reset` 清空、`cancel` 放弃草稿。
-- 线程内 `!interrupt`：打断当前轮。
-- 线程内 `!goal`：进入持续推进模式；`!goal start <目标>`：启动；`!goal status`：查看；`!goal pause`：暂停。
-普通顶层消息自动建立独立工作线程，在回复中继续；改变频道默认模型不会改变已有线程。'''
 
 async def receive(ingress,command,*,target,ts,actor,parts=(),references=(),mode=None,source_context=None):
     context=IngressContext(source_key='slack:'+target.channel+':'+ts,actor=actor,
@@ -48,7 +36,7 @@ async def receive(ingress,command,*,target,ts,actor,parts=(),references=(),mode=
         request = UpdateCommand(target=target, argument=command.body,
                                 config_path=host_config(ingress.store, getattr(ingress, 'update_config_path', None)))
     elif command.name in ('h','help'):
-        request=ControlNotice(target=target,text=HELP_TEXT)
+        request=HelpCommand(target=target,topic=command.body)
     elif command.name=='login':
         # Retried Slack input must reuse the original response, not restart OAuth.
         # The authorization code is consumed here and never becomes model input
@@ -122,7 +110,7 @@ async def calibration(ingress, target, context, action, text=''):
 
 def label(route,*,with_display=False):
     disp=f"，对应 {route['display_name']}" if with_display and route.get('display_name') else ''
-    return f"{route.get('model') or '原生默认模型'} ({route_backend_label(route)}{disp})"+(f"，推理强度 {route['effort']}" if route.get('effort') else '')
+    return f"{route.get('model') or '原生默认模型'} ({route_backend_label(route)}{disp})"+(f"，推理强度 {route['effort']}" if route.get('effort') else '') +(f" · 来源：{route['source']}" if route.get('source') else '')
 
 
 def present(store,session,result,context):

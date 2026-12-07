@@ -18,15 +18,14 @@ import re
 from typing import Any
 
 from cortex.runtime.app_server import AsyncJsonlAppServer
-from cortex_harness.agy_models import AGY_FAST_MODEL, AGY_REVIEW_MODEL
 from cortex_harness.errors import agy_envelope_diagnostic, classify_harness_error
 from cortex_harness.launcher import executable_prefix
 from cortex.runtime.environment import current_host_environment
 
 
 DEFAULT_AGY_EXECUTABLE = paths.resolve_agy_executable()
-DEFAULT_AGY_VOICE_MODEL = AGY_FAST_MODEL
-FALLBACK_AGY_VOICE_MODEL = AGY_REVIEW_MODEL
+DEFAULT_AGY_VOICE_MODEL = None
+FALLBACK_AGY_VOICE_MODEL = None
 AGY_VOICE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -424,7 +423,7 @@ class AgyVoiceTranscriber:
         self.timeout = timeout
         self.last_model = ""
 
-    def _candidate_models(self) -> list[str]:
+    def _candidate_models(self) -> list[str | None]:
         models = [self.model]
         if self.fallback_model and self.fallback_model not in models:
             models.append(self.fallback_model)
@@ -460,7 +459,7 @@ class AgyVoiceTranscriber:
                     base_env=env,
                     budget=budget,
                 )
-                self.last_model = candidate_model
+                self.last_model = candidate_model or ""
                 return text
             except VoiceUnavailable as exc:
                 if str(exc) in {"voice_no_speech", "voice_login_unavailable", "voice_audio_track_missing"}:
@@ -475,7 +474,7 @@ class AgyVoiceTranscriber:
         *,
         audio_path: Path,
         prefix: list[str],
-        model: str,
+        model: str | None,
         real_agy_root: Path,
         base_env: dict[str, str],
         budget: float,
@@ -517,8 +516,7 @@ class AgyVoiceTranscriber:
             )
             cmd = [
                 *prefix,
-                "--model",
-                model,
+                *(["--model", model] if model else []),
                 "--disable-slash-commands",
                 "--settings",
                 json.dumps(settings, ensure_ascii=False),

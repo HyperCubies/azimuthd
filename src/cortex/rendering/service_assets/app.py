@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse, Response
 from PIL import Image, UnidentifiedImageError
 from starlette.datastructures import UploadFile
 
-from daily_report import DailyReportError, prepare_daily_report
+from .daily_report import DailyReportError, prepare_daily_report, prepare_markdown
 
 
 SERVICE = "render-service"
@@ -46,22 +46,26 @@ MAX_PREVIEW_WIDTH = 4096
 MAX_PREVIEW_HEIGHT = 4096
 MAX_PREVIEW_PIXELS = 16 * 1024 * 1024
 MAX_DEPTH = 16
-# Daily reports retain their existing independent page bound. Tool traces use
-# MAX_TOOL_TRACE_PAGES because a normal long trace can legitimately span many
-# more short landscape pages.
+# Daily reports retain their existing independent page bound. Tool traces allow
+# up to 128 pages and landscape Markdown allows up to 256 pages within the same
+# output/archive byte ceilings.
 MAX_PAGES = 20
+MAX_MARKDOWN_PAGES = 256
+MIN_MARKDOWN_PAGE_WIDTH = 1200
+MAX_MARKDOWN_PAGE_WIDTH = 2400
+BASE_MARKDOWN_PAGE_HEIGHT = 900
 MIN_V2_PAGE_HEIGHT = 128
 BASE_V2_PAGE_HEIGHT = 720
 MAX_V2_PAGE_HEIGHT = 2040
 MIN_DAILY_REPORT_PAGE_HEIGHT = 128
 MAX_DAILY_REPORT_PAGE_HEIGHT = 2000
-RENDER_TIMEOUT = 20.0
+RENDER_TIMEOUT = 45.0
 PREVIEW_REF = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
-TEMP_ROOT = Path(os.environ.get("RENDER_SERVICE_TEMP_ROOT", "/tmp/shared-render-service"))
+TEMP_ROOT = Path(os.environ.get("RENDER_SERVICE_TEMP_ROOT", str(Path(tempfile.gettempdir()) / f"azimuth-render-{os.getuid()}")))
 WORKER_PATH = Path(__file__).with_name("worker.js")
-NODE = Path(os.environ.get("RENDER_SERVICE_NODE", "/opt/cortex/playwright/node"))
-PLAYWRIGHT_ENTRYPOINT = Path(os.environ.get("RENDER_SERVICE_PLAYWRIGHT_ENTRYPOINT", "/opt/cortex/playwright/playwright-mcp.js"))
-CHROMIUM = Path(os.environ.get("RENDER_SERVICE_CHROMIUM", "/opt/cortex/playwright/chromium"))
+NODE = Path(os.environ.get("RENDER_SERVICE_NODE") or shutil.which("node") or "node")
+PLAYWRIGHT_ENTRYPOINT = os.environ.get("RENDER_SERVICE_PLAYWRIGHT_ENTRYPOINT", "")
+CHROMIUM = Path(os.environ.get("RENDER_SERVICE_CHROMIUM") or shutil.which("chromium") or "chromium")
 LOGGER = logging.getLogger("shared-render-service")
 
 _PRIVATE_KEY = re.compile(
@@ -87,11 +91,12 @@ _LONG_BASE64 = re.compile(r"(?<![0-9A-Za-z+/])[A-Za-z0-9+/]{256,}={0,2}(?![0-9A-
 
 
 class ServiceError(RuntimeError):
-    def __init__(self, code: str, status: int, *, retryable: bool = False):
+    def __init__(self, code: str, status: int, *, retryable: bool = False, details: dict[str, Any] | None = None):
         super().__init__(code)
         self.code = code
         self.status = status
         self.retryable = retryable
+        self.details = details
 
 
 def error_response(
@@ -107,6 +112,7 @@ def error_response(
             "version": version,
             "error": exc.code,
             "retryable": exc.retryable,
+            **({"details": exc.details} if exc.details is not None else {}),
         },
         status_code=exc.status,
         headers={"Cache-Control": "no-store"},
@@ -182,16 +188,14 @@ def first_line(value: object, limit: int) -> str:
 
 
 def compact_json(value: object, limit: int) -> str:
-    if isinstance(value, str):
-        return first_line(value, limit)
     return first_line(json.dumps(value if value is not None else {}, ensure_ascii=False, separators=(",", ":")), limit)
 
 
-def check_json(value: Any, *, depth: int = 0) -> None:
+def check_json(value: Any, *, depth: int = 0, max_string_bytes: int = 16 * 1024) -> None:
     if depth > MAX_DEPTH:
         raise ServiceError("payload_too_deep", 413)
     if isinstance(value, str):
-        if len(value.encode("utf-8")) > 16 * 1024:
+        if len(value.encode("utf-8")) > max_string_bytes:
             raise ServiceError("string_too_large", 413)
     elif value is None or isinstance(value, (bool, int)):
         return
@@ -200,15 +204,30 @@ def check_json(value: Any, *, depth: int = 0) -> None:
             raise ServiceError("invalid_payload", 422)
     elif isinstance(value, list):
         for item in value:
-            check_json(item, depth=depth + 1)
+            check_json(item, depth=depth + 1, max_string_bytes=max_string_bytes)
     elif isinstance(value, dict):
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ServiceError("invalid_payload", 422)
             check_json(key, depth=depth + 1)
-            check_json(item, depth=depth + 1)
+            check_json(item, depth=depth + 1, max_string_bytes=max_string_bytes)
     else:
         raise ServiceError("invalid_payload", 422)
+
+
+def check_report_payload_json(payload: Any) -> None:
+    """Validate JSON structure without applying the 16 KiB tool-trace item cap to Markdown body text."""
+    if not isinstance(payload, dict):
+        check_json(payload)
+        return
+    for key, item in payload.items():
+        if not isinstance(key, str):
+            raise ServiceError("invalid_payload", 422)
+        check_json(key, depth=1)
+        if key == "markdown":
+            check_json(item, depth=1, max_string_bytes=MAX_PAYLOAD)
+        else:
+            check_json(item, depth=1)
 
 
 COMMON = {"type", "outcome", "duration_ms"}
@@ -395,6 +414,7 @@ class WorkerClient:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=2 * 1024 * 1024,
         )
         self.reader_task = asyncio.create_task(self._read())
         self.stderr_task = asyncio.create_task(self._read_stderr())
@@ -476,6 +496,12 @@ class WorkerClient:
             if result.get("restart"):
                 await self.start()
                 raise ServiceError("worker_unavailable", 503, retryable=True)
+            if renderer == "markdown" and result.get("error") in {
+                "formula_invalid", "formula_too_wide", "formula_too_tall",
+                "unsupported_image_reference", "invalid_resource_reference", "unused_resource",
+                "markdown_page_limit", "markdown_block_cannot_fit",
+            }:
+                raise ServiceError(result["error"], 422, details=result.get("details"))
             raise ServiceError(str(result.get("error") or "render_failed"), 500)
         self.ready = True
         self.generation = int(result.get("generation") or self.generation)
@@ -488,11 +514,17 @@ class WorkerClient:
         self.stderr_task = None
         self.ready = False
         if process and process.returncode is None:
-            process.terminate()
+            if process.stdin:
+                process.stdin.close()
             try:
                 await asyncio.wait_for(process.wait(), 3)
             except TimeoutError:
-                process.kill()
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), 3)
+                except TimeoutError:
+                    if process.returncode is None:
+                        process.kill()
                 await process.wait()
         if task:
             task.cancel()
@@ -593,11 +625,12 @@ async def renderers() -> dict[str, Any]:
             for version in SUPPORTED_VERSIONS
         ] + [
             {
-                "name": DAILY_REPORT_RENDERER,
-                "version": DAILY_REPORT_VERSION,
+                "name": name,
+                "version": 1,
                 "request": "multipart/form-data",
                 "response": "application/zip",
             }
+            for name in (DAILY_REPORT_RENDERER, "markdown")
         ]
     }
 
@@ -615,6 +648,11 @@ async def render_tool_trace_v2(request: Request) -> Response:
 @app.post("/v1/renderers/daily-report/v1/render")
 async def render_daily_report_v1(request: Request) -> Response:
     return await render_daily_report(request)
+
+
+@app.post("/v1/renderers/markdown/v1/render")
+async def render_markdown_v1(request: Request) -> Response:
+    return await render_daily_report(request, renderer="markdown")
 
 
 async def render_tool_trace(request: Request, *, version: int) -> Response:
@@ -790,8 +828,7 @@ async def render_tool_trace(request: Request, *, version: int) -> Response:
             shutil.rmtree(request_root, ignore_errors=True)
 
 
-async def render_daily_report(request: Request) -> Response:
-    renderer = DAILY_REPORT_RENDERER
+async def render_daily_report(request: Request, *, renderer: str = DAILY_REPORT_RENDERER) -> Response:
     version = DAILY_REPORT_VERSION
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
         return error_response(ServiceError("multipart_required", 415), renderer=renderer, version=version)
@@ -830,7 +867,7 @@ async def render_daily_report(request: Request) -> Response:
                 payload = json.loads(raw)
             except (ValueError, UnicodeError):
                 raise ServiceError("invalid_payload", 422) from None
-            check_json(payload)
+            check_report_payload_json(payload)
             request_root = Path(tempfile.mkdtemp(prefix="request-", dir=TEMP_ROOT)).resolve()
             resource_root = request_root / "resources"
             output_root = request_root / "output"
@@ -853,24 +890,30 @@ async def render_daily_report(request: Request) -> Response:
                 target.write_bytes(data)
                 resources[ref] = (str(target), mime)
             try:
-                normalized = prepare_daily_report(payload, resources)
+                normalized = (prepare_markdown if renderer == "markdown" else prepare_daily_report)(payload, resources)
             except DailyReportError as exc:
                 raise ServiceError(exc.code, 422) from None
             input_path = request_root / "payload.json"
             input_path.write_text(json.dumps(normalized, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            page_limit = MAX_MARKDOWN_PAGES if renderer == "markdown" else MAX_PAGES
             async with worker.lock:
                 result = await worker.render(
                     input_path,
                     output_root,
                     renderer=renderer,
                     version=version,
-                    max_pages=MAX_PAGES,
+                    max_pages=page_limit,
                 )
             pages = result.get("pages")
             evidence = result.get("evidence")
+            if renderer == "markdown" and (
+                not isinstance(evidence, dict) or evidence.get("math_preserved") is not True
+                or type(evidence.get("math_count")) is not int or evidence["math_count"] < 0
+            ):
+                raise ServiceError("invalid_worker_output", 500)
             if (
                 not isinstance(pages, list)
-                or not 1 <= len(pages) <= MAX_PAGES
+                or not 1 <= len(pages) <= page_limit
                 or not isinstance(evidence, dict)
                 or evidence.get("text_preserved") is not True
                 or evidence.get("overflow_checked") is not True
@@ -883,6 +926,7 @@ async def render_daily_report(request: Request) -> Response:
             manifest_pages: list[dict[str, Any]] = []
             page_bodies: list[tuple[str, bytes]] = []
             output_bytes = 0
+            expected_width: int | None = None
             for number, page_info in enumerate(pages, start=1):
                 if not isinstance(page_info, dict):
                     raise ServiceError("invalid_worker_output", 500)
@@ -905,10 +949,18 @@ async def render_daily_report(request: Request) -> Response:
                 output_bytes += len(body)
                 try:
                     width, height = png_header_dimensions(body)
+                    valid_width = (
+                        MIN_MARKDOWN_PAGE_WIDTH <= width <= MAX_MARKDOWN_PAGE_WIDTH
+                        if renderer == "markdown"
+                        else width == 1200
+                    )
+                    if expected_width is None:
+                        expected_width = width
                     if (
                         page_info.get("width") != width
                         or page_info.get("height") != height
-                        or width != 1200
+                        or not valid_width
+                        or width != expected_width
                         or not MIN_DAILY_REPORT_PAGE_HEIGHT <= height <= MAX_DAILY_REPORT_PAGE_HEIGHT
                     ):
                         raise ValueError("invalid daily-report page dimensions")

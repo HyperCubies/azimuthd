@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ..contracts import (CortexError, Part, Session, Target, ControlResult, ControlRequest,
     IngressContext, IngressResult, MessageRequest, ModelCommand, CatalogQuery,
-    SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand,UpdateCommand)
+    SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand,UpdateCommand,HelpCommand)
 from ..store import dumps
 from .commands import ControlExecutor, interrupt_worker
 from .messages import MessageIntake
@@ -24,7 +24,7 @@ def request_from_dict(value):
     value.pop('result', None)
     operation = value.pop('operation')
     types = {'catalog': CatalogQuery, 'model': ModelCommand, 'set_model': SetModelChoice,
-             'spawn': SpawnSession, 'interrupt': InterruptTurn, 'barrier': QueueBarrier, 'notice':ControlNotice,'goal':GoalCommand,'calibrate':CalibrationCommand,'update':UpdateCommand}
+             'spawn': SpawnSession, 'interrupt': InterruptTurn, 'barrier': QueueBarrier, 'notice':ControlNotice,'goal':GoalCommand,'calibrate':CalibrationCommand,'update':UpdateCommand,'help':HelpCommand}
     cls = types.get(operation)
     if cls is None:
         raise CortexError('unknown_control_operation', operation, category='command')
@@ -215,7 +215,9 @@ class Ingress:
         def direct(value):
             return is_direct_dsh_choice(value) or is_direct_claude_choice(value)
 
-        atomic=isinstance(request,(ModelCommand,SetModelChoice,SpawnSession))
+        filtered_list = (isinstance(request, ModelCommand) and request.argument == 'list'
+                         and (session.config.get('public') or session.config.get('semi_public')))
+        atomic=isinstance(request,(ModelCommand,SetModelChoice,SpawnSession)) and not filtered_list
         needs_catalog=((isinstance(request,ModelCommand) and request.argument not in ('','reset')
                 and not direct(request.argument)) or
             (isinstance(request,SetModelChoice) and not request.reset
@@ -224,13 +226,24 @@ class Ingress:
                 (request.model_override and not direct(request.model_override)) or (
                 request.model_name and request.model_name.lower() not in SUPPORTED_HARNESSES
                 and not direct(request.model_name)))))
-        if needs_catalog:
+        if needs_catalog and not filtered_list:
             catalog=await read_catalog(session,self.catalog)
             executor.catalog=lambda _:catalog
         if atomic:
             with self.store.tx():
                 terminal=self._terminal(self.store.db.execute('SELECT * FROM inbox WHERE item_id=?',(row['item_id'],)).fetchone())
                 if terminal:return terminal
+                routes = getattr(self.store, 'event_route_table', None)
+                channel_write = (getattr(request, 'scope', None) == 'channel'
+                                 and (isinstance(request, SetModelChoice)
+                                      or isinstance(request, ModelCommand) and request.argument.strip() not in ('','list')))
+                if channel_write and routes is not None:
+                    from ..routes import route_edit
+                    with route_edit(routes.path, routes.root) as stage:
+                        executor.route_stage = stage
+                        result = await executor.execute(request)
+                        receipt = self._complete(row,wire,context,presenter,result,session,legacy_thread)
+                    return receipt
                 result=await executor.execute(request)
                 return self._complete(row,wire,context,presenter,result,session,legacy_thread)
         if result is None:result=await executor.execute(request)
@@ -261,7 +274,11 @@ class Ingress:
                 from ..components import load
                 parts = load(presenter)(self.store, result_session, result, context)
                 if parts:
-                    Egress(self.store).send(result_sid, 'control:' + row['item_id'], target, tuple(parts))
+                    request = None
+                    if mid := context.source_context.get('control_reply_to_message_id'):
+                        request = {'reply_to_message_id': mid}
+                    Egress(self.store).send(result_sid, 'control:' + row['item_id'], target, tuple(parts),
+                                            request=request)
             # The full presented result lives in Outbox, not a second audit copy.
             summary = {'ok': result.ok, 'code': result.code,
                        'data': {k: v for k, v in result.data.items() if k in ('session_id', 'item_id', 'turn_id', 'cancelled_items', 'cancelled_wakeups', 'goal_paused', 'worker_terminated')}}

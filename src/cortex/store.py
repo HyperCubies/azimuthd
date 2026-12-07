@@ -13,6 +13,7 @@ import uuid
 
 from .contracts import (InputBox, InputItem, Part, Session, Target, session_from_dict)
 from .calibration.isolation import input_actor
+from .model_roles import pack_session, unpack_session
 from .provider_refusal import CONTENT_REFUSAL_CODES, content_safety_refusal_kind
 
 
@@ -93,7 +94,6 @@ DDL = '''
 CREATE TABLE IF NOT EXISTS cortex_schema(version INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS sessions(
  session_id TEXT PRIMARY KEY, data TEXT NOT NULL, default_mode TEXT NOT NULL DEFAULT 'steer');
-CREATE TABLE IF NOT EXISTS model_defaults(platform TEXT NOT NULL,channel TEXT NOT NULL,choice TEXT,PRIMARY KEY(platform,channel));
 CREATE TABLE IF NOT EXISTS inbox(
  item_id TEXT PRIMARY KEY,session_id TEXT NOT NULL REFERENCES sessions(session_id),source_key TEXT NOT NULL,
  kind TEXT NOT NULL, mode TEXT NOT NULL, parts TEXT NOT NULL,state TEXT NOT NULL,
@@ -107,6 +107,10 @@ CREATE TABLE IF NOT EXISTS turns(
  state TEXT NOT NULL,native_session_id TEXT,started REAL NOT NULL,finished REAL,target TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn ON turns(session_id) WHERE state='running';
 CREATE INDEX IF NOT EXISTS turns_session_started ON turns(session_id,started);
+CREATE TABLE IF NOT EXISTS qq_route_previews(
+ session_id TEXT NOT NULL REFERENCES sessions(session_id), actor TEXT NOT NULL,
+ preview_id TEXT NOT NULL, turn_id TEXT NOT NULL, created REAL NOT NULL, data TEXT NOT NULL,
+ PRIMARY KEY(session_id, actor));
 CREATE TABLE IF NOT EXISTS deliveries(
  delivery_id TEXT PRIMARY KEY,source_session TEXT NOT NULL REFERENCES sessions(session_id),
  request_key TEXT NOT NULL,target TEXT NOT NULL,parts TEXT NOT NULL,mode TEXT NOT NULL,
@@ -282,13 +286,13 @@ class Store:
         with self.tx():
             self.db.execute('INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(session_id) '
                             'DO UPDATE SET data=excluded.data,default_mode=excluded.default_mode',
-                            (session.session_id, dumps(asdict(session)), default_mode))
+                            (session.session_id, dumps(pack_session(asdict(session))), default_mode))
 
     def session(self, session_id):
         row = self.db.execute('SELECT data FROM sessions WHERE session_id=?', (session_id,)).fetchone()
         if row is None:
             raise KeyError(session_id)
-        return session_from_dict(json.loads(row['data']))
+        return session_from_dict(unpack_session(json.loads(row['data'])))
 
     def route_sessions(self):
         """Public target bindings; internal execution scopes are not new IM routes."""
@@ -338,7 +342,7 @@ class Store:
                 config.setdefault('harnesses',{}).setdefault(backend,{}).update(binding)
             native[native_key(backend, config)]=native_session_id
             value['harness']=backend;value['native_session_id']=native_session_id
-            self.db.execute('UPDATE sessions SET data=? WHERE session_id=?',(dumps(value),session_id))
+            self.db.execute('UPDATE sessions SET data=? WHERE session_id=?',(dumps(pack_session(value)),session_id))
             # Failure may occur before a TurnResult exists. Keep the actual
             # running attempt identity on the turn, independent of later
             # session recovery/model changes.
@@ -444,15 +448,8 @@ class Store:
                 return {'admitted': False, 'disposition': 'busy_skip', **busy}
             cfg = {**session.config, 'ephemeral': True, 'no_capacity_wait': True, 'observation': True}
             bound = Session(session.session_id, session.target, session.workspace, session.harness, session.native_session_id, cfg)
-            default_row = self.db.execute(
-                'SELECT choice FROM model_defaults WHERE platform=? AND channel=?',
-                ('qq', str(group_id)),
-            ).fetchone()
-            if default_row is not None and default_row['choice'] is not None:
-                chosen = json.loads(default_row['choice'])
-                if isinstance(chosen, dict) and chosen.get('backend') and isinstance(chosen.get('model'), str):
-                    from .model_selection import apply_choice
-                    bound = apply_choice(bound, chosen)
+            from .model_selection import refresh_model
+            bound = refresh_model(self, bound, new=True)
             self.db.execute(
                 'INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET data=excluded.data,default_mode=excluded.default_mode',
                 (bound.session_id, dumps(asdict(bound)), 'steer'),
@@ -497,7 +494,7 @@ class Store:
                 cfg['explicit_final_delivery_id'] = delivery_id
             elif previous_turn_id != turn_id or silent:
                 cfg.pop('explicit_final_delivery_id', None)
-            self.db.execute('UPDATE sessions SET data=? WHERE session_id=?', (dumps(data), session_id))
+            self.db.execute('UPDATE sessions SET data=? WHERE session_id=?', (dumps(pack_session(data)), session_id))
 
     def mark_confirmed_reaction(
         self,
@@ -523,7 +520,7 @@ class Store:
                 existing.append(entry)
             cfg['confirmed_reaction_turn_id'] = turn_id
             cfg['confirmed_reactions'] = existing
-            self.db.execute('UPDATE sessions SET data=? WHERE session_id=?', (dumps(data), session_id))
+            self.db.execute('UPDATE sessions SET data=? WHERE session_id=?', (dumps(pack_session(data)), session_id))
 
     def prepared(self, item_id, parts):
         self.db.execute("UPDATE inbox SET parts=?,state='queued' WHERE item_id=? AND state='preparing'",
@@ -896,6 +893,7 @@ class Store:
 
 
     def fail_turn(self, turn_id, error, *, unknown=False, uncertain_staged_ids=None):
+        from cortex_harness.errors import INVALID_NATIVE_MEDIA
         with self.tx():
             state = 'unknown' if unknown else 'failed'
             changed = self.db.execute("UPDATE turns SET state=?,finished=? WHERE turn_id=? AND state='running'", (state, time.time(), turn_id))
@@ -903,6 +901,13 @@ class Store:
             # owner may already have finished before its transport closes.
             if not changed.rowcount:
                 return False
+            if error.get('code') == INVALID_NATIVE_MEDIA:
+                rejected = self.db.execute(
+                    'SELECT session_id,native_session_id FROM turns WHERE turn_id=?', (turn_id,)
+                ).fetchone()
+                if rejected['native_session_id']:
+                    self.detach_native(rejected['session_id'], rejected['native_session_id'],
+                                       request_key='invalid-native-media:' + turn_id)
             err_json = dumps(error)
             # Initial box items ('queued') and confirmed consumed items ('processing')
             # belong to the failed turn and must never be blindly replayed.
@@ -953,6 +958,31 @@ class Store:
             self._resolve_turns()
             return True
 
+    def detach_native(self, session_id, native_id, *, request_key):
+        """Remove only the rejected identity, including its fallback route aliases."""
+        if not native_id:
+            return False
+        with self.tx():
+            value = asdict(self.session(session_id))
+            cfg = value['config']
+            routes = cfg.get('native_sessions') or {}
+            kept = {key: other for key, other in routes.items() if other != native_id}
+            current = value['native_session_id'] == native_id
+            if not current and len(kept) == len(routes):
+                return False
+            cfg['native_sessions'] = kept
+            if current:
+                value['native_session_id'] = None
+                # Rebuild from the durable conversation projection, not the
+                # rejected native model history. Keep any existing owner request.
+                cfg.setdefault('context_rebuild_request',
+                               {'request_key': request_key, 'created': time.time(), 'mode': 'task_close',
+                                'reason': 'Native media rejected; continue with the durable text history.',
+                                'keep_recent_turns': 1})
+            self.db.execute('UPDATE sessions SET data=? WHERE session_id=?',
+                            (dumps(value), session_id))
+            return True
+
     def delivery(self, delivery_id):
         row = self.db.execute('SELECT * FROM deliveries WHERE delivery_id=?', (delivery_id,)).fetchone()
         if row is None:
@@ -979,8 +1009,11 @@ class Store:
 
     def set_delivery(self, delivery_id, state, *, error=None, delay=0, attempts=False, recovery=None):
         with self.tx():
-            self.db.execute('UPDATE deliveries SET state=?,error=?,due=?,updated=?,version=version+1,attempts=attempts+? '
-                            'WHERE delivery_id=?', (state, dumps(error) if error else None, time.time()+delay, time.time(), int(attempts), delivery_id))
+            # Claiming changes ownership, not the last known failure. Recovery
+            # needs that failure (including any readback-only state).
+            self.db.execute("UPDATE deliveries SET state=?,error=CASE WHEN ?='sending' THEN error ELSE ? END,"
+                            'due=?,updated=?,version=version+1,attempts=attempts+? WHERE delivery_id=?',
+                            (state, state, dumps(error) if error else None, time.time()+delay, time.time(), int(attempts), delivery_id))
             if state=='delivered':
                 # Every delivered transition closes the matching incident,
                 # including migration imports that do

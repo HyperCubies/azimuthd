@@ -33,6 +33,7 @@ class Inbox:
                 );
                 CREATE INDEX IF NOT EXISTS queue ON messages(chat,archive,position);
                 CREATE INDEX IF NOT EXISTS history ON messages(chat,timestamp,position);
+                CREATE INDEX IF NOT EXISTS message_chat ON messages(mid,chat);
                 CREATE TABLE IF NOT EXISTS consumers (
                     id TEXT PRIMARY KEY, chat TEXT NOT NULL, channel TEXT NOT NULL,
                     filters TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,
@@ -71,6 +72,11 @@ class Inbox:
         with self.db() as db:
             row = db.execute("SELECT body FROM messages WHERE chat=? AND mid=?", (chat, mid)).fetchone()
             return json.loads(row["body"]) if row else None
+
+    def message_chats(self, mid):
+        with self.db() as db:
+            return [row["chat"] for row in db.execute(
+                "SELECT chat FROM messages WHERE mid=? LIMIT 2", (mid,))]
 
     def history(self, chat, limit, offset=0, since=None, until=None, *, before_mid=None):
         where, args = ["chat=?"], [chat]

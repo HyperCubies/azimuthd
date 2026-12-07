@@ -28,6 +28,12 @@ def _public_filesystem_permissions(config, binding, root, home):
     denied = set()
     traversal_only = set()
     write_roots = {ws, home_resolved}
+    public_root = resolve_state_dir(root) / 'public'
+    own_group_root = public_root / group_id
+    if group_id and public_root.is_dir():
+        for sibling in public_root.iterdir():
+            if _safe_resolve(sibling) != _safe_resolve(own_group_root):
+                denied.add(_safe_resolve(sibling))
 
     def deny_path(candidate):
         if not candidate:
@@ -173,7 +179,7 @@ def _public_filesystem_permissions(config, binding, root, home):
             for gid, entry in ((routes_payload.get('platforms', {}).get('qq') or routes_payload.get('qq', {})).get('groups') or {}).items():
                 if str(gid) == group_id or not isinstance(entry, dict):
                     continue
-                for key in ('workspace', 'codex_home', 'configuration_source'):
+                for key in ('workspace', 'codex_home', 'agy_home'):
                     deny_path(entry.get(key))
                 for db_key in ('db_path', 'archive_source'):
                     deny_sqlite(entry.get(db_key))

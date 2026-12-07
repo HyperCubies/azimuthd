@@ -33,6 +33,13 @@ QQ_IMAGE_DELIVERY_ROOT = DREAMING_WORKSPACE / ".qq-image-delivery"
 DREAM_REPORTS_DIR = Path(setting("reports_dir"))
 CORTEX_MD_RENDER = Path(setting("markdown_renderer"))  # legacy fallback; PATH lookup wins
 
+
+def _markdown_renderer():
+    for name in ("md-render", "azimuth-md-render", "cortex-md-render"):
+        if path := shutil.which(name):
+            return path
+    return str(CORTEX_MD_RENDER) if CORTEX_MD_RENDER.is_file() else None
+
 DREAMING_CHANNEL_ID = setting("channel_id")
 DREAMING_TEAM_ID = setting("team_id")
 DREAMING_MODEL = setting("project_model")
@@ -112,7 +119,8 @@ def collect_pain_and_entropy(
 
 
 def _session_matches_pin(sess: Any, model: str) -> bool:
-    choice = sess.config.get("session_choice") or {}
+    from cortex.model_selection import baseline
+    choice = baseline(sess)
     return (
         sess.harness == "agy"
         and sess.config.get("model") == model
@@ -153,7 +161,7 @@ def _open_dreaming_bindings() -> tuple[Any, Any]:
     store = open_store(cfg)
     try:
         return store, SlackBindings(
-            store, slack.get("config_file") or slack["legacy_config"], routes=RouteTable(routes_path), root=cfg
+            store, slack.get("config_file") or slack["legacy_config"], routes=RouteTable(routes_path,root=cfg), root=cfg
         )
     except BaseException:
         store.close()
@@ -1162,9 +1170,9 @@ def build_and_publish_daily_qq_report(
         shutil.rmtree(render_dir)
     render_dir.mkdir(parents=True, exist_ok=True)
 
-    renderer = shutil.which("cortex-md-render") or (str(CORTEX_MD_RENDER) if CORTEX_MD_RENDER.is_file() else None)
+    renderer = _markdown_renderer()
     if not renderer:
-        raise RuntimeError("cortex-md-render not found on PATH")
+        raise RuntimeError("md-render not found on PATH")
     cp = subprocess.run(
         [renderer, "render", "--title", title, "-o", str(render_dir), str(md_path)],
         capture_output=True,
@@ -1173,7 +1181,7 @@ def build_and_publish_daily_qq_report(
         check=False,
     )
     if cp.returncode != 0:
-        raise RuntimeError(f"cortex-md-render failed (rc={cp.returncode}): {cp.stderr or cp.stdout}")
+        raise RuntimeError(f"md-render failed (rc={cp.returncode}): {cp.stderr or cp.stdout}")
 
     manifest_path = render_dir / "manifest.json"
     if manifest_path.is_file():

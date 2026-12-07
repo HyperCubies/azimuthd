@@ -13,4 +13,4 @@
 3. 半公开 QQ 群脱敏红线：
    - 发回 QQ 群 `{qq_group}` 的 C2C 汇报严禁夹带内部 `session_id`、`request_key`、Slack 频道／线程 ID、宿主机私密路径、凭据、无关群组信息，或 owner 在本 Slack 线程内明确要求仅限 Slack 留存的私密内容；也不要在发回 QQ 群的汇报中提及或解释后台新固化／沉淀了什么工作区脚本、工具路径或命令行用法（仅留在当前 Slack 线程供 owner 查看即可）。
 4. 仅在明确需要时再派下游子线程：
-   - 常规任务直接在本线程闭环完成；若上级或 owner 明确要求再拆子任务，可向本 Slack 频道派生新线程（`--mode c2c --destination new_thread --target '{{"platform":"slack","channel":"{slack_channel}"}}'`，默认继承频道默认模型 `{codex_model}`，仅在显式指定时覆盖 `--harness` / `--model`），并用 `cortex-watch child` 监控其向 `{self_session}` 回报。
+   - 常规任务直接在本线程闭环完成；若上级或 owner 明确要求再拆子任务，可向本 Slack 频道派生新线程（`--mode c2c --destination new_thread --target '{{"platform":"slack","channel":"{slack_channel}"}}'`，默认继承频道默认模型 `{worker_model}`，仅在显式指定时覆盖 `--harness` / `--model`），并用 `cortex-watch child` 监控其向 `{self_session}` 回报。

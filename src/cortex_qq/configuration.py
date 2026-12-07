@@ -75,11 +75,67 @@ def route_turn_timeout(route):
     return value
 
 
+def _native_executable(command):
+    """QL config requires an absolute path; leave install-time checks to doctor."""
+    import shutil
+    return str(Path(command)) if Path(command).is_absolute() else (
+        shutil.which(command) or str(Path(sys.executable).parent / command))
+
+
 def parse_route(route,root):
     from cortex_qq.configs import ControllerConfig
     if 'turn_timeout_seconds' in route:
         route_turn_timeout(route)
-    raw=deepcopy(route['configuration']);gid=str(route['group_id'])
+    from cortex.paths import resolve_codex_executable, resolve_agy_executable, resolve_python_executable
+    raw=deepcopy(route.get('configuration') or {});gid=str(route['group_id'])
+    binding=deepcopy((raw.get('bindings') or {}).get(gid) or {})
+    raw['bindings'] = {gid: binding}
+    if route.get('_schema_v3'):
+        providers = (root.get('providers') or {}).get('qq') or {}
+        for key in ('db_path', 'media_root', 'qqbot_base_url', 'bot_qq_id', 'reliable_intake'):
+            if key in route:
+                raw[key] = route[key]
+        for key in ('group_behavior', 'attachment_storage_mount'):
+            if key in route:
+                raw[key] = route[key]
+        if providers.get('napcat_base_url'):
+            raw.setdefault('napcat_base_url', providers['napcat_base_url'])
+        elif isinstance(providers.get('local_gateway'), dict):
+            raw.setdefault('napcat_base_url', None)
+        credential = providers.get('credential_file') or (providers.get('local_gateway') or {}).get('token_file')
+        if credential:
+            raw.setdefault('qq_gateway_credential_source', credential)
+        senders = route.get('authorized_senders') or raw.get('authorized_senders') or providers.get('authorized_senders')
+        if not senders:
+            senders = [v for v in (providers.get('owner_user_id'), root.get('qq_owner_user_id')) if v]
+        if senders:
+            raw['authorized_senders'] = senders
+        raw.setdefault('reliable_intake', True)
+        raw.setdefault('codex', {'executable': _native_executable(resolve_codex_executable(root))})
+        primary = (route.get('_model_spec') or {}).get('harness')
+        if route.get('agy_home') or primary == 'agy' or route.get('agent') == 'agy':
+            raw.setdefault('agy', {'executable': _native_executable(resolve_agy_executable(root)), 'project_id': 'local'})
+            if route.get('agy_home'):
+                raw['agy']['home'] = route['agy_home']
+        if route['scope'] == 'public':
+            raw['agy'] = {**raw['agy'], 'home': route['agy_home']}
+            raw['codex'].pop('base_instructions_config', None)
+        from cortex_qq.configs import GroupBinding
+        for key, field in GroupBinding.model_fields.items():
+            alias = field.validation_alias if isinstance(field.validation_alias, str) else key
+            if alias in route:
+                binding[alias] = route[alias]
+        binding.setdefault('env_path', str(Path(route['workspace'])/'.venv' if route['scope'] == 'public'
+                                           else Path(resolve_python_executable(root)).parent.parent))
+        if route['scope'] == 'public' and not Path(binding['env_path']).resolve().is_relative_to(Path(route['workspace']).resolve()):
+            binding['env_path'] = str(Path(route['workspace'])/'.venv')
+        if not binding.get('agent') and primary in ('codex', 'agy', 'dsh'):
+            binding['agent'] = primary
+        for key in ('codex', 'agy'):
+            if key in raw:
+                for field in ('model', 'effort', 'model_provider'):
+                    raw[key].pop(field, None)
+
     legacy_key = root.get('qq_legacy_behavior_key')
     if legacy_key and legacy_key != 'group_behavior' and legacy_key in raw:
         previous = raw.pop(legacy_key)
@@ -89,9 +145,14 @@ def parse_route(route,root):
     if raw.get('preference_learning'):
         raw['preference_learning'] = _normalize_preference_learning(raw['preference_learning'])
     raw['bindings']={gid:{**raw['bindings'][gid],'group_id':gid,'workspace':route['workspace'],
-                         'agent':route.get('agent',raw['bindings'][gid].get('agent','codex'))}}
+                         'agent':raw['bindings'][gid].get('agent', route.get('agent','codex')) if route.get('_schema_v3') else route.get('agent',raw['bindings'][gid].get('agent','codex'))}}
     selected = raw['bindings'][gid]
-    access = str(selected.setdefault('access', route['scope'])).strip().lower()
+    if (route.get('_schema_v3') and selected['agent'] in ('codex', 'agy', 'dsh')
+            and not any(key in selected for key in ('agent_process_status_reactions',
+                        'working_reaction_emoji_id', 'completion_reaction_emoji_id'))):
+        selected['agent_process_status_reactions'] = True
+    access = str(route.get('access') or selected.get('access') or route['scope']).strip().lower()
+    selected['access'] = access
     if route['scope'] == 'public' and access == 'semi_public':
         # A semi-public audience on a public host inherits the full public fence.
         selected['access'] = access = 'public'
@@ -106,7 +167,7 @@ def parse_route(route,root):
     # Native hosts run this Cortex generation, not a historical per-group source.
     raw['controller_runtime_prefix']=sys.prefix
     raw['controller_source_root']=str(Path(__file__).resolve().parents[1])
-    raw['cortex_db']=root['db_path'];raw['cortex_media_dir']=str(Path(root['state_dir'])/'inbound-media')
+    raw['cortex_db']=root.get('db_path') or root.get('db') or str(Path(root['state_dir'])/'core.sqlite3');raw['cortex_media_dir']=str(Path(root['state_dir'])/'inbound-media')
     raw['cortex_artifact_dir']=str(Path(root['state_dir'])/'artifacts')
     raw['cortex_renderer_url']=root.get('renderer_url')
     # Exact existing gateway identities are carried by routes, not recomputed
@@ -160,3 +221,130 @@ def session_route(route,config):
     if config.preference_learning and config.preference_learning.enabled:
         data.update(registry_config_for(config))
     return data
+
+
+def normalize_route(gid, entry, defaults, root, *, strict):
+    """Resolve QQ policy and paths without opening a legacy configuration file."""
+    from cortex.paths import resolve_state_dir
+    entry = deepcopy(entry)
+    embedded = entry.get('configuration') or {}
+    binding = (embedded.get('bindings') or {}).get(gid, {})
+    preset = entry.get('preset')
+    if preset is not None and preset != 'az_like':
+        raise ValueError(f'unknown QQ preset: {preset}')
+    access = entry.get('access')
+    if access is None:
+        access = 'public' if preset or entry.get('scope') == 'public' else binding.get('access', entry.get('scope'))
+    if access not in ('private', 'public', 'semi_public'):
+        raise ValueError(f'QQ group {gid} requires access private|semi_public|public')
+    if preset and access != 'public':
+        raise ValueError('az_like requires public access')
+    scope = 'public' if access == 'public' else 'private'
+    if strict and entry.get('scope', scope) != scope:
+        raise ValueError(f'QQ group {gid} scope conflicts with access')
+    mode = entry.get('session_mode') or ('per_request' if scope == 'public' else 'persistent')
+    if mode not in ('persistent', 'per_request') or (strict and scope == 'public' and mode != 'per_request'):
+        raise ValueError(f'invalid QQ group {gid} session_mode')
+    entry.update(group_id=gid, access=access, scope=scope, semi_public=access == 'semi_public', session_mode=mode)
+    qq_defaults = defaults.get('qq') or {}
+    thread_mode = entry.get('qq_thread_mode') or binding.get('qq_thread_mode')
+    if not thread_mode:
+        thread_mode = (qq_defaults.get('private_thread_mode', 'coordinator')
+                       if access == 'private' and mode == 'persistent' else 'routed')
+    if thread_mode not in ('coordinator', 'routed', 'direct'):
+        raise ValueError('invalid QQ thread mode')
+    entry['qq_thread_mode'] = thread_mode
+    if 'status_reactions' in entry and (strict or scope == 'public' and preset):
+        entry['agent_process_status_reactions'] = entry['status_reactions']
+    if scope == 'public' and (strict or preset):
+        entry['preset'] = 'az_like'
+        az_defaults = {
+            'subscription_modes': ['at'],
+            'qq_public_reply_reuse_seconds': 900,
+            'qq_public_unquoted_reuse_seconds': 180,
+            'qq_public_reuse_max_turns': 6,
+            'qq_text_forward_threshold': 450,
+            'qq_context_format': 'compact-v1',
+            'member_context_enabled': True,
+            'native_mentions_enabled': True,
+            'public_owner_model_switch': True,
+        }
+        for key, value in az_defaults.items():
+            entry.setdefault(key, binding.get(key, value))
+        aliases = {
+            'group_schedules': 'schedules_enabled',
+            'reply_reuse_seconds': 'qq_public_reply_reuse_seconds',
+            'unquoted_reuse_seconds': 'qq_public_unquoted_reuse_seconds',
+            'reuse_max_turns': 'qq_public_reuse_max_turns',
+            'text_forward_threshold': 'qq_text_forward_threshold',
+        }
+        for key, target in aliases.items():
+            if key in entry:
+                entry[target] = entry[key]
+        if type(entry.get('active_participation')) is bool:
+            entry['active_participation'] = {'enabled': entry['active_participation']}
+        entry['model_list_enabled'] = False
+    for key in ('workspace', 'codex_home', 'agy_home'):
+        if entry.get(key) and not Path(entry[key]).is_absolute():
+            raise ValueError(f'QQ group {gid} requires an absolute {key}')
+    if not strict:
+        if not entry.get('workspace'):
+            raise ValueError(f'qq group {gid} missing workspace')
+        return entry
+
+    if not gid.isdecimal() or int(gid) <= 0 or '/' in gid:
+        raise ValueError('QQ group ID must be positive')
+    if entry.get('legacy_config_path') or entry.get('configuration_source'):
+        raise ValueError('external QQ configuration requires route migrate-legacy')
+    data = Path(root.get('data_dir') or root.get('state_dir') or resolve_state_dir(root)).resolve()
+    if scope == 'public':
+        base = data / 'public' / gid
+        if base.resolve() != base:
+            raise ValueError(f'public group {gid} isolation directory traverses a symlink')
+        for key, name in (('workspace', 'workspace'), ('codex_home', 'codex-home'), ('agy_home', 'agy-home')):
+            entry.setdefault(key, str(base / name))
+            path = Path(entry[key])
+            if '..' in path.parts or path.resolve() != path:
+                raise ValueError(f'public group {gid} {key} must not traverse a symlink or ..')
+            if path.is_relative_to(data) and not path.is_relative_to(base):
+                raise ValueError(f'public group {gid} {key} outside its isolation directory')
+        entry['model_list_enabled'] = False
+    else:
+        work_base = Path(defaults.get('workspace_root') or data / 'workspaces').resolve()
+        if 'workspace_slug' in entry:
+            from .group_routes import workspace_location
+            workspace = workspace_location(root, defaults, entry['workspace_slug'])
+            if entry.get('workspace', workspace) != workspace:
+                raise ValueError('QQ workspace root changed; preserve the existing binding before editing')
+            entry['workspace'] = workspace
+            entry['_workspace_confined'] = True
+        entry.setdefault('workspace', str(work_base / ('qq-' + gid)))
+        if entry['workspace'] == str(work_base / ('qq-' + gid)):
+            if not Path(entry['workspace']).resolve().is_relative_to(work_base):
+                raise ValueError(f'QQ group {gid} inferred workspace escaped defaults.workspace_root')
+    opt = (root.get('providers') or {}).get('qq') or {}
+    state = (data / 'public' / gid / 'state') if scope == 'public' else (data / 'qq' / gid)
+    entry.setdefault('db_path', embedded.get('db_path') or str(state / 'history.sqlite3'))
+    entry.setdefault('archive_source', entry['db_path'])
+    entry.setdefault('media_root', embedded.get('media_root') or str(state / 'media'))
+    for key, outer in (('qqbot_base_url', 'base_url'), ('bot_qq_id', 'bot_user_id')):
+        value = embedded.get(key) or opt.get(outer)
+        if value is not None:
+            entry.setdefault(key, value)
+    entry.setdefault('reliable_consumer_id', (embedded.get('reliable_consumer_ids') or {}).get(gid) or f'qq:{gid}')
+    entry.setdefault('reliable_consumer_channel', (embedded.get('reliable_consumer_channels') or {}).get(gid) or gid)
+    entry['_schema_v3'] = True
+    return entry
+
+
+def ensure_route_dirs(route):
+    """Create runtime-owned directories only when attaching a live QQ route."""
+    for field in ('workspace', 'codex_home', 'agy_home', 'media_root', 'db_path'):
+        path = route.get(field)
+        if path:
+            dest = Path(path).parent if field == 'db_path' else Path(path)
+            if ((route.get('access') == 'public' and field in ('workspace', 'codex_home', 'agy_home'))
+                    or (field == 'workspace' and route.get('_workspace_confined'))):
+                if dest.resolve() != dest:
+                    raise ValueError('isolated runtime path traverses a symlink')
+            dest.mkdir(mode=0o700, parents=True, exist_ok=True)

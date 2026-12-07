@@ -386,7 +386,7 @@ class ActivityService:
         routes_path = Path(
             core_config.get("routes_file") or (self.state_dir / "routes.json")
         )
-        self.route_table = RouteTable(routes_path)
+        self.route_table = RouteTable(routes_path,root=core_config)
         default_host = core_config.get("host", "127.0.0.1")
         default_port = core_config.get("port", 18184)
         self.api_base_url = str(core_config.get("api_base_url") or f"http://{core_config.get('bind', f'{default_host}:{default_port}')}")

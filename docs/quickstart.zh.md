@@ -103,3 +103,40 @@ Slack／QQ：`!update status` 看状态，`!update check` 即时检查。owner �
 QQ 同时识别 `/update` 和 `！update`。Slack 原生 `/update` 需采用配套 app
 manifest（已有 app 重授权 `commands` scope），结果发到发起频道。
 `azimuth-task update-status --json` 按当前任务租约只读。
+
+### 聊天里自助上手
+
+连接后先发 !help（或 !h），不用登录模型也能看速览。用 !help commands
+查命令、!help models 查模型、!help integrate 查如何接入自己的流程。
+也可以直接问助手；它会查询本实例，给出可复制的命令，不会代你切换。
+
+!m 查看模型；目录开放时用 !m list。具备切换权限时，用
+!m HARNESS/MODEL 指定引擎和模型，例如目录里确有该项时可用
+!m dsh/deepseek-v4-pro。Slack 更改之后新建线程的默认模型；
+QQ 通常修改群默认，私域引用旧对话执行时只切换该对话。想调整表达
+习惯可发 !calibrate，见[校准说明](audience-calibration.md)。
+
+## 配置模型与路由
+
+私域 QQ 默认是协调工作台，可以直接问「哪些活在跑」「把过程发成一张卡」。
+配置 QQ owner 后可用聊天预览并确认加群、改模式；公开社群用
+`access: "public"` 与 `preset: "az_like"`。见 [QQ 接入指南](qq-adapter.zh.md)。
+
+`routes.json` 决定 Slack 新线程、QQ 新会话的默认模型。已有会话保留原生绑定；
+未锁定的会话只在 harness 和 provider 均不变时跟随角色升级。`default` 模型 ID
+表示交给 harness 自己选择原生默认。
+
+- `azimuthctl init --harness codex --model MODEL --effort medium` 初始化默认角色。
+- `azimuthctl models status` 查看角色、解析结果和本地可用性证据；
+  `azimuthctl models list --live` 查询实际模型目录。
+- `azimuthctl models set-role worker codex/MODEL` 修改角色；
+  `azimuthctl route show slack:CHANNEL` 查看各层配置及最终来源。
+- `azimuthctl route set-model slack:CHANNEL role:worker` 绑定角色；`reset` 恢复继承。
+- `azimuthctl qq groups` 查看网关可见群；`azimuthctl qq add-group 123456 --access private --authorized-sender 234567`
+  登记群。先在 `providers.qq.bot_user_id` 设置机器人账号；使用非默认网关时设置 `base_url`。
+  未显式指定隔离路径的公开群使用 `data_dir/public/GROUP/` 下各自的工作区和模型家目录。
+
+上述命令可用 `--config PATH` 指定实例。已有部署先运行
+`azimuthctl route migrate-legacy --config PATH --output candidate.json --audit-report audit.json`，
+逐项查看模型差异和公开群路径变化。省略 `--apply` 时只写候选与报告，不修改现网路由或旧数据库。
+候选会保留已有部署字段，不应公开分享。

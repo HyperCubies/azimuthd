@@ -1,6 +1,7 @@
 """Resumable channel setup: validate, create, route, verify, then invite."""
 import json
 import os
+from pathlib import Path
 import re
 import time
 
@@ -38,6 +39,45 @@ def _workspace_common_tags(routes, preferences_data, target, *, exclude_channel=
     if not common:
         return []
     return [tag for tag in sibling_tag_lists[0] if tag in common]
+
+
+def _route_table(cfg):
+    """A v3 host registers the channel in Core before inviting its first user."""
+    from cortex.routes import RouteTable
+    core_db = cfg.get('cortex_db')
+    if not core_db:
+        return None
+    config = Path(core_db).parent/'config.json'
+    if not config.is_file():
+        return None
+    root = json.loads(config.read_text(encoding='utf-8'))
+    path = root.get('routes_file') or root.get('routes_path') or (config.parent/'routes.json')
+    path = config.parent / path
+    if not path.is_file():
+        return None
+    table = RouteTable(path, root=root)
+    return table if table.data['schema_version'] == 3 else None
+
+
+def _register_core_channel(table, cid, workspace):
+    from cortex.routes import canonical_document, edit_routes
+    def register(raw):
+        doc = canonical_document(raw, root=table.root)
+        slack = doc['platforms'].setdefault('slack', {}).setdefault('channels', {})
+        current = slack.get(cid)
+        if current:
+            home = current.get('codex_home') or (doc['defaults'].get('slack') or {}).get('codex_home')
+            if (current.get('workspace'), home) != identity(workspace):
+                from cortex_slack.ops.slack_actions import ActionError
+                raise ActionError('existing_channel_workspace_mismatch')
+            return doc
+        # Do not pin a model value. The first intake and all future new
+        # threads resolve the declared platform/global defaults.
+        slack[cid] = workspace
+        return doc
+    edit_routes(table.path, table.root, register)
+    table.reload()
+    return table.slack_channel(cid, enabled_only=False)
 
 
 def provision(api, name, workspace_name, private=True, *, workspace=None, codex_home=None, tags=None):
@@ -134,18 +174,31 @@ def provision(api, name, workspace_name, private=True, *, workspace=None, codex_
             inherited_tags = _workspace_common_tags(
                 current_routes, latest_preferences, target, exclude_channel=channel['id']
             )
-            api.workspace(channel, **target, only_if_unset=True)
-            policy = policy_for_channel(channel['id'], policies_path, register=True)
-            mode = register_mode(channel['id'], api.cfg.get('reply_modes_file', api.control_root / 'reply-modes-v2.json'))
+            unified = _route_table(api.cfg)
+            if unified:
+                entry = _register_core_channel(unified, channel['id'], target)
+                from cortex_slack.ops.session_policies import DEFAULT_POLICY
+                values = {**(unified.defaults.get('slack') or {}), **entry}
+                policy = {'scope': values.get('session_scope', 'thread'),
+                          **{key: values.get(key, DEFAULT_POLICY[key]) for key in ('rotation','timezone')}}
+                mode = values.get('reply_mode', 'all')
+            else:
+                api.workspace(channel, **target, only_if_unset=True)
+                policy = policy_for_channel(channel['id'], policies_path, register=True)
+                mode = register_mode(channel['id'], api.cfg.get('reply_modes_file', api.control_root / 'reply-modes-v2.json'))
             preference_profile = preferences.register_profile(
                 api.cfg, channel['id'], channel['name'], tags=tags, default_tags=inherited_tags
             )
 
             def verify_configuration():
                 configuration_health(api.cfg, api.control_root)
-                if (api.workspace(channel)['workspace'] != target
-                        or api.session_policy(channel)['policy'] != policy
-                        or api.reply_mode(channel)['mode'] != mode):
+                if unified:
+                    entry = unified.slack_channel(channel['id']) or {}
+                    if (entry.get('workspace'), entry.get('codex_home')) != identity(target):
+                        raise ActionError('configuration_verification_failed')
+                elif (api.workspace(channel)['workspace'] != target
+                      or api.session_policy(channel)['policy'] != policy
+                      or api.reply_mode(channel)['mode'] != mode):
                     raise ActionError('configuration_verification_failed')
                 if api.cfg.get('profile_preferences_file'):
                     current_preferences = preferences.load(api.cfg['profile_preferences_file'], api.cfg)

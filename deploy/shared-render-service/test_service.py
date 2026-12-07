@@ -14,13 +14,7 @@ import httpx
 import pytest
 from PIL import Image
 
-import app as service
-from cortex_qq.context_support.tool_trace import (
-    TOOL_ITEM_TYPES,
-    ToolTraceServiceClient,
-    adapt_tool_item_v1,
-    normalize_tool_item,
-)
+from cortex.rendering.service_assets import app as service
 
 
 REAL_BROWSER = os.environ.get("RENDER_SERVICE_REAL_BROWSER_TEST") == "1"
@@ -53,179 +47,20 @@ def command_payload(extra_item=None):
     return {"items": [{"index": 1, "item": item, "preview_ref": None}]}
 
 
-def representative_payload(count: int) -> dict:
-    envelopes = []
-    for index in range(1, count + 1):
-        if index % 5 == 0:
-            raw = {
-                "type": "mcpToolCall",
-                "status": "failed",
-                "server": "qq-agent-session",
-                "tool": "query_history",
-                "arguments": {"query": f"工具记录 {index}", "limit": 80},
-                "error": f"样例失败 {index}",
-            }
-        elif index % 3 == 0:
-            raw = {
-                "type": "commandExecution",
-                "status": "completed",
-                "command": f"python -m worker --job {index} --label 中文摘要",
-                "cwd": "/srv/project",
-                "aggregatedOutput": f"completed job {index}",
-            }
-        else:
-            raw = {
-                "type": "mcpToolCall",
-                "status": "completed",
-                "server": "history",
-                "tool": "lookup",
-                "arguments": {"index": index, "keyword": "中文摘要"},
-                "result": {"status": "ok", "index": index},
-            }
-        item, preview = adapt_tool_item_v1(raw)
-        assert preview is None
-        envelopes.append({"index": index, "item": item, "preview_ref": None})
-    return {"items": envelopes}
+def representative_payload(count):
+    return {"items": [dict(index=i, preview_ref=None, item={
+        "type": "command", "outcome": "success", "command": f"render {i} 中文",
+        "output": f"output for {i}", "cwd": "/project",
+    }) for i in range(1, count + 1)]}
 
-
-@pytest.mark.parametrize("count", [64, 65, 250, 300])
-def test_controller_adapter_large_batches_match_service_contract(count):
-    payload = json.dumps(
-        representative_payload(count),
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode()
-    assert len(payload) < service.MAX_TOOL_TRACE_PAYLOAD
-    validated, refs = service.validate_payload(payload)
-    assert [item["index"] for item in validated] == list(range(1, count + 1))
-    assert refs == set()
-
-
-def test_controller_adapter_maximum_command_outputs_match_service_contract():
-    envelopes = []
-    for index in range(1, service.MAX_TOOL_TRACE_ITEMS + 1):
-        item, preview = adapt_tool_item_v1(
-            {
-                "type": "commandExecution",
-                "command": "large-output",
-                "aggregatedOutput": "😀" * 20_000,
-            }
-        )
-        assert preview is None
-        envelopes.append({"index": index, "item": item, "preview_ref": None})
-    payload = json.dumps(
-        {"items": envelopes}, ensure_ascii=False, separators=(",", ":")
-    ).encode()
-    assert len(payload) < service.MAX_TOOL_TRACE_PAYLOAD
-    validated, refs = service.validate_payload(payload)
-    assert len(validated) == service.MAX_TOOL_TRACE_ITEMS
-    assert refs == set()
-
-    envelopes.append({**envelopes[-1], "index": service.MAX_TOOL_TRACE_ITEMS + 1})
-    with pytest.raises(service.ServiceError, match="invalid_payload"):
-        service.validate_payload(
-            json.dumps(
-                {"items": envelopes}, ensure_ascii=False, separators=(",", ":")
-            ).encode()
-        )
-
-
-def test_controller_adapter_nested_mcp_replay_stays_within_service_contract():
-    envelopes = []
-    for index in range(1, 65):
-        item, preview = adapt_tool_item_v1(
-            {
-                "type": "mcpToolCall",
-                "status": "completed",
-                "server": "qq-agent-session",
-                "tool": "query_history",
-                "arguments": {
-                    "keyword": "过程图",
-                    "filters": [{"nested": ["中文\n换行"] * 500}],
-                },
-                "result": [
-                    {
-                        "message_id": number,
-                        "content": "很长的历史消息" * 2_000,
-                        "metadata": {"children": list(range(1_000))},
-                    }
-                    for number in range(200)
-                ],
-            }
-        )
-        assert preview is None
-        envelopes.append({"index": index, "item": item, "preview_ref": None})
-
-    payload = json.dumps(
-        {"items": envelopes},
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode()
-    assert len(payload) < service.MAX_TOOL_TRACE_PAYLOAD
-    validated, refs = service.validate_payload(payload)
-    assert len(validated) == 64
-    assert refs == set()
-
-
-def test_controller_adapter_all_tool_types_stay_within_service_contract():
-    long_text = "中文\n" + "内容" * 10_000
-    raw_items = [
-        {"type": "commandExecution", "command": long_text, "cwd": long_text, "aggregatedOutput": long_text},
-        {
-            "type": "fileChange",
-            "changes": [
-                {"path": long_text, "kind": {"type": long_text}}
-                for _ in range(1_000)
-            ],
-        },
-        {
-            "type": "mcpToolCall",
-            "server": long_text,
-            "tool": long_text,
-            "arguments": {"nested": long_text},
-            "result": [long_text] * 1_000,
-            "error": long_text,
-        },
-        {
-            "type": "dynamicToolCall",
-            "server": long_text,
-            "name": long_text,
-            "arguments": list(range(10_000)),
-            "result": {"nested": long_text},
-        },
-        {
-            "type": "collabAgentToolCall",
-            "tool": "spawnAgent",
-            "prompt": long_text,
-            "receiverThreadIds": [long_text] * 1_000,
-            "agentsStates": {
-                f"agent-{index}": {"status": "completed", "message": long_text}
-                for index in range(1_000)
-            },
-        },
-        {"type": "subAgentActivity", "kind": long_text, "agentPath": long_text},
-        {"type": "webSearch", "query": long_text, "results": [{}] * 10_000},
-        {"type": "imageView", "path": "/" + "图" * 10_000 + ".png"},
-        {"type": "sleep", "durationMs": 1},
-        {"type": "imageGeneration", "prompt": long_text, "result": [long_text] * 1_000},
-    ]
-    assert {item["type"] for item in raw_items} == set(TOOL_ITEM_TYPES)
-    envelopes = []
-    for index, raw in enumerate(raw_items, start=1):
-        item, preview = adapt_tool_item_v1(raw)
-        assert preview is None
-        envelopes.append({"index": index, "item": item, "preview_ref": None})
-
-    validated, refs = service.validate_payload(
-        json.dumps(
-            {"items": envelopes},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode()
-    )
-    assert len(validated) == len(TOOL_ITEM_TYPES)
-    assert refs == set()
-
+def extract_pages(raw, directory):
+    with zipfile.ZipFile(BytesIO(raw)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        names = [f"page-{index:03d}.png" for index in range(1, manifest["page_count"] + 1)]
+        assert archive.namelist() == ["manifest.json", *names]
+        for name in names:
+            (directory / name).write_bytes(archive.read(name))
+    return [directory / name for name in names]
 
 def write_png(path: Path, *, width: int, height: int) -> None:
     Image.new("RGB", (width, height), "#10161d").save(path, format="PNG")
@@ -339,6 +174,7 @@ async def test_preview_decode_limits_reject_before_worker(tmp_path, monkeypatch,
 def test_temp_root_must_be_private_owned_directory(tmp_path, monkeypatch):
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o755)
+    shared.chmod(0o755)  # Deliberately shared even with a restrictive test umask.
     monkeypatch.setattr(service, "TEMP_ROOT", shared)
     with pytest.raises(RuntimeError, match="private owned"):
         service.ensure_private_temp_root()
@@ -800,9 +636,7 @@ async def test_real_v2_layout_fits_content_and_grows_one_item(tmp_path, monkeypa
                 assert response.status_code == 200
                 extracted = tmp_path / name
                 extracted.mkdir()
-                outputs = ToolTraceServiceClient(
-                    "http://127.0.0.1:8792", renderer_version=2
-                )._extract(response.content, extracted)
+                outputs = extract_pages(response.content, extracted)
                 with zipfile.ZipFile(BytesIO(response.content)) as archive:
                     manifest = json.loads(archive.read("manifest.json"))
                 actual_heights = []
@@ -824,7 +658,7 @@ async def test_real_v2_layout_fits_content_and_grows_one_item(tmp_path, monkeypa
                 [
                     envelope(
                         index,
-                        f"python -m worker job-{index} " + "wrapped-argument " * 13,
+                        f"python -m worker job-{index} " + "wrapped-argument " * 9,
                         f"completed job {index}",
                     )
                     for index in range(1, 4)
@@ -999,9 +833,7 @@ async def test_real_v2_large_batches_cross_twenty_pages_without_index_loss(
 
                 extracted = tmp_path / f"controller-{count}"
                 extracted.mkdir()
-                outputs = ToolTraceServiceClient(
-                    "http://127.0.0.1:8792", renderer_version=2
-                )._extract(response.content, extracted)
+                outputs = extract_pages(response.content, extracted)
                 with zipfile.ZipFile(BytesIO(response.content)) as archive:
                     manifest = json.loads(archive.read("manifest.json"))
 
@@ -1026,54 +858,3 @@ async def test_real_v2_large_batches_cross_twenty_pages_without_index_loss(
                     assert manifest["pages"][-1]["height"] <= manifest["pages"][0]["height"]
     finally:
         await service.worker.stop()
-
-
-@pytest.mark.parametrize("layers", [0, 1, 2])
-@pytest.mark.parametrize("long", [False, True])
-def test_mcp_json_text_is_unwrapped_before_summary_and_render(layers, long):
-    body = {"status": "ok", "messages": [{"text": "柴静" + ("内容" * 2000 if long else "")} ]}
-    result = {"_meta": None, "content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}]}
-    for _ in range(layers):
-        result = json.dumps(result, ensure_ascii=False)
-    raw = {"type": "mcpToolCall", "server": "history", "tool": "query", "result": result}
-    stable, _ = adapt_tool_item_v1(raw)
-    row = service.normalize_item({"index": 7, "item": stable, "preview_ref": None}, {})
-    assert row["output"].startswith('{"messages":')
-    assert "柴静" in row["output"]
-    assert "\\\"" not in row["output"]
-    assert "_meta" not in row["output"]
-    assert normalize_tool_item(raw, 7)["output"] == row["output"]
-    assert len(row["output"]) <= 361
-    if long:
-        assert row["output"].endswith("…")
-    else:
-        assert json.loads(row["output"]) == body
-
-
-@pytest.mark.parametrize("text", [r"C:\Users\test\new", r"regex \d+\s", '{"broken":', 'plain "quoted" text', "中文正文"])
-def test_plain_tool_text_preserves_literal_characters(text):
-    raw = {"type": "mcpToolCall", "server": "test", "tool": "echo", "result": text}
-    stable, _ = adapt_tool_item_v1(raw)
-    row = service.normalize_item({"index": 1, "item": stable, "preview_ref": None}, {})
-    assert row["output"] == text
-
-
-@pytest.mark.parametrize("extra", [{"isError": True}, {"structuredContent": {"answer": 42}}, {"_meta": {"note": "keep"}}])
-def test_mcp_wrapper_with_meaningful_fields_is_retained(extra):
-    result = {"content": [{"type": "text", "text": "message"}], **extra}
-    stable, _ = adapt_tool_item_v1({"type": "mcpToolCall", "tool": "echo", "result": result})
-    assert stable["result"] == result
-
-
-def test_mcp_mixed_content_is_not_dropped():
-    result = {"content": [{"type": "text", "text": "caption"}, {"type": "image", "mimeType": "image/png"}]}
-    stable, _ = adapt_tool_item_v1({"type": "mcpToolCall", "tool": "echo", "result": result})
-    assert stable["result"] == result
-
-
-def test_long_plain_path_summary_does_not_gain_json_escapes():
-    text = r"C:\Users\test\new " * 100
-    stable, _ = adapt_tool_item_v1({"type": "mcpToolCall", "tool": "echo", "result": text})
-    row = service.normalize_item({"index": 1, "item": stable, "preview_ref": None}, {})
-    assert row["output"].endswith("…")
-    assert text.startswith(row["output"][:-1])

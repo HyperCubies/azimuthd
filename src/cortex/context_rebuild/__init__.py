@@ -30,7 +30,7 @@ THRESHOLDS = {
     'hydrogen': 1500,
     'neon': 1800,
     'carbon': 600,
-    'gemini-3.8-flash': 300,
+    'gemini-flash': 300,
 }
 GPT_IDLE_SECONDS = 5400  # 90m, owner-selected.
 
@@ -84,8 +84,8 @@ def policy(session):
         family = 'neon'
     elif 'carbon' in model:
         family = 'carbon'
-    elif 'gemini-3.8-flash' in model:
-        family = 'gemini-3.8-flash'
+    elif re.search(r'gemini-\d+(?:\.\d+)*-flash(?:-|$)', model):
+        family = 'gemini-flash'
     elif model.startswith(('gpt-', 'o1', 'o3', 'o4')) and (
         provider == 'openai' or (session.harness == 'codex' and not provider)
     ):

@@ -18,7 +18,7 @@ from cortex.store import Store
 
 
 TOOLS = {"code-view", "data-peek", "run-compact", "ro-sql", "safe-rm",
-         "doc-view", "trace-view", "trace-search"}
+         "doc-view", "trace-view", "trace-search", "markdown-images"}
 
 
 @pytest.fixture
@@ -59,7 +59,8 @@ def test_default_catalog_and_no_reverse_dependency():
     registry = Registry.scan()
     assert set(registry.catalog([("local", "private")])) == TOOLS
     for tier in ("semi_public", "public"):
-        assert registry.catalog([("local", tier)]) == {}
+        assert set(registry.catalog([("ungranted", tier)])) == {"markdown-images"}
+        assert [v["invocation"] for v in registry.catalog([("ungranted", tier)])["markdown-images"]["commands"]] == ["md-render health", "md-render render"]
     for file in Path(azimuthd_tools.__file__).parent.glob("*.py"):
         for node in ast.walk(ast.parse(file.read_text())):
             imported = ([n.name for n in node.names] if isinstance(node, ast.Import)
@@ -103,7 +104,8 @@ def test_six_local_cli(tmp_path, command):
         pdf.touch()
         assert "azimuthd[docs]" in command("doc-view", "outline", pdf, status=1)
         for name in TOOLS:
-            assert "usage:" in command("azimuth-" + name, "--help")
+            alias = "azimuth-md-render" if name == "markdown-images" else "azimuth-" + name
+            assert "usage:" in command(alias, "--help")
         assert "Operation unavailable" in command("ro-sql", "--help", status=1,
                                                   extra={"CORTEX_PUBLIC_SESSION":"1"})
     scratch = tmp_path / "data-workspace"

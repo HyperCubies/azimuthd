@@ -229,3 +229,26 @@ def prepare_daily_report(payload: Any, resources: dict[str, tuple[str, str]]) ->
         "max_height": 2000,
         "min_height": 128,
     }
+
+
+def prepare_markdown(payload: Any, resources: dict[str, tuple[str, str]]) -> dict[str, Any]:
+    """Validate the Markdown envelope; Node owns math-aware content parsing."""
+    payload = _exact_fields(payload, required={"title", "markdown"}, optional={"metadata", "layout"})
+    layout = payload.get("layout", "portrait")
+    if layout not in ("portrait", "landscape"):
+        raise DailyReportError("invalid_markdown_layout")
+    markdown = _string(payload["markdown"], maximum=MAX_REPORT_BYTES)
+    if len(markdown.encode("utf-8")) > MAX_REPORT_BYTES:
+        raise DailyReportError("markdown_too_large")
+    return {
+        "title": _string(payload["title"], maximum=MAX_TITLE_CHARS),
+        "metadata": _metadata(payload.get("metadata")),
+        "markdown": markdown,
+        "charts": [],
+        "resources": [{"ref": ref, "path": path, "mime": mime} for ref, (path, mime) in resources.items()],
+        # Restore the original QQ geometry; Slack explicitly opts into landscape.
+        "width": 1200 if layout == "portrait" else 1600,
+        "max_width": 2400,
+        "page_height": 2000 if layout == "portrait" else 900,
+        "max_height": 2000, "min_height": 128,
+    }

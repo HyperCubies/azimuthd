@@ -22,21 +22,25 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 ADAPTERS = {'cortex_slack', 'cortex_qq'}
 CORE = {'azimuthd_tools', 'cortex', 'cortex_harness', 'cortex_input', 'cortex_router'}
-PUBLIC_TREES = ('src', 'packages', 'deploy', 'docs', '.github')
+PUBLIC_TREES = ('src', 'packages', 'deploy', 'docs', 'examples', '.github')
 PUBLIC_TESTS = (
     'test_claude_harness.py',
     'test_onboarding_and_mock.py',
     'test_update.py',
     'test_qq_local_gateway.py',
     'test_calibration.py',
+    'test_self_help.py',
     'test_task_mcp_startup.py',
     'test_public_snapshot.py',
+    'test_render_runtime_and_plugin.py',
     'test_policy_packs.py',
     'test_events_sdk.py',
     'test_plugins_sdk.py',
+    'test_example_plugins.py',
     'test_bundled_cli_and_presets.py',
     'test_dreaming_engine.py',
     'test_release_audit.py',
+    'test_routes_v3.py',
     'test_release_security_boundaries.py',
     'test_platform_registry.py',
     'test_slack_listener_boundary.py',
@@ -80,10 +84,23 @@ def public_path(path):
 
 def privacy_findings(rel, data):
     file = rel.as_posix()
-    issues = [dict(kind="privacy", file=file, line=0)] if PRIVATE.search(file) else []
+    # The official example shares a name with a deployment label. Only its
+    # own files, public guide links and fixture may use the plain name.
+    review_example = "independent-" "review"
+    portable = re.sub(r"^azimuthd-[^/]+/", "", file)
+    official_example = portable in {
+        "docs/writing-plugins.md", "docs/writing-plugins.zh.md",
+        "examples/plugins/README.md", "tests/cortex/test_example_plugins.py",
+    } or portable.startswith(f"examples/plugins/{review_example}/")
+
+    def private(value):
+        return any(not official_example or match.group().lower() != review_example
+                   for match in PRIVATE.finditer(value))
+
+    issues = [dict(kind="privacy", file=file, line=0)] if private(file) else []
     issues.extend(dict(kind="privacy", file=file, line=n)
                   for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1)
-                  if PRIVATE.search(line))
+                  if private(line))
     return issues
 
 

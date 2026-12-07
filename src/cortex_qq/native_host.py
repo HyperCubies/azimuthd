@@ -179,6 +179,9 @@ class NativeHost(BaseNativeHost):
         for gid,route in entries.items():
             if gid in self.runtimes:continue
             cfg=configs[gid];binding=cfg.bindings[gid]
+            if route.get('_schema_v3'):
+                from .configuration import ensure_route_dirs
+                ensure_route_dirs(route)
             origin=route['archive_source']
             if origin not in self.domains:
                 await self.migration.source_on_host(origin,gid,pr_workflow=source_configs[origin].pr_workflow is not None)
@@ -212,6 +215,8 @@ class NativeHost(BaseNativeHost):
         self.activity_groups.clear();self.activity_providers.clear()
         for gid,runtime in self.runtimes.items():
             group_cfg=runtime.config.bindings[gid].model_dump(mode='json')
+            group_cfg['public'] = runtime.route.get('access') == 'public'
+            group_cfg['model_roles'] = runtime.route.get('model_roles')
             for opt in ('qq_thread_mode','coordinator_slack_channel','progress_box_interval_seconds','progress_box_render_image'):
                 if runtime.route.get(opt) is not None:
                     group_cfg[opt]=runtime.route[opt]
@@ -225,6 +230,7 @@ class NativeHost(BaseNativeHost):
                 self.activity_groups,
                 renderer_url=self.root.get('renderer_url'),
                 state_dir=self.root.get('state_dir'),
+                model_config=self.root,
             )
 
     async def start(self):

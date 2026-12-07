@@ -22,3 +22,9 @@ safe_rm = partial(_run, "safe_rm")
 doc_view = partial(_run, "doc_view")
 trace_view = partial(_run, "trace_view")
 trace_search = partial(_run, "trace_search")
+
+
+def md_render():
+    # Unlike the eight local-only tools, this validates workspace and transport
+    # boundaries itself. The host registry still decides operation permissions.
+    return import_module(".md_render", __package__).main()

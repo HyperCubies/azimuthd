@@ -101,7 +101,7 @@ def build_runner(cfg, *, harness=None, model=None):
                     _copy_login(paths.resolve_agy_cli_dir(settings) / "antigravity-oauth-token",
                                 work / ".gemini/antigravity-cli/antigravity-oauth-token")
                     parsed = await providers.run_agy_structured(
-                        prompt, system_prompt=system, model=chosen or providers.AGY_FAST_MODEL,
+                        prompt, system_prompt=system, model=chosen,
                         executable=settings.get("executable") or paths.resolve_agy_executable(settings),
                         env={**env, "HOME": base, "XDG_CONFIG_HOME": str(work / "config")},
                         temp_root=base, timeout=100, no_tools=True)

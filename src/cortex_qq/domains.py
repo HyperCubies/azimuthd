@@ -83,7 +83,7 @@ class SourceDomain:
                 if not self.host.core.active_turn(session.session_id):
                     if choice is not None:
                         from cortex.model_selection import apply_choice
-                        session=apply_choice(replace(session,config={**session.config,'session_choice':choice,'scheduled_isolated':True}),choice)
+                        session=apply_choice(replace(session,config={**session.config,'scheduled_isolated':True}),choice,bind=True)
                     else:
                         session=replace(session,config={**session.config,'scheduled_isolated':True})
                     self.host.core.put_session(session,default_mode=session.config.get('input_mode','steer'))

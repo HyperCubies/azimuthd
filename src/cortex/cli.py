@@ -558,12 +558,27 @@ def main(argv=None):
     from .dreaming import cli as dream_cli
     from .plugins import cli as plugins_cli
     from .events import cli as events_cli
-    from . import onboarding
+    from . import onboarding, route_cli
     from .update import cli as update_cli
+    from .rendering import cli as render_cli
+    serve_cmd = sub.add_parser("serve", help="Run standalone Core and manage an installed local renderer")
+    serve_cmd.add_argument("--config", type=Path)
     from .adapters import mock_cli
-    for module in (policy_packs, dream_cli, plugins_cli, events_cli, onboarding, mock_cli, update_cli):
+    for module in (policy_packs, dream_cli, plugins_cli, events_cli, onboarding, mock_cli, render_cli, update_cli, route_cli):
         module.register(sub)
     args = parser.parse_args(argv)
+    if args.command == "serve":
+        from .adapters.local_api import serve
+        from .onboarding import config_path, _read, runtime_paths
+        file = config_path(args.config)
+        try:
+            cfg = _read(file)
+            data, routes, _ = runtime_paths(file, cfg)
+            cfg = {**cfg, "data_dir": str(data), "state_dir": str(data), "routes_path": str(routes), "_config_path": str(file)}
+            with render_cli.startup_signals(), render_cli.managed_config(cfg) as active:
+                return serve(active)
+        except (ValueError, OSError, RuntimeError) as exc:
+            parser.exit(1, f"serve: {exc}\n")
     if hasattr(args, 'handler'):
         try:
             result = args.handler(args)

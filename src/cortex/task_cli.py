@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 
+from .contracts import TASK_HELP_TOPICS
 from .task_identity import resolve_task_token
 
 
@@ -120,6 +121,15 @@ def main(argv=None):
         t.add_argument('--query')
         sub.add_parser('update-status', help='Read Azimuthd update state').add_argument('--json', action='store_true')
         sub.add_parser('docs', help='Read the action and API contract')
+        help_cmd = sub.add_parser('help', help='Read this conversation’s current Azimuthd help')
+        help_cmd.add_argument('topic', nargs='?', default='overview', choices=TASK_HELP_TOPICS)
+        help_cmd.add_argument('--json', action='store_true')
+
+        sub.add_parser('subthreads', help='Read same-group QQ coordinator background milestones')
+        sub.add_parser('qq-groups', help='Discover gateway groups as the private QQ owner')
+        json_args(sub.add_parser('qq-route-preview', help='Preview add-group/set-mode; show the confirmation phrase'))
+        apply_qq = sub.add_parser('qq-route-apply', help='Apply a QQ route preview after a later owner confirmation')
+        apply_qq.add_argument('preview_id')
         op = sub.add_parser('op', help='Call an adapter operation; read docs for its schema',
                             description='Call a task-bound adapter operation (e.g. QQ forward.search or forward.quote). '
                                         'Run cortex-task docs or cortex-task op catalog for schemas.')
@@ -160,6 +170,9 @@ def main(argv=None):
         request = partial(get_result, base=api, token=args.token)
         cmd = args.command
         prefix = '/cortex/v1/'
+        if cmd == 'help':
+            data = request(prefix + 'help', query={'topic': args.topic, 'format': 'json' if args.json else 'text'})
+            return data if args.json else HistoryOutput(data)
         if cmd == 'history':
             from .history_query import encode, text_page
             data = request(prefix + cmd, query={k: v for k, v in vars(args).items()
@@ -171,6 +184,14 @@ def main(argv=None):
             return request(prefix + 'operation', method='POST', body={'operation': args.name, 'payload': payload(args)})
         if cmd == 'update-status':
             return request(prefix + 'update')
+        if cmd == 'subthreads':
+            return request(prefix + 'subthreads')
+        if cmd == 'qq-groups':
+            return request(prefix + 'qq/groups')
+        if cmd == 'qq-route-preview':
+            return request(prefix + 'qq/groups/preview', method='POST', body=payload(args))
+        if cmd == 'qq-route-apply':
+            return request(prefix + 'qq/groups/apply', method='POST', body={'preview_id': args.preview_id})
         if cmd == 'status':
             return request(prefix + 'status/' + segment(args.delivery_id), query={'version': args.version, 'wait': args.wait})
         if cmd == 'retry':

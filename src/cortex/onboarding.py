@@ -130,16 +130,21 @@ def initialize(args):
         config['harnesses']['dsh'] = {'executable': dsh}
     if dream:
         config['dreaming_config'] = str(dream)
+    from .model_roles import DEFAULT_ROLES
+    model = {'harness': harness, 'model': getattr(args, 'model', None) or 'default'}
+    if getattr(args, 'effort', None):
+        model['effort'] = args.effort
     routing = {
-        'schema_version': 2,
-        'defaults': {'workspace': str(workspace), 'policy_packs': policy, 'preferred_harness': harness},
+        'schema_version': 3,
+        'model_roles': {**DEFAULT_ROLES, 'default': model},
+        'defaults': {'workspace_root': str(data / 'workspaces'), 'workspace': str(workspace), 'policy_packs': policy, 'preferred_harness': harness},
         'platforms': {
             p: ({'routes': {'local': {'workspace': str(workspace)}}}
                 if p in ('mock', 'cli') else {'channels' if p == 'slack' else 'groups': {}})
             for p in platforms
         },
     }
-    validate_routes_payload(routing)
+    validate_routes_payload(routing, root=config)
     files = {routes: routing, path: config}
     if dream:
         from .dreaming.schema import preset_config
@@ -190,7 +195,11 @@ def initialize(args):
             for file, content in files.items():
                 if file.exists():
                     file.chmod(0o600)
-                write_json(file, content)
+                if file == routes:
+                    from .routes import edit_routes
+                    edit_routes(routes, config, lambda _: content)
+                else:
+                    write_json(file, content)
                 file.chmod(0o600)
     opt = '--config ' + shlex.quote(str(path))
     next_steps = [f'cortexctl doctor {opt}', f'Optional: azimuthctl calibrate {opt}']
@@ -260,7 +269,14 @@ def diagnose(args):
         add('api_health', 'fail', 'invalid API URL or health response')
 
     if cfg is None:
-        for id in ('config_permissions', 'routes_schema', 'harness_executable', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file'):
+        unavailable("render_service")
+    else:
+        from .rendering.cli import diagnostics
+        render_status, render_detail = diagnostics({**cfg, "data_dir": str(data)})
+        add("render_service", render_status, render_detail)
+
+    if cfg is None:
+        for id in ('config_permissions', 'routes_schema', 'model_routes', 'harness_executable', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file'):
             unavailable(id)
     else:
         def permissions():
@@ -274,7 +290,7 @@ def diagnose(args):
 
         def read_routes():
             raw = _read(routes)
-            value = validate_routes_payload(raw)
+            value = validate_routes_payload(raw, root={**cfg, 'data_dir': str(data)})
             platforms.extend(dict.fromkeys((*raw.get('platforms', {}), *(p for p in ('slack', 'qq') if p in raw))))
             return value
 
@@ -292,6 +308,9 @@ def diagnose(args):
         try:
             route_data = read_routes()
             add('routes_schema', 'pass', f'schema {route_data["schema_version"]}')
+            from .route_cli import doctor as route_doctor
+            for warning in route_doctor(cfg, route_data, path):
+                add('model_routes', 'warn', warning)
         except (OSError, ValueError, TypeError) as exc:
             add('routes_schema', 'fail', exc)
 
@@ -402,8 +421,8 @@ def diagnose(args):
         except (OSError, ValueError, TypeError) as exc:
             status, detail = 'fail', str(exc)
         add('update_status', status, detail)
-    order = ('update_status', 'python_version', 'config_file', 'config_permissions', 'routes_schema', 'harness_executable',
-             'dsh_credentials', 'custom_provider_transport', 'claude_auth', 'api_health', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file')
+    order = ('update_status', 'python_version', 'config_file', 'config_permissions', 'routes_schema', 'model_routes', 'harness_executable',
+             'dsh_credentials', 'custom_provider_transport', 'claude_auth', 'api_health', 'render_service', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file')
     checks.sort(key=lambda c: order.index(c['id']))
     return dict(ok=all(c['status'] != 'fail' for c in checks), version=__version__,
                 config_path=str(path), data_dir=str(data) if data else None, api_url=api,
@@ -416,6 +435,8 @@ def register(sub):
     init.add_argument('--workspace', type=Path)
     init.add_argument('--platform', choices=PLATFORMS, action='append')
     init.add_argument('--harness', choices=HARNESSES)
+    init.add_argument('--model', help='Default model ID for the selected harness')
+    init.add_argument('--effort', help='Default reasoning effort')
     init.add_argument('--dsh-executable')
     init.add_argument('--policy-pack', action='append')
     from .dreaming.schema import PRESETS

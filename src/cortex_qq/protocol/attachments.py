@@ -22,6 +22,7 @@ from cortex_qq.protocol.history_protocol import history_provider, history_payloa
 import httpx
 
 from cortex_qq.configs import ControllerConfig, GroupBinding
+from cortex_qq.local_gateway_media import GatewayError, is_silk_v3, voice_wav
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from cortex_qq.business_store import BusinessStore
@@ -45,6 +46,7 @@ VOICE_SUFFIXES = {
     "audio/ogg": ".ogg",
     "audio/wav": ".wav",
     "audio/x-wav": ".wav",
+    "audio/flac": ".flac",
 }
 
 
@@ -75,6 +77,14 @@ def _voice_name(name: str, media_type: str) -> str:
         stem = Path(safe).stem or "voice"
         return f"{stem}{suffix}"
     return safe if Path(safe).suffix else f"{safe}.m4a"
+
+
+def _cached_voice_format(path: Path) -> str | None:
+    try:
+        with path.open("rb") as source:
+            return "silk" if is_silk_v3(source.read(10)) else "native"
+    except OSError:
+        return None
 
 
 def _inbound_from_task(task: dict[str, Any]) -> dict[str, Any]:
@@ -1028,17 +1038,18 @@ class AttachmentService:
                 )
         group_id = str(source_group_id or task["group_id"])
         message_id = str(source_message_id or task["source_message_id"])
-        content = await self._archive_first_voice_content(
+        archived = await self._archive_first_voice_content(
             task,
             reference,
             source_group_id=group_id,
             source_message_id=message_id,
         )
+        content, media_type = archived if archived is not None else (None, "audio/wav")
         if content is None and self.config.napcat_base_url is None:
-            content, _ = await self._voice_content(
+            content, media_type = await self._voice_content(
                 task, source_group_id=group_id,
                 source_message_id=message_id,
-                media_index=int(reference["index"]), part=reference,
+                media_index=int(reference["index"]), part=reference, limit=limit,
             )
         elif content is None:
             locator = str(reference.get("record_locator") or reference.get("url") or "")
@@ -1098,14 +1109,13 @@ class AttachmentService:
                     if path.stat().st_size > limit:
                         raise AttachmentTransferLimit("voice exceeds transfer limit")
                     content = path.read_bytes()
-        if not content:
-            raise AttachmentUnavailable("voice_empty_download")
+        content, media_type = await self._normalize_voice(task, content, media_type, limit=limit)
         if len(content) > limit:
             raise AttachmentTransferLimit("voice exceeds transfer limit")
         # Persist acquired bytes under the existing managed-media retention policy.
         from cortex_qq.protocol.voice_audit import VoiceAudit
         import uuid
-        name = 'voice-' + uuid.uuid4().hex + '.wav'
+        name = _voice_name('voice-' + uuid.uuid4().hex, media_type)
         now = self.clock()
         # This reserved ledger locator accounts for bytes even if archiving is
         # unavailable. It is never described as an available material path.
@@ -1149,12 +1159,12 @@ class AttachmentService:
         *,
         source_group_id: str,
         source_message_id: str,
-    ) -> bytes | None:
+    ) -> tuple[bytes, str] | None:
         """Ask the identity-bound archive bridge before touching local QQ media."""
         if self.qq is None:
             return None
         try:
-            content, _media_type = await self.qq.download_voice(
+            content, media_type = await self.qq.download_voice(
                 task,
                 source_group_id=source_group_id,
                 source_message_id=source_message_id,
@@ -1173,12 +1183,67 @@ class AttachmentService:
             # local OneBot source retrieval as the bounded recovery path.
             return None
         if content:
-            return content
+            return content, media_type
         if self.config.napcat_base_url is None:
             raise AttachmentUnavailable("voice_empty_download")
         return None
 
     async def _voice_content(
+        self,
+        task: dict[str, Any],
+        *,
+        source_group_id: str,
+        source_message_id: str,
+        media_index: int,
+        part: dict[str, Any],
+        limit: int,
+        cached_silk: Path | None = None,
+    ) -> tuple[bytes, str]:
+        if cached_silk is not None:
+            try:
+                content = await asyncio.to_thread(cached_silk.read_bytes)
+            except FileNotFoundError:
+                pass
+            else:
+                if is_silk_v3(content):
+                    return await self._normalize_voice(task, content, "audio/wav", limit=limit)
+        content, mime = await self._fetch_voice_content(
+            task, source_group_id=source_group_id, source_message_id=source_message_id,
+            media_index=media_index, part=part,
+        )
+        return await self._normalize_voice(task, content, mime, limit=limit)
+
+    async def _normalize_voice(self, task, content, mime, *, limit):
+        if not content:
+            raise AttachmentUnavailable("voice_empty_download")
+        if is_silk_v3(content):
+            _, physical_root = self._owned_roots(self._binding_for_task(task))
+            available = shutil.disk_usage(physical_root).free - self.config.attachment_min_free_bytes - len(content)
+            if available <= 44:
+                raise AttachmentStorageFull("insufficient data-disk storage for voice decoding")
+            try:
+                return await voice_wav(content, min(available, limit), 30, physical_root), "audio/wav"
+            except GatewayError as exc:
+                if exc.status == 413:
+                    if available < limit:
+                        raise AttachmentStorageFull("decoded voice exceeds available storage") from exc
+                    raise AttachmentTransferLimit("decoded voice exceeds transfer limit") from exc
+                raise AttachmentUnavailable(exc.code) from exc
+        if content[:4] == b"RIFF" and content[8:12] == b"WAVE":
+            mime = "audio/wav"
+        elif content[4:8] == b"ftyp":
+            mime = "audio/mp4"
+        elif content.startswith(b"ID3"):
+            mime = "audio/mpeg"
+        elif content.startswith(b"OggS"):
+            mime = "audio/ogg"
+        elif content.startswith(b"#!AMR"):
+            mime = "audio/amr"
+        elif content.startswith(b"fLaC"):
+            mime = "audio/flac"
+        return content, mime
+
+    async def _fetch_voice_content(
         self,
         task: dict[str, Any],
         *,
@@ -1256,6 +1321,11 @@ class AttachmentService:
             except httpx.HTTPError:
                 pass
         data = await self._napcat_action("get_record", {"file": locator, "out_format": "m4a"})
+        if encoded := data.get("base64"):
+            try:
+                return base64.b64decode(encoded, validate=True), "audio/mp4"
+            except (ValueError, TypeError) as exc:
+                raise AttachmentUnavailable("voice_invalid_base64") from exc
         value = str((data or {}).get("file") or (data or {}).get("url") or "")
         if value.startswith(("http://", "https://")):
             timeout = httpx.Timeout(connect=15, read=120, write=30, pool=15)
@@ -1292,20 +1362,23 @@ class AttachmentService:
         existing = self.store.get_downloaded_history_media(
             str(task["task_id"]), source_group_id, source_message_id, media_index
         )
+        cached_silk = None
         if self._cache_reusable(existing,now):
             existing_path = Path(str(existing["path"]))
             physical_existing = self._physical_owned_path(
                 existing_path, logical_root, physical_root
             )
-            if physical_existing is not None and self._regular_owned_file(
-                physical_existing, physical_root
-            ):
-                return {
-                    "path": str(existing_path),
-                    "bytes": int(existing["bytes"]),
-                    "expires_at": float(existing["expires_at"]),
-                    "idempotent": True,
-                }
+            if physical_existing is not None and self._regular_owned_file(physical_existing, physical_root):
+                cached_format = _cached_voice_format(physical_existing) if part["kind"] == "voice" else "native"
+                if cached_format == "native":
+                    return {
+                        "path": str(existing_path),
+                        "bytes": int(existing["bytes"]),
+                        "expires_at": float(existing["expires_at"]),
+                        "idempotent": True,
+                    }
+                if cached_format == "silk":
+                    cached_silk = physical_existing
         free = int(shutil.disk_usage(physical_root).free)
         storage_budget = free - int(self.config.attachment_min_free_bytes)
         if storage_budget <= 0:
@@ -1337,6 +1410,8 @@ class AttachmentService:
                 source_message_id=source_message_id,
                 media_index=media_index,
                 part=part,
+                limit=min(storage_budget, transfer_budget) if transfer_budget is not None else storage_budget,
+                cached_silk=cached_silk,
             )
             safe_name = _voice_name(
                 str(part.get("name") or ""), voice_media_type
@@ -1541,6 +1616,7 @@ class AttachmentService:
             existing = self.store.get_downloaded_attachment(
                 str(task["task_id"]), part_index
             )
+        cached_silk = None
         if self._cache_reusable(existing,now):
             existing_path = Path(str(existing["path"]))
             logical_root, physical_root = self._owned_roots(
@@ -1549,9 +1625,12 @@ class AttachmentService:
             physical_existing = self._physical_owned_path(
                 existing_path, logical_root, physical_root
             )
-            if physical_existing is not None and self._regular_owned_file(
-                physical_existing, physical_root
-            ):
+            cached_format = None
+            if physical_existing is not None and self._regular_owned_file(physical_existing, physical_root):
+                cached_format = _cached_voice_format(physical_existing) if reference["kind"] == "voice" else "native"
+                if cached_format == "silk":
+                    cached_silk = physical_existing
+            if cached_format == "native":
                 result = {
                     "status": "ok",
                     "path": str(existing_path),
@@ -1633,6 +1712,8 @@ class AttachmentService:
                 source_message_id=source_message_id,
                 media_index=part_index,
                 part=reference,
+                limit=min(storage_budget, transfer_budget) if transfer_budget is not None else storage_budget,
+                cached_silk=cached_silk,
             )
             safe_name = _voice_name(
                 str(reference.get("name") or ""), voice_media_type

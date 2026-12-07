@@ -5,7 +5,8 @@
 - [快速开始](quickstart.zh.md)：离线体验、DSH、Slack 和 QQ 接入。
 - [架构](architecture.zh.md)：消息如何从监听进入执行，再交付给用户；另见[架构约定](cortex/architecture-contract.md)。
 - [策略包（Policy Packs）](policy-packs.zh.md)、[Dreaming 定时任务](dreaming.zh.md)、[事件](events.zh.md)、[插件注册表与 SDK](plugins.zh.md)及[子系统参考](cortex/unified-subsystems.zh.md)。
-- [DSH 终端插件](dsh-plugin.zh.md)、[Slack 独立部署](../deploy/standalone/README.zh.md)和 [QQ / OneBot v11](qq-adapter.zh.md)。
+- [官方插件示例](../examples/plugins/)和[插件开发指南](writing-plugins.zh.md)。
+- [DSH 终端插件](dsh-plugin.zh.md)、[Slack 独立部署](../deploy/standalone/README.zh.md)和 [QQ / OneBot v11：私域协调器、az-like 公开群与自然语言管理](qq-adapter.zh.md)。
 - 进阶运维：[模型目录与降级排序](cortex/model-order-catalog.md)、[执行状态与阶段交接](cortex/codex-efficiency-w1.md)。
 - 维护者参考：[开发流程（英文）](development-workflow.md)、[发布规范（英文）](RELEASE-SPEC.md)。
 
@@ -15,3 +16,6 @@
 
 - [部署安全与资源上限配置（英文）](operational-security.md)
 - [Claude Code 执行后端](claude-code-harness.zh.md)
+
+Slack、QQ 连通后可发 **!help** 即时查看当前实例用法，无需运行模型。
+详见[快速开始](quickstart.zh.md)、[QQ 接入](qq-adapter.zh.md)及[个人表达校准](audience-calibration.md)。

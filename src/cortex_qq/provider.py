@@ -6,7 +6,7 @@ import logging
 import time
 from pathlib import Path
 import httpx
-from cortex.contracts import CortexError,Part,Target,part_media_paths
+from cortex.contracts import CortexError,Part,ReadbackPending,Target,part_media_paths
 from cortex.transport import invoke,source,error,ProviderTransform
 from cortex.files.authority import FileError, PlatformRejected
 from .outbound_rejection import group_membership_rejected
@@ -220,8 +220,15 @@ class QQGateway:
             try:
                 body = exc.response.json()
             except ValueError:
-                raise exc
+                body = None
             action = body.get('gateway_action') if isinstance(body, dict) else None
+            if (exc.response.status_code in (404, 501)
+                    or isinstance(action, dict) and action.get('reason') == 'onebot_action_unavailable'
+                    or isinstance(body, dict) and body.get('detail') == 'onebot_action_unavailable'):
+                raise CortexError('qq_reaction_unsupported', category='presentation') from exc
+            if (exc.response.status_code == 422 and isinstance(body, dict)
+                    and body.get('detail') == 'reaction_target_missing'):
+                raise CortexError('qq_reaction_target_missing', category='presentation') from exc
             native = action.get('response') if isinstance(action, dict) else None
             if (exc.response.status_code == 502 and isinstance(native, dict)
                     and action.get('type') == 'set_reaction' and action.get('status') == 'error'
@@ -276,7 +283,7 @@ class QQProvider(ProviderTransform):
             session,
             parts,
             force_markdown_images=force_markdown_images,
-            allow_image_forward=bool(self.napcat_base_url or self.files),
+            allow_image_forward=self.forward_available,
             text_forward_threshold=self.text_forward_threshold(target, session=session),
         )
     def task_docs(self,session):
@@ -306,7 +313,7 @@ class QQProvider(ProviderTransform):
 
     def __init__(self, qq, *, file_backend=None, presentation=None, media_reader=None,
                  image_sender=None, registry_file=None, napcat_base_url=None, client_factory=httpx.AsyncClient,
-                 bot_user_id=None, route_table=None):
+                 bot_user_id=None, route_table=None, local_forward=False):
         self.qq = qq
         self.presentation = presentation or Presentation(native_markdown=False, native_diff=False,
                                                          markdown_images=True)
@@ -316,9 +323,14 @@ class QQProvider(ProviderTransform):
             # transport. target() is not needed because API resolved Target.
             file_backend.bound_transports = {}
         self.files, self.napcat_base_url = file_backend, napcat_base_url
+        self.local_forward = local_forward
         self.bot_user_id = str(bot_user_id) if bot_user_id is not None else None
         self.route_table = route_table
         self.media_reader, self.image_sender = media_reader, image_sender or self._canonical_image
+
+    @property
+    def forward_available(self):
+        return bool(self.local_forward or self.napcat_base_url or self.files)
 
     def text_forward_threshold(self, target, *, session=None) -> int | None:
         gid = str(target.channel)
@@ -471,7 +483,7 @@ class QQProvider(ProviderTransform):
         payloads = self.presentation.qq_payloads(part)
         records = {int(r['segment']): dict(r) for r in receipt.get('messages', [])}
         reply_to = receipt.get('reply_to_message_id')
-        if self._should_forward_text(target, part, payloads) and (self.napcat_base_url or self.files) and set(records) <= {0}:
+        if self._should_forward_text(target, part, payloads) and self.forward_available and set(records) <= {0}:
             if 0 in records and records[0].get('transport') == 'onebot_recovery':
                 from .forward_recovery import inspect
                 found = await inspect(self, target, payloads, reply_to, records[0])
@@ -595,14 +607,14 @@ class QQProvider(ProviderTransform):
                 from .sticker_delivery import inspect
                 return await inspect(self, target, receipt)
             if self.options(part).get('forward_bundle'):
-                if not (self.napcat_base_url or self.files):
+                if not self.forward_available:
                     return None
                 from .forward_recovery import inspect_forward_bundle
                 return await inspect_forward_bundle(self, target, self.options(part).get('nodes') or [], receipt)
             if part.kind in {'text', 'markdown'}:
                 return await self._text_inspect(target, part, key, receipt)
             if part.kind == 'image' and self.options(part).get('forward_images') and len(part_media_paths(part)) >= 2:
-                if not (self.napcat_base_url or self.files):
+                if not self.forward_available:
                     return None
                 from .forward_recovery import inspect_forward_images
                 return await inspect_forward_images(self, target, part_media_paths(part), receipt)
@@ -643,7 +655,7 @@ class QQProvider(ProviderTransform):
                 from .sticker_delivery import send
                 return await send(self, target, sticker, receipt, checkpoint)
             if self.options(part).get('forward_bundle'):
-                if not (self.napcat_base_url or self.files):
+                if not self.forward_available:
                     raise CortexError('qq_forward_transport_unavailable', category='configuration')
                 from .forward_recovery import send_forward_bundle
                 opts = self.options(part)
@@ -662,9 +674,9 @@ class QQProvider(ProviderTransform):
                 reply_to = receipt.get('reply_to_message_id')
                 opts = self.options(part)
                 should_forward = self._should_forward_text(target, part, payloads)
-                if opts.get('forward') and opts.get('forward_reason') == 'explicit' and not (self.napcat_base_url or self.files):
+                if opts.get('forward') and opts.get('forward_reason') == 'explicit' and not self.forward_available:
                     raise CortexError('qq_forward_transport_unavailable', category='configuration')
-                if should_forward and (self.napcat_base_url or self.files):
+                if should_forward and self.forward_available:
                     from .forward_recovery import send
                     sent_at = receipt.get('sent_at', time.time())
                     record = dict(records.get(0) or {'segment': 0, 'transport': 'onebot_recovery', 'sent_at': sent_at})
@@ -689,7 +701,7 @@ class QQProvider(ProviderTransform):
                     confirmed = await self.inspect(target, part, key, receipt)
                     if confirmed:
                         return confirmed
-                    raise CortexError('qq_message_not_observed', category='delivery', retryable=True, uncertain=True)
+                    raise ReadbackPending('qq_message_not_observed')
                 for index, payload in enumerate(payloads):
                     seg_reply = reply_to if index == 0 else None
                     def native_checkpoint(value):
@@ -722,7 +734,9 @@ class QQProvider(ProviderTransform):
                         records[index] = await send(self, target, payload, seg_reply, record, native_checkpoint)
                         continue
                     if posted.get('outcome') != 'confirmed' or not posted.get('message_id'):
-                        raise CortexError('qq_message_id_missing', category='delivery', retryable=True, uncertain=True)
+                        # Preserve enough context for history recovery; never
+                        # start that segment again on a malformed response.
+                        raise ReadbackPending('qq_message_id_missing')
                     records[index] = {'segment': index, 'message_id': str(posted['message_id'])}
                     receipt = {**receipt, 'messages': list(records.values())}
                     checkpoint(receipt)
@@ -730,21 +744,21 @@ class QQProvider(ProviderTransform):
                 confirmed = await self.inspect(target, part, key, receipt)
                 if confirmed:
                     return confirmed
-                raise CortexError('qq_message_not_observed', category='delivery', retryable=True, uncertain=True)
+                raise ReadbackPending('qq_message_not_observed')
             if part.kind == 'image' and self.options(part).get('forward_images') and len(part_media_paths(part)) >= 2:
-                if not (self.napcat_base_url or self.files):
+                if not self.forward_available:
                     raise CortexError('qq_forward_transport_unavailable', category='configuration')
                 from .forward_recovery import send_forward_images
                 return await send_forward_images(self, target, part_media_paths(part), receipt, checkpoint)
             if part.kind == 'image' and self.image_sender:
                 result = await invoke(self.image_sender, target, part, key, receipt, checkpoint)
                 if not result.get('message_id'):
-                    raise CortexError('qq_image_id_missing', category='delivery', retryable=True, uncertain=True)
+                    raise CortexError('qq_image_id_missing', category='delivery', uncertain=True)
                 checkpoint(result)
                 confirmed = await self.inspect(target, part, key, result)
                 if confirmed:
                     return confirmed
-                raise CortexError('qq_image_not_observed', category='delivery', retryable=True, uncertain=True)
+                raise ReadbackPending('qq_image_not_observed')
             if not self.files:
                 raise CortexError('qq_file_transport_unavailable', category='configuration')
             if self.napcat_base_url:
@@ -783,5 +797,6 @@ def qq_provider_from_config(config, *, client=None, headers=None, presentation=N
 def create_provider(cfg,root):
     from .media import MediaAdapter
     media=MediaAdapter.from_config(cfg,artifact_dir=str(Path(root['state_dir'])/'inbound-media'))
-    result=QQProvider(media.qq,registry_file=cfg.get('registry_file'),napcat_base_url=cfg.get('napcat_base_url'),bot_user_id=cfg.get('bot_user_id'),media_reader=media.get_callback())
+    result=QQProvider(media.qq,registry_file=cfg.get('registry_file'),napcat_base_url=cfg.get('napcat_base_url'),bot_user_id=cfg.get('bot_user_id'),media_reader=media.get_callback(),
+                      local_forward=isinstance(cfg.get('local_gateway'), dict))
     result.media_adapter=media;result.root_config=root;return result

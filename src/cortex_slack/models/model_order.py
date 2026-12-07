@@ -21,8 +21,6 @@ from cortex.service_client import ServiceClient
 from .model_failover import DEFAULT_POLICY, atomic_write, validate_policy
 
 DEFAULT_SOURCE = 'model-catalog-watch'
-INITIAL_ORDER = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-5.6-sol',
-                 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna']
 REQUEST_TIMEOUT = 4
 TERMINAL_CONSUMPTION = {'completed', 'failed', 'interrupted'}
 
@@ -68,7 +66,7 @@ def ranking_body(policy, path):
         '授权的目录变化自动排序，只更新本机 Slack/QQ 共用降级顺序，不改变默认模型、服务代码或发布版本。\n'
         '请读取 '+str(path)+' 的当前目录与旧顺序；比较现有官方描述及可验证资料，'
         '按通用开发/研究能力排序（不是 UI priority 或价格顺序），说明未验证的相邻位置判断。'
-        '保留 owner 已给出的 Astra > 6.1 Sol > 6 Sol 相对顺序，除非当前目录已有明确的新依据。'
+        '保留已核实的既有相对顺序，除非当前目录已有明确的新依据。'
         '然后调用以下 CLI 原子更新完整当前目录的顺序，并在本线程给出实际新顺序、依据与限制：\n'
         +shlex.join((*entry, 'set-order', '--policy', str(path), '--expected-revision'))+' '
         +policy['catalog_revision']+' --order MODEL1 MODEL2 ... --reason "排序依据"\n'
@@ -86,8 +84,7 @@ def submit_ranking(policy, path, *, client=None):
     prior = policy.get('ranking_delivery_id')
     now = time.time()
     target = None  # Core uses this principal's configured Slack channel.
-    kwargs = {'destination': 'new_thread', 'title': 'Codex 模型目录变更 · 自动排位',
-              'harness': 'codex', 'model': 'gpt-6.2-sol'}
+    kwargs = {'destination': 'new_thread', 'title': 'Codex 模型目录变更 · 自动排位'}
     if prior:
         receipt = ranking_receipt(client, prior)
         if receipt['state'] == 'delivery_failed':
@@ -128,7 +125,7 @@ def observe(models, path=DEFAULT_POLICY, *, submitter=submit_ranking, bootstrap=
         if previous and previous.get('catalog_revision') == rev:
             policy = dict(previous)
         else:
-            old_order = previous['order'] if previous else INITIAL_ORDER
+            old_order = previous['order'] if previous else list(metadata)
             retired = dict((previous or {}).get('retired_successors', {}))
             for model in metadata:
                 retired.pop(model, None)

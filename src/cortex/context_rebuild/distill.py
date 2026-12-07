@@ -1,9 +1,7 @@
 """Asynchronous post-turn rolling context distillation with ecosystem-first failover.
 
-Primary lightweight model follows the session's active backend ecosystem:
-- ``codex`` -> latest visible ``gpt-*-luna`` in ``models_cache.json`` (default ``gpt-6-luna``, ``effort=low``)
-- ``agy``   -> ``gemini-4-hydrogen-medium`` (4h)
-- ``dsh``   -> ``deepseek-flash`` (preferring session's configured DSH provider or healthy Ark route)
+A configured distillation role selects the model. Legacy deployments can
+use their native provider defaults and the visible Codex catalog.
 
 When a provider hits quota/auth/capacity limits, ``run_structured_with_failover``
 automatically fails over across the remaining ecosystems and updates shared
@@ -178,9 +176,28 @@ def resolve_distill_plan(session, *, state_path=None) -> dict:
         'agy': cfg.get('agy_executable') or DEFAULT_EXECUTABLES['agy'],
         'dsh': cfg.get('dsh_executable') or DEFAULT_EXECUTABLES['dsh'],
     }
+    order = distill_provider_order(primary)
+    if (cfg.get('model_roles') or {}).get('distill'):
+        from cortex.model_roles import role_spec
+        configured = role_spec(cfg, 'distill')
+        chain = [configured, *configured.get('fallbacks', [])]
+        picked = {}
+        for spec in chain:
+            if spec['harness'] in models:
+                picked.setdefault(spec['harness'], spec)
+        if picked:
+            order = tuple(picked)
+            primary = order[0]
+            for backend, spec in picked.items():
+                models[backend] = spec['model'] if spec['model'] != 'default' else (
+                    DEFAULT_DSH_MODEL if backend == 'dsh' else None)
+                if spec.get('executable'):
+                    executables[backend] = spec['executable']
+            if picked.get('dsh', {}).get('provider'):
+                dsh_provider = picked['dsh']['provider']
     return {
         'primary': primary,
-        'provider_order': distill_provider_order(primary),
+        'provider_order': order,
         'models': models,
         'dsh_provider': dsh_provider,
         'codex_home': str(codex_home),
@@ -208,12 +225,9 @@ async def resolve_distill_dsh_model(session, plan) -> str:
         return model
     versions = []
     for candidate in catalog:
-        if candidate == 'deepseek-v4.1-flash':
-            versions.append(((4, 1), 0, candidate))
-            continue
-        match = re.fullmatch(r'deepseek-v(\d+(?:[.-]\d+)*)-flash(?:-ga)?-(\d{6})', candidate)
+        match = re.fullmatch(r'deepseek-v(\d+(?:[.-]\d+)*)-flash(?:-ga)?(?:-(\d{6}))?', candidate)
         if match:
-            versions.append((tuple(map(int, re.split(r'[.-]', match[1]))), int(match[2]), candidate))
+            versions.append((tuple(map(int, re.split(r'[.-]', match[1]))), int(match[2] or 0), candidate))
     if not versions:
         raise RuntimeError(f'no regular DeepSeek Flash model in {plan["dsh_provider"]} catalog')
     return max(versions)[2]

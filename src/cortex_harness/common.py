@@ -359,6 +359,7 @@ def public_qq_task_api(api_url: str, *, tool_prefix='cortex_task', shell_token: 
                  if shell_token is None else f'Use the current task header X-Cortex-Task: {shell_token}')
     image = (f'; to view an image directly use {tool_prefix}.view_image(reference="<msg_id>:<idx>")'
              if shell_token is None else '')
+    help_lookup = (f'{tool_prefix}.help(topic) or ' if shell_token is None else '')
     return '\n'.join((
         '[Cortex task API]',
         f'Base URL: {api_url}. {transport}',
@@ -366,8 +367,8 @@ def public_qq_task_api(api_url: str, *, tool_prefix='cortex_task', shell_token: 
         f'GET /cortex/v1/media?reference=<msg_id>:<idx>{image}.',
         'POST /cortex/v1/send: {request_key,parts:[{kind:"text",text}|{kind:"file",path}],mode:"display"}; omit target for this chat. Check status_url for delivery.',
         'POST /cortex/v1/operation: {operation:"reaction",payload:{message_id,emoji_id}} or {operation:"reply.finish",payload:{message?,image_paths?,reaction?,silent?}}. Ordinary final replies are automatic.',
-        ('Installed plugins: see .cortex/plugins/INDEX.md. Other operations (schedules, preferences, voice, native messages): '
-         'GET /cortex/v1/docs only when needed.'),
+        (f'Read-only help: {help_lookup}GET /cortex/v1/help?topic=overview. '
+         'Plugins: .cortex/plugins/INDEX.md. Other operations: GET /cortex/v1/docs only when needed.'),
         *((CONTEXT_GUIDANCE,) if context_controls else ()),
         *((public_qq_input_image_guidance(tool_prefix),)
           if shell_token is None and has_input_images else ()),
@@ -391,7 +392,8 @@ def native_task_api(api_url: str, *, has_input_images: bool = False,
     text = ('[Cortex task API]\nBase URL: ' + api_url + '\n'
         f'Use {prefix}.request(method="GET", path="/cortex/v1/docs") first when using platform-specific POST /cortex/v1/operation schemas; for QQ message IDs/timestamps or older chat history use GET /cortex/v1/history?limit=15 (query/human_only to locate; message_id for full detail). '
         'For channel/group event subscriptions, see GET /cortex/v1/docs and use GET/POST /cortex/v1/subscriptions or GET/PUT/DELETE /cortex/v1/subscriptions/{id}. '
-        'Pass request JSON directly as body. Current task identity is supplied automatically; no token, shell, curl or BypassSandbox is needed. '
+        'Pass request JSON directly as body. Current task identity is supplied automatically; no token, shell, curl or BypassSandbox is needed.\n'
+        f'Read-only live help: {prefix}.help(topic), or GET /cortex/v1/help?topic=overview.\n'
         'For an installed service Skill use {prefix}.plugin(command="cortex-<name>", args=["--help"]) to discover its CLI, then call it with the normal argument list. The host attaches the current task identity and keeps files inside this workspace. Existing published_service callers continue to work. '
         'Session memory budget starts at 1 GiB (default/1g; shared pool 8 GiB): plan quota by workload before high-memory steps to avoid cgroup OOM kills, or downscale for light tasks. '
         'Tiers: light/512m (512 MiB), default/1g (1 GiB), medium/2g (2 GiB), heavy/4g (4 GiB), max/6g (6 GiB). '
@@ -709,7 +711,7 @@ class Consumption:
             return bool(session.config['turn_diff'])
         return True
 
-    def _explicit_final_state(self) -> tuple[bool, bool]:
+    def _explicit_final_state(self, *, allow_qq_forward=False) -> tuple[bool, bool]:
         session = getattr(self, '_turn_session', None) or getattr(self, 'session', None) or getattr(self, '_session', None)
         turn_id = getattr(self, 'control_turn_id', None) or getattr(self, 'turn_id', None) or getattr(self, 'cortex_turn_id', None)
         if session is None or not turn_id:
@@ -724,6 +726,23 @@ class Consumption:
                 conn = sqlite3.connect(f'file:{core_db}?mode=ro', uri=True, timeout=5.0)
                 try:
                     row = conn.execute('SELECT data FROM sessions WHERE session_id=?', (session.session_id,)).fetchone()
+                    if (allow_qq_forward and session.target.platform == 'qq' and not session.target.thread
+                            and session.config.get('qq_thread_mode') == 'coordinator'
+                            and not session.config.get('public') and not session.config.get('ephemeral')):
+                        # A process card is already the user-facing answer,
+                        # but only after actual readback, and never for later steers.
+                        sent = conn.execute("""SELECT 1 FROM deliveries d
+                            WHERE d.source_session=? AND d.mode='display' AND d.state='delivered'
+                              AND json_extract(d.request,'$.source_turn_id')=?
+                              AND json_extract(d.request,'$.qq_forward')=1
+                              AND json_extract(d.target,'$.platform')='qq'
+                              AND json_extract(d.target,'$.channel')=?
+                              AND json_extract(d.target,'$.thread') IS NULL
+                              AND NOT EXISTS(SELECT 1 FROM inbox i WHERE i.session_id=d.source_session
+                                AND i.turn_id=? AND i.kind='user' AND i.created > d.created)
+                            LIMIT 1""", (session.session_id, turn_id, session.target.channel, turn_id)).fetchone()
+                        if sent:
+                            return True, True
                 finally:
                     conn.close()
                 if row and row[0]:
@@ -738,7 +757,7 @@ class Consumption:
         from cortex.contracts import TurnResult
         session = getattr(self, '_turn_session', None) or getattr(self, 'session', None) or getattr(self, '_session', None)
         is_obs = bool(session and session.config.get('observation'))
-        explicit_done, explicit_silent = self._explicit_final_state()
+        explicit_done, explicit_silent = self._explicit_final_state(allow_qq_forward=text.strip() in NO_REPLY_MARKERS)
         parts = []
         subturn_cov = getattr(self, 'subturn_covered', None) or set()
         if text.strip() in NO_REPLY_MARKERS:

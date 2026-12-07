@@ -10,8 +10,8 @@ import httpx
 import pytest
 from PIL import Image
 
-import app as service
-from daily_report import DailyReportError, prepare_daily_report
+from cortex.rendering.service_assets import app as service
+from cortex.rendering.service_assets.daily_report import DailyReportError, prepare_daily_report
 
 
 REAL_BROWSER = os.environ.get("RENDER_SERVICE_REAL_BROWSER_TEST") == "1"
@@ -121,6 +121,7 @@ async def test_catalog_lists_daily_report_without_changing_tool_trace():
         {"name": "tool-trace", "version": 1, "request": "multipart/form-data", "response": "application/zip"},
         {"name": "tool-trace", "version": 2, "request": "multipart/form-data", "response": "application/zip"},
         {"name": "daily-report", "version": 1, "request": "multipart/form-data", "response": "application/zip"},
+        {"name": "markdown", "version": 1, "request": "multipart/form-data", "response": "application/zip"},
     ]
 
 

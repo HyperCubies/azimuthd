@@ -300,9 +300,12 @@ async def _prepare_turn(self,payload):
     if retired_choice_replacement(session):
         session=await retry_sqlite_write(self.store,repair_retired_choice,self.store,session)
     components=self.config.get('components',{}).get(session.target.platform,{})
-    session=replace(session,config={**components,**session.config})
+    table = getattr(self.store, 'event_route_table', None)
+    roles = {'model_roles': table.data['model_roles']} if table else {}
+    session=replace(session,config={**components,**session.config,**roles})
     session=refresh_base(session)
-    choice = dialogue_choice(self.store, session)
+    choice = (dialogue_choice(self.store, session)
+              if session.config.get('session_choice') or session.config.get('model_binding') else None)
     if choice:
         from cortex_harness.common import native_key
         before_choice = session

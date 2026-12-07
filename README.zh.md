@@ -6,6 +6,8 @@
 
 [v0.2.0 更新内容](docs/release-notes-v0.2.0.md)
 
+[官方插件示例](examples/plugins/) · [插件开发指南](docs/writing-plugins.zh.md)
+
 Azimuthd 是可自托管的编码 Agent 控制面：从 **Slack**、**QQ（OneBot v11 / NapCat）**
 或**本地 CLI** 接入，把任务路由给 **DeepSeek Harness（DSH）**、**OpenAI Codex**、**AGY** 或 **Claude Code**。
 它用 SQLite 持久化 Inbox/Outbox 并记录交付回执，用 Policy Packs 配置执行策略，

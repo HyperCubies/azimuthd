@@ -1,6 +1,7 @@
 """Formula-only PNGs from the existing local KaTeX/Chromium environment."""
 from cortex.paths import setting as deployment_setting
 from cortex import paths
+from cortex.rendering import runtime as render_runtime
 import asyncio
 import json
 import os
@@ -12,7 +13,7 @@ from PIL import Image
 from cortex_harness.login import stop_process
 from .service import RenderError
 
-DEFAULT_SERVICE_ROOT = deployment_setting('CORTEX_RENDER_SERVICE_ROOT', str(paths.service_tools() / 'shared-render-service'))
+DEFAULT_SERVICE_ROOT = deployment_setting('CORTEX_RENDER_SERVICE_ROOT', str(render_runtime.SOURCE))
 DEFAULT_RUNTIME = deployment_setting('CORTEX_PLAYWRIGHT_RUNTIME', str(paths.resolve_state_dir() / 'playwright'))
 RENDER_SLOTS = asyncio.Semaphore(2)
 
@@ -20,25 +21,36 @@ RENDER_SLOTS = asyncio.Semaphore(2)
 async def render_job(config, script, request, validate, *, max_pixels=2400 * 1600,
                      group_by_index=False):
     """Run a bounded local renderer with the same isolation and PNG checks."""
-    runtime = config.get('formula_runtime', {})
-    paths = {
-        'node': runtime.get('node', DEFAULT_RUNTIME + '/node'),
-        'chromium': runtime.get('chromium', DEFAULT_RUNTIME + '/chromium'),
-        'playwright_entrypoint': runtime.get('playwright_entrypoint', DEFAULT_RUNTIME + '/playwright-mcp.js'),
-        'service_root': runtime.get('service_root', DEFAULT_SERVICE_ROOT),
+    runtime = config.get("formula_runtime", {})
+    info = render_runtime.inspect(render_runtime.runtime_dir(config))
+    service = runtime.get("service_root", DEFAULT_SERVICE_ROOT)
+    legacy = service != str(render_runtime.SOURCE)
+    binaries = {
+        "node": runtime.get("node", (None if legacy else info["node"]) or DEFAULT_RUNTIME + "/node"),
+        "chromium": runtime.get("chromium", (None if legacy else info["chromium"]) or DEFAULT_RUNTIME + "/chromium"),
+        "playwright_entrypoint": runtime.get("playwright_entrypoint", DEFAULT_RUNTIME + "/playwright-mcp.js" if legacy else None),
+        "service_root": service,
     }
-    if any(not Path(path).is_absolute() or not Path(path).exists() for path in paths.values()):
-        raise RenderError('formula_runtime_unavailable')
+    if any(not Path(path).is_absolute() or not Path(path).exists()
+           for path in binaries.values() if path is not None):
+        raise RenderError("formula_runtime_unavailable")
+    env = {"PATH": os.defpath, "LANG": "C.UTF-8", "NODE_PATH": info["node_modules"]}
+    for key in ("SANS_FONT", "CJK_FONT", "MONO_FONT"):
+        name = "RENDER_SERVICE_" + key
+        if value := deployment_setting(name):
+            env[name] = value
+    if info["emoji_font"]:
+        env["RENDER_SERVICE_EMOJI_FONT"] = info["emoji_font"]
     async with RENDER_SLOTS:
         with tempfile.TemporaryDirectory(prefix='slack-formulas-') as temporary:
             root = Path(temporary)
-            request = {**request, **{k: v for k, v in paths.items() if k != 'node'},
-                       'output_dir': temporary, 'max_pixels': max_pixels}
+            request = {**request, **{k: v for k, v in binaries.items() if k != 'node'},
+                       'font_source': str(render_runtime.SOURCE), 'output_dir': temporary, 'max_pixels': max_pixels}
             input_path = root / 'input.json'
             input_path.write_text(json.dumps(request, ensure_ascii=False))
             process = await asyncio.create_subprocess_exec(
-                paths['node'], str(Path(__file__).with_name(script)), str(input_path),
-                cwd=temporary, env={'PATH': os.defpath, 'LANG': 'C.UTF-8', 'HOME': temporary},
+                binaries['node'], str(Path(__file__).with_name(script)), str(input_path),
+                cwd=temporary, env={**env, 'HOME': temporary},
                 start_new_session=True, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
             try:
                 timeout = float(runtime.get('timeout_seconds', os.environ.get('CORTEX_RENDER_TIMEOUT', 30)))

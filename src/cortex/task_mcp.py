@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from typing import Literal
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -277,6 +278,12 @@ def server(tools):
     mcp = StdioMCP('cortex_task')
 
     @mcp.tool()
+    def help(topic: Literal['overview', 'commands', 'models', 'integrate'] = 'overview') -> CallToolResult:
+        """Read filtered Azimuthd capabilities; never changes model, config, or preferences."""
+        text, failed = tools.request('GET', '/cortex/v1/help?' + urllib.parse.urlencode({'topic': topic}))
+        return CallToolResult(content=[TextContent(type='text', text=text)], isError=failed)
+
+    @mcp.tool()
     async def plugin(command: str, args: list[str] | None = None) -> CallToolResult:
         """Run an available Cortex plugin with normal CLI arguments; see .cortex/plugins/INDEX.md."""
         from asyncio import to_thread
@@ -296,6 +303,29 @@ def server(tools):
         """
         text, failed = tools.request(method, path, body)
         return CallToolResult(content=[TextContent(type='text', text=text)], isError=failed)
+
+    @mcp.tool()
+    def qq_subthreads() -> CallToolResult:
+        """Read the current QQ coordinator's same-group background milestones. No raw logs or thread IDs."""
+        return request('GET', '/cortex/v1/subthreads')
+
+    @mcp.tool()
+    def qq_groups() -> CallToolResult:
+        """List groups visible to the QQ gateway and their configuration status (private QQ owner only)."""
+        return request('GET', '/cortex/v1/qq/groups')
+
+    @mcp.tool()
+    def qq_route_preview(action: str, group_id: str, access: str | None = None, mode: str | None = None,
+                         workspace_slug: str | None = None, model: str | None = None) -> CallToolResult:
+        """Preview QQ add-group/set-mode. Show all returned settings and ask the owner to reply with the confirmation phrase."""
+        return request('POST', '/cortex/v1/qq/groups/preview',
+                       dict(action=action, group_id=group_id, access=access, mode=mode,
+                            workspace_slug=workspace_slug, model=model))
+
+    @mcp.tool()
+    def qq_route_apply(preview_id: str) -> CallToolResult:
+        """Apply that preview only after the owner sends its confirmation in a subsequent native QQ turn."""
+        return request('POST', '/cortex/v1/qq/groups/apply', {'preview_id': preview_id})
 
     @mcp.tool()
     async def published_service(

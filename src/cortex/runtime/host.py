@@ -8,7 +8,7 @@ from cortex.health import write_snapshot
 class BaseNativeHost:
     def initialize_runtime(self,root,core):
         self.root,self.core=root,core
-        self.routes=RouteTable(root.get('routes_file') or Path(root['state_dir'])/'routes.json',store=core)
+        self.routes=RouteTable(root.get('routes_file') or Path(root['state_dir'])/'routes.json',store=core,root=root)
         self.tasks=[];self.admitting=set()
 
     @asynccontextmanager

@@ -29,6 +29,7 @@ Lagrange）。Azimuthd 不安装或操作 QQ 客户端。同一账号和路由�
     "qq": {
       "base_url": "http://127.0.0.1:9088",
       "bot_user_id": "100000001",
+      "owner_user_id": "100000002",
       "factory": "cortex_qq.provider:create_provider",
       "binding_factory": "cortex_qq.bindings:create_bindings",
       "onebot_token_file": "onebot.token",
@@ -43,52 +44,55 @@ Lagrange）。Azimuthd 不安装或操作 QQ 客户端。同一账号和路由�
 }
 ```
 
-3. 把获授权的 QQ 群加入 `routes.json` 的 `platforms.qq.groups`。下例是一个私域群，
-   替换其中的 ID、私有路径和可执行文件。消费 ID 和 channel 是稳定标识，不随重启改动。
-   `archive_source` 和路由的业务 `db_path` 不要指向网关收件库。
-   内置模式中把路由的直连 OneBot HTTP（`napcat_base_url`）设为 `null`，让媒体经过网关校验。
+3. 在 v3 `routes.json` 的 `platforms.qq.groups` 下添加群。群号是对象的键；
+   机器人账号须已在群内。私域工作台：
 
 ```json
-{
-  "schema_version": 2,
-  "platforms": {
-    "qq": {
-      "groups": {
-        "100000011": {
-          "scope": "private",
-          "workspace": "/srv/azimuth/work",
-          "agent": "dsh",
-          "archive_source": "/srv/azimuth/state/qq-business.sqlite3",
-          "reliable_consumer_id": "local-group-100000011",
-          "reliable_consumer_channel": "local-qq",
-          "configuration": {
-            "qqbot_base_url": "http://127.0.0.1:9088",
-            "napcat_base_url": null,
-            "db_path": "/srv/azimuth/state/qq-business.sqlite3",
-            "media_root": "/srv/azimuth/state/qq-media",
-            "bot_qq_id": "100000001",
-            "authorized_senders": ["100000002"],
-            "codex": {"executable": "/usr/local/bin/codex"},
-            "bindings": {
-              "100000011": {"env_path": "/srv/azimuth/state/group.env"}
-            }
-          }
-        }
-      }
-    }
-  }
-}
+{"100000011": {
+  "name": "research",
+  "access": "private",
+  "authorized_senders": ["100000002"]
+}}
 ```
 
-4. 全新安装时，先建好由服务账号持有的状态目录，用
-   `sqlite3 /srv/azimuth/state/qq-business.sqlite3 'PRAGMA user_version=0;'`
-   初始化示例路由的业务库；已有业务库不动。启动
-   `azimuth-qq-gateway --config ./qq-state/config.json`，用
-   `http://127.0.0.1:9088/health` 确认 `onebot_ws_connected: true`，
-   用 `/api/groups` 查看群发现。网关可发现桥中的全部群，但只从 WS 采集已启用的配置群
-   或明确声明的归档群。修改网关收集路由后重启网关。
-   参照[托管部署配置](../deploy/cortex/config.example.json)运行 Core、Worker
-   和对应 QQ Host，**不要再启动独立的 QQ WS 监听器**。用获授权的群消息验证实际回复。
+   公开社群（az-like）：
+
+```json
+{"100000022": {
+  "access": "public",
+  "preset": "az_like"
+}}
+```
+
+   在 `config.json` 设置 `providers.qq.bot_user_id` 和
+   `providers.qq.owner_user_id`；允许发消息的人不自动成为 owner。
+   模型依次继承 `defaults.qq.model`、`model_roles.default`。
+   私群工作区默认在 `defaults.workspace_root`（缺省 `<data_dir>/workspaces`）下按群分开；
+   公开群使用独立的 `<data_dir>/public/<group_id>/{workspace,codex-home,agy-home}`。
+
+4. 启动 Gateway、Core、Worker 和对应访问类型的 QQ Host。用网关
+   `/health` 与 `/api/groups` 核实连接与群。内置网关热读收集名单，
+   不重连 OneBot；接外置网关时仍需确保网关采集对应群。
+
+### 多群分工作台，单群协调并发
+
+私域群默认用一个主线程协调。可以直接说「把这件事转后台做」「哪些活在跑」
+或「把过程合并成一张卡」。后台按 `model_roles.worker` 执行；没单设时复用
+默认角色。没配 `fast` 或调用失败时，按规则判断续聊和生成阶段进展卡。
+旧配置可显式保留 `routed`（消息分给工作子线程）或 `direct`（不启用协调协议）。
+
+私域 owner 可以直接说「接入某个群」或「把某个群切到直聊模式」。助手先展示群、
+模式、工作区和生效模型；另发一条预览给出的确认句后才会写配置，其他人或另一
+份预览的确认不会生效。终端也可以用 `azimuthctl qq groups`、
+`azimuthctl qq add-group 100000011 --access private` 和
+`azimuthctl qq set-mode 100000011 --mode direct`。改执行模式不会迁移已有群的公私域。
+
+公开预设默认响应 @，独立请求分会话，只允许同人引用或短窗续聊（引用 900 秒、
+不引用的明确续聊 180 秒、最多六轮）；使用紧凑群上下文与原生 @。支持合并转发的
+桥可把超过 450 字符的文本合并为长卡。普通成员不能列模型目录、校准或写配置；
+配置的 QQ owner 可以切换本群模型。社群开关可在路由顶层单独开启：
+`status_reactions`、`active_participation`、`group_schedules`。
+内置网关复用所配置桥的合并转发能力；不支持该扩展的桥不能发送原生过程卡。
 
 ### 数据、媒体和网络
 
@@ -120,3 +124,27 @@ Lagrange）。Azimuthd 不安装或操作 QQ 客户端。同一账号和路由�
 群路由未覆盖时，`configuration.agy.turn_timeout_seconds` 可为持久会话及按请求建会话设定 AGY 回合预算。若也未设置，AGY 沿用该群生效的 `configuration.codex.turn_timeout_seconds`，与原来持久会话的行为相同。旧的 `print_timeout_seconds` 和 `process_timeout_seconds` 为兼容仍可读取，但不设定 ACP 回合期限。如果此前通过 `print_timeout_seconds` 为按请求会话刻意设置了期限，请将其显式迁到 `agy.turn_timeout_seconds`。
 
 [语音转写与 QQ SILK 格式说明](voice.zh.md)。
+
+### 帮助与个人校准
+
+发 !help、!h 或 /help；可带 commands、models、integrate 主题，允许
+全角 ！。如果该群只订阅 @ 消息，命令和每条校准续答都要 @机器人；
+帮助功能不改变网关收消息的范围。路由允许时，引用旧回复可继续那次对话。
+
+!m 查看模型，!m list 查询已开放的目录。能切换时，可直接复制帮助
+给出的 !m HARNESS/MODEL；也支持 /model 别名。设置
+model_list_enabled: false 后仍可查当前模型。
+
+发 !calibrate 或 /calibrate 开始；可带 start、status、reset、cancel。
+续答只推进发言人自己在本群的草稿。公开群须在绑定中显式设置
+allow_member_calibration: true 才开放。问答和确认卡在发送它们的群里
+可见；不希望其他成员看到时，请在受限群操作，不要提交秘密。
+
+### 回合状态贴表情
+
+v3 QQ 路由在私域、公开群默认打开状态贴表情。对单个群设置
+`"status_reactions": false` 即可关闭内置状态序列。已经指定工作或完成表情
+的路由仍按原自定义配置运行，除非显式启用内置状态序列。
+内置网关使用 OneBot 的 `set_msg_emoji_like` 扩展，只对已配置会话的消息
+写入表情，不会向仅归档群写入。协议端未实现此扩展时，仅不显示回合状态表情，
+正常回复不受影响。

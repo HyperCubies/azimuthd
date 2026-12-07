@@ -5,6 +5,8 @@ from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from typing import Any, Awaitable, Callable, Literal, Protocol
 
+TASK_HELP_TOPICS = ("overview", "commands", "models", "integrate")
+
 
 class InboxState(StrEnum):
     PREPARING = "preparing"
@@ -206,6 +208,12 @@ class UpdateCommand(ControlRequest):
 
 
 @dataclass(frozen=True, kw_only=True)
+class HelpCommand(ControlRequest):
+    topic: str = 'overview'
+    operation: str = field(default='help', init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
 class CalibrationCommand(ControlRequest):
     action: str = 'start'
     text: str = ''
@@ -351,6 +359,14 @@ class CortexError(Exception):
     def to_dict(self):
         return {"code": self.code, "detail": self.detail, "category": self.category,
                 "retryable": self.retryable, "uncertain": self.uncertain}
+
+
+class ReadbackPending(CortexError):
+    """The write may have landed. Recover by inspection, not another write."""
+
+    def __init__(self, code: str, detail: str = "", *, retry_after: float = 1):
+        super().__init__(code, detail, category="delivery", retryable=True,
+                         uncertain=True, retry_after=retry_after)
 
 
 def encode(value):

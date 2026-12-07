@@ -20,7 +20,7 @@ DOCTOR_FIELDS = {
 }
 CHECKS = {
     'update_status', 'python_version', 'config_file', 'config_permissions', 'routes_schema',
-    'harness_executable', 'api_health', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file',
+    'harness_executable', 'api_health', 'render_service', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file',
 }
 
 
@@ -57,7 +57,7 @@ def test_init_preview_apply_and_force(tmp_path, capsys):
     assert mode(data) == 0o700
     assert all(mode(p) == 0o600 for p in result['created_files'])
     assert workspace.is_dir()
-    assert len(list((workspace / '.cortex/plugins').glob('*.md'))) == 9
+    assert len(list((workspace / '.cortex/plugins').glob('*.md'))) == 10
     assert len(result['created_files']) == 4
     assert result['platforms'] == ['mock', 'cli', 'slack', 'qq']
     assert result['policy_packs'] == ['execution-closure', 'delivery-readability']
@@ -68,7 +68,7 @@ def test_init_preview_apply_and_force(tmp_path, capsys):
     assert config['dreaming_config'] == result['dreaming_config_path']
     assert json.loads((data / 'dreaming.json').read_text()) == {'jobs': []}
     routes = json.loads((data / 'routes.json').read_text())
-    assert routes['schema_version'] == 2
+    assert routes['schema_version'] == 3
     assert routes['defaults']['workspace'] == str(workspace)
     assert routes['defaults']['policy_packs'] == result['policy_packs']
     assert 'use --force' in cmd(capsys, *args, status=1).err
@@ -126,7 +126,7 @@ def test_doctor_json_checks_exit_and_no_creation(tmp_path, capsys, api):
     assert healthy['ok'] and healthy['api_reachable'] and healthy['api_url'] == url
     assert healthy['platforms'] == ['mock']
     assert set(c['id'] for c in healthy['checks']) == CHECKS
-    assert all(set(c) == {'id', 'status', 'detail'} and c['status'] == 'pass' for c in healthy['checks'])
+    assert all(set(c) == {'id', 'status', 'detail'} and c['status'] == ('warn' if c['id'] == 'render_service' else 'pass') for c in healthy['checks'])
     offline = json.loads(cmd(capsys, 'doctor', '--config', path).out)
     assert offline['ok'] and not offline['api_reachable']
     assert next(c for c in offline['checks'] if c['id'] == 'api_health')['status'] == 'warn'

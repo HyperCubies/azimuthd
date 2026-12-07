@@ -14,8 +14,9 @@ async function main() {
   }
   const serviceRequire = createRequire(path.join(input.service_root, "package.json"));
   const { mathStyles } = serviceRequire("./markdown.js");
+  const { fontStyles, sansFamily, monoFamily, markEmojiSequences } = require(path.join(input.font_source || input.service_root, "fonts.js"));
   const katex = serviceRequire("katex");
-  const runtimeRequire = createRequire(fs.realpathSync(input.playwright_entrypoint));
+  const runtimeRequire = input.playwright_entrypoint ? createRequire(fs.realpathSync(input.playwright_entrypoint)) : serviceRequire;
   const { chromium } = runtimeRequire("playwright-core");
   const paragraphs = input.paragraphs.map(entry => {
     if (typeof entry.html !== "string" || typeof entry.prose !== "string" ||
@@ -42,28 +43,30 @@ async function main() {
     browser = await chromium.launch({ executablePath: input.chromium, headless: true,
       args: ["--no-sandbox", "--disable-dev-shm-usage"] });
     const context = await browser.newContext({
-      viewport: { width: 1200, height: 1100 }, deviceScaleFactor: 2,
+      viewport: { width: 1200, height: 1100 }, deviceScaleFactor: 2, serviceWorkers: "block",
     });
     const page = await context.newPage();
     await page.route("**/*", route => route.abort());
     await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><style>
       ${mathStyles()}
+      ${fontStyles()}
       html,body { margin:0; background:white; color:#171717; }
       .paragraph { box-sizing:border-box; width:fit-content; max-width:880px; padding:12px 16px;
-        font:24px/1.5 "Noto Sans CJK SC", "Noto Sans CJK", sans-serif;
+        font:24px/1.5 ${sansFamily};
         overflow-wrap:anywhere; }
       p { margin:0 0 12px; } .paragraph > :last-child { margin-bottom:0; }
       h1,h2,h3,h4,h5,h6 { font-size:1.15em; margin:0 0 12px; }
       a { color:#1264a3; text-decoration:underline; }
       ul,ol { margin:0 0 12px; padding-left:32px; }
       blockquote { margin:0 0 12px; padding-left:14px; border-left:3px solid #bbb; }
-      pre,code { font-size:0.85em; background:#f4f4f4; }
+      pre,code { font-family:${monoFamily}; font-size:0.85em; background:#f4f4f4; }
       pre { padding:8px; white-space:pre-wrap; }
       table { border-collapse:collapse; width:100%; margin:0 0 12px; }
       th,td { border:1px solid #ccc; padding:6px 8px; text-align:left; }
       .math-block { margin:12px 0; } .katex-display { margin:12px 0; }
     </style></head><body>${paragraphs.map((entry, i) =>
       `<div class="paragraph" id="paragraph-${i}">${entry.html}</div>`).join("")}</body></html>`);
+    await page.evaluate(markEmojiSequences, "body");
     await page.evaluate(() => document.fonts.ready);
     const images = [], groups = [];
     for (let index = 0; index < input.paragraphs.length; index++) {

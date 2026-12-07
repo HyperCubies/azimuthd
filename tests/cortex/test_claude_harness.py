@@ -413,4 +413,4 @@ async def test_explicit_harness_selects_compatible_model_without_live_catalog(fa
         result = await ControlExecutor(store, catalog=reject_catalog).execute(
             ModelCommand(target=session.target, session_id=session.session_id, argument='claude/deepseek-flash[1m]'))
         assert result.ok
-        assert store.session(session.session_id).config['session_choice']['model'] == 'deepseek-flash[1m]'
+        assert store.session(session.session_id).config['model_binding']['model'] == 'deepseek-flash[1m]'

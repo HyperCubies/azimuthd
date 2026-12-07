@@ -190,7 +190,7 @@ class SourceLedger:
         from cortex.routes import RouteTable
         from .bindings import SlackBindings
         core=Store(self.core.path)
-        routes=RouteTable(self.bindings.routes.path,store=core) if self.bindings.routes else None
+        routes=RouteTable(self.bindings.routes.path,store=core,root=self.bindings.root) if self.bindings.routes else None
         bindings=SlackBindings(core,self.bindings.path,routes=routes,root=self.bindings.root)
         ledger=SourceLedger(core,self.source,bindings,watch=self.watch);ledger.owned=True
         return ledger
@@ -266,6 +266,6 @@ def writer(runtime):
     from .bindings import SlackBindings
     root_path=Path(cfg['cortex_db']).parent/'config.json'
     root=json.loads(root_path.read_text()) if root_path.exists() else {'db_path':cfg['cortex_db'],'state_dir':str(Path(cfg['cortex_db']).parent)}
-    core=Store(cfg['cortex_db']);routes=RouteTable(root.get('routes_file') or Path(root['state_dir'])/'routes.json',store=core)
+    core=Store(cfg['cortex_db']);routes=RouteTable(root.get('routes_file') or Path(root['state_dir'])/'routes.json',store=core,root=root)
     ledger=SourceLedger(core,runtime/'state.sqlite3',SlackBindings(core,runtime/'config.json',routes=routes,root=root));ledger.owned=True
     return ledger

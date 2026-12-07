@@ -135,3 +135,54 @@ installation details. QQ accepts `/update` and `！update` as well. To use
 native Slack `/update`, install the supplied manifest with the `commands` scope
 (reauthorize an existing app); it posts the result to the invoking channel.
 The task-lease interface `azimuth-task update-status --json` is read-only.
+
+### Discover features from chat
+
+Once connected, send !help (or !h) for a short guide without needing model
+login. Topics: !help commands, !help models, and !help integrate. In ordinary
+chat, you can also ask which models can be selected or how to bring your own
+script or workflow. The assistant checks this instance and returns commands
+you can copy; it does not perform model changes on your behalf.
+
+Use !m for current model information and !m list where the directory is
+available. Where you may change defaults, !m HARNESS/MODEL (for example
+!m dsh/deepseek-v4-pro if listed) selects the specified harness and model.
+Slack changes the default for **new** threads; QQ changes the group default
+unless you target a previous private conversation by quoting it. Start
+optional communication calibration with !calibrate. See
+[calibration](audience-calibration.md) and the [QQ guide](qq-adapter.md).
+
+## Model and route configuration
+
+`routes.json` declares the model used for a new Slack thread or QQ conversation.
+An explicit turn/thread choice takes precedence; an existing native session
+retains its binding. A role can update an unpinned binding only within its
+existing harness and provider. The `default` model ID asks the harness to select
+its own native default.
+
+- `azimuthctl init --harness codex --model MODEL --effort medium` initializes the default role.
+- `azimuthctl models status` shows declared roles, concrete specs and local availability evidence.
+  `azimuthctl models list --live` queries the harness/provider catalogs.
+- `azimuthctl models set-role worker codex/MODEL` changes a role.
+- `azimuthctl route show slack:CHANNEL` shows the declaration layers and winning source.
+  `azimuthctl route set-model slack:CHANNEL role:worker` selects a role; use `reset`
+  to inherit the platform/global default.
+- `azimuthctl qq groups` queries the configured gateway.
+  `azimuthctl qq add-group 123456 --access private --authorized-sender 234567` registers a group.
+  Private workbenches use a coordinator by default; ask in QQ for a progress
+  summary or process card. Set the QQ owner in config to preview and confirm
+  new groups or mode changes by chat. For a community use
+  `--access public --preset az_like`. See the [QQ guide](qq-adapter.md).
+  Configure `providers.qq.bot_user_id` and, if not using the local default, `providers.qq.base_url`.
+  Public routes get distinct workspace and harness homes under `data_dir/public/GROUP/`
+  unless explicit isolated paths are supplied.
+- A model argument may be `role:NAME`, `HARNESS/MODEL`, or a quoted JSON
+  object with `harness`, `model` and optional `effort`, `provider` and `fallbacks`.
+
+Pass `--config PATH` on any of these subcommands to target a specific instance.
+For existing installations, preview the migration using
+`azimuthctl route migrate-legacy --config PATH --output candidate.json --audit-report audit.json`.
+Inspect model differences and public workspace/home moves before any rollout.
+Without `--apply`, the command writes only the candidate and reports, never the
+live route table or model-default database. Keep the candidate private: its
+existing deployment-specific routing settings are copied into it.

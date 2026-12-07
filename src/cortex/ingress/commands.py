@@ -4,7 +4,7 @@ from dataclasses import asdict, replace
 import json
 
 from ..contracts import (CortexError, Target, ControlResult, CatalogQuery, ModelCommand,
-                         SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand,UpdateCommand)
+                         SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand,UpdateCommand,HelpCommand)
 from ..model_selection import (CLAUDE_MODEL_NAME, dialogue_choice, DSH_MODELS, SUPPORTED_HARNESSES, _match_dsh_model, baseline,
                                default_choice, default_harness_choice, dsh_catalog,
                                is_direct_claude_choice, is_direct_dsh_choice, apply_choice, read_catalog, resolve_spawn_choice,
@@ -14,12 +14,13 @@ from ..store import dumps, uid
 
 
 class ControlExecutor:
-    def __init__(self, store, *, bindings=None, catalog=None, interrupt=None, force_stop=None, context=None, cutoff_ts=None):
+    def __init__(self, store, *, bindings=None, catalog=None, interrupt=None, force_stop=None, context=None, cutoff_ts=None, route_stage=None):
         self.store, self.bindings, self.catalog = store, bindings, catalog
         self.interrupt = interrupt
         self.force_stop = force_stop
         self.context = context
         self.cutoff_ts = cutoff_ts
+        self.route_stage = route_stage
 
     def session(self, target, session_id=None):
         if session_id:
@@ -48,8 +49,13 @@ class ControlExecutor:
             from ..update.im_commands import control
             return await control(self.store, session, request, self.context)
         if isinstance(request, CalibrationCommand):
-            from ..calibration.slack_flow import control
+            from ..calibration.im_flow import control
             return await control(self.store, session, request, self.context)
+        if isinstance(request, HelpCommand):
+            from ..self_help import render, snapshot
+            data = await snapshot(self.store, session, actor=self.context.actor if self.context else None,
+                                  topic=request.topic, catalog_reader=self.catalog)
+            return ControlResult(True, 'adapter_reply', {'text': render(data)})
         if isinstance(request, GoalCommand):
             from ..goals import control
             return await control(self.store,session,request,self.context)
@@ -59,7 +65,7 @@ class ControlExecutor:
             choices, notes = await read_catalog(session, self.catalog)
             return ControlResult(True, 'catalog', {'models': choices, 'aliases': model_shorthands(choices),
                 'harnesses': sorted({c['backend'] for c in choices.values()}),
-                'current_choice': session.config.get('session_choice') or baseline(session), 'notes': notes})
+                'current_choice': dialogue_choice(self.store, session), 'notes': notes})
         if isinstance(request, SetModelChoice):
             if request.scope not in {'session', 'channel'}:
                 raise CortexError('invalid_model_scope', category='command')
@@ -83,27 +89,27 @@ class ControlExecutor:
                     if choice.get('backend') and choice['backend'] != expected['backend']:
                         return ControlResult(False, 'model_backend_mismatch')
                     choice = {k: v for k, v in {**expected, **choice}.items() if k != 'display_name'}
-            with self.store.tx():
-                if request.scope == 'channel':
-                    self.store.db.execute('INSERT INTO model_defaults VALUES(?,?,?) ON CONFLICT(platform,channel) DO UPDATE SET choice=excluded.choice',
-                        (request.target.platform, request.target.channel, dumps(choice) if choice else None))
-                    if request.target.platform == 'qq' and session.session_id == 'qq:' + request.target.channel:
-                        from ..model_selection import sync_qq_dialogues
-                        sync_qq_dialogues(self.store, session, choice)
-                else:
-                    # A running turn retains its actual backend/native identity.
+            from ..model_roles import as_choice, choice_spec
+            from ..model_selection import refresh_model
+            if request.scope == 'channel':
+                routes = getattr(self.store, 'event_route_table', None)
+                if routes is None:
+                    return ControlResult(False, 'model_routes_unavailable')
+                from pathlib import Path
+                workspace = {'workspace': session.workspace, 'codex_home': session.config.get('codex_home')}
+                if not Path(session.workspace).is_absolute():
+                    workspace = None
+                after = as_choice(*routes.set_model(request.target.platform, request.target.channel,
+                                  choice_spec(choice) if choice else None, workspace=workspace, stage=self.route_stage))
+            else:
+                with self.store.tx():
                     session = self.store.session(session.session_id)
-                    base = channel_base(self.store, session, request.target)
-                    cfg = deepcopy(session.config)
-                    cfg.setdefault('inherited_model_choice', baseline(base))
-                    selected = choice or cfg['inherited_model_choice']
-                    cfg.update(session_choice=selected, preferred_harness=selected['backend'])
-                    changed = replace(session, config=cfg)
-                    if not self.store.active_turn(session.session_id):
-                        changed = apply_choice(changed, selected)
-                    mode = self.store.db.execute('SELECT default_mode FROM sessions WHERE session_id=?', (session.session_id,)).fetchone()[0]
+                    changed = refresh_model(self.store, session, override=choice, reset=choice is None)
+                    mode = self.store.db.execute('SELECT default_mode FROM sessions WHERE session_id=?',
+                                                 (session.session_id,)).fetchone()[0]
                     self.store.put_session(changed, default_mode=mode)
-            return ControlResult(True, 'model_updated', {'scope': request.scope, 'choice': choice})
+                    after = baseline(changed)
+            return ControlResult(True, 'model_updated', {'scope': request.scope, 'choice': choice, 'after': after})
         if spawning:
             selected = request.model_override
             if selected or request.model_name:
@@ -150,7 +156,8 @@ class ControlExecutor:
                     fresh = derive_session(self.store, session, request.target, selected,
                         session_id=request.new_session_id, request_key=request.request_key, reuse_target=request.reuse_target)
                 mode = fresh.config.get('input_mode') or self.store.db.execute('SELECT default_mode FROM sessions WHERE session_id=?', (session.session_id,)).fetchone()[0]
-                self.store.db.execute('INSERT OR IGNORE INTO sessions VALUES(?,?,?)', (fresh.session_id, dumps(asdict(fresh)), mode))
+                if not self.store.db.execute('SELECT 1 FROM sessions WHERE session_id=?', (fresh.session_id,)).fetchone():
+                    self.store.put_session(fresh, default_mode=mode)
                 item = None
                 if request.initial_input or request.initial_references:
                     from .messages import input_parts
@@ -183,6 +190,11 @@ class ControlExecutor:
 
     async def model(self, session, request):
         argument = request.argument.strip()
+        if argument == 'list' and (session.config.get('public') or session.config.get('semi_public')):
+            from ..self_help import render, snapshot
+            data = await snapshot(self.store, session, actor=self.context.actor if self.context else None,
+                                  topic='models', catalog_reader=self.catalog)
+            return ControlResult(True, 'adapter_reply', {'text': render(data, full_catalog=True)})
         base = channel_base(self.store, session, request.target)
         before = default_choice(self.store, base, request.target) if request.scope == 'channel' else baseline(session)
         data = {'scope': request.scope, 'before': before, 'current_choice': dialogue_choice(self.store, session) or baseline(session), 'inherited': baseline(base)}
@@ -190,7 +202,7 @@ class ControlExecutor:
             return ControlResult(True, 'model_status', data)
         if argument == 'reset':
             result = await self.execute(SetModelChoice(target=request.target, session_id=session.session_id, scope=request.scope, reset=True))
-            return replace(result, data={**data, **result.data, 'after': baseline(base)})
+            return replace(result, data={**data, **result.data, 'after': result.data.get('after', baseline(base))})
         if argument == 'list':
             choices, notes = await read_catalog(session, self.catalog)
             choices = {**choices, **{k: v for k, v in dsh_catalog().items() if k not in choices}}
@@ -224,15 +236,19 @@ class ControlExecutor:
             else:
                 pool = ({k: v for k, v in choices.items() if v.get('backend') == req_harness}
                         if req_harness else choices)
-                matches = model_matches(req_model, pool)
+                exact_visible = False
+                if req_harness and req_model in pool and (session.config.get('public') or session.config.get('semi_public')):
+                    from ..self_help import shared_catalog_entry
+                    exact_visible = shared_catalog_entry(req_model, pool[req_model])
+                matches = [req_model] if exact_visible else model_matches(req_model, pool)
                 if len(matches) != 1:
                     return ControlResult(False, 'model_ambiguous' if matches else 'model_unavailable',
                                          {**data, 'matches': matches, 'requested': argument})
                 choice = choices[matches[0]]
         # Reuse this operation's verified catalog rather than starting probes twice.
-        executor = ControlExecutor(self.store, catalog=lambda _: (choices, notes))
+        executor = ControlExecutor(self.store, catalog=lambda _: (choices, notes), context=self.context, route_stage=self.route_stage)
         result = await executor.execute(SetModelChoice(target=request.target, session_id=session.session_id, scope=request.scope, choice=choice))
-        return replace(result, data={**data, **result.data, 'after': choice})
+        return replace(result, data={**data, **result.data, 'after': result.data.get('after', choice)})
 
 
 async def interrupt_worker(core, session, turn):

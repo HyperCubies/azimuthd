@@ -27,7 +27,7 @@ def open_store(config):
             continue
         cfg=dict(session.config)
         cfg.setdefault('artifact_dir',str(Path(config['state_dir'])/'artifacts'/session.session_id.replace('/','_')))
-        if config.get('renderer_url'):cfg.setdefault('renderer_url',config['renderer_url'])
+        if config.get('renderer_url') and not config.get('_managed_renderer'):cfg.setdefault('renderer_url',config['renderer_url'])
         store.put_session(replace(session,config=cfg),default_mode=cfg.get('input_mode','steer'))
     return store
 
@@ -36,7 +36,7 @@ def session_bindings(config,store):
     """Use the same binding sources for live intake, C2C and control recovery."""
     from .routes import RouteTable,RouteBindings
     from .components import load
-    table=RouteTable(config.get('routes_file') or Path(config['state_dir'])/'routes.json')
+    table=RouteTable(config.get('routes_file') or Path(config['state_dir'])/'routes.json',root=config)
     store.event_route_table = table
     sources={platform:load(cfg['binding_factory'])(store,table,cfg,config)
         for platform,cfg in config.get('providers',{}).items() if cfg.get('binding_factory')}

@@ -24,11 +24,20 @@ def privacy(cfg):
     return 'public' if cfg.get('public') else 'semi_public' if cfg.get('semi_public') else 'private'
 
 
-def owner(cfg, actor):
+def owner(cfg, actor, *, platform):
     ids = cfg.get('owner_user_ids') or ()
     if isinstance(ids, (str, int)):
         ids = (ids,)
-    return actor is not None and str(actor) in {str(v) for v in (*ids, cfg.get('owner_user_id')) if v}
+    if actor is None:
+        return False
+    if platform == 'qq':
+        identity = str(actor)
+        return identity.isascii() and identity.isdecimal() and identity in {
+            str(v) for v in (*ids, cfg.get('qq_owner_user_id'))
+        }
+    if platform == 'slack':
+        return str(actor) in {str(v) for v in (*ids, cfg.get('owner_user_id')) if v}
+    return False
 
 
 def edits(action, arg):
@@ -85,7 +94,9 @@ async def control(store, session, request, context):
         return reply('更新管理不在公开会话开放。')
     words = (request.argument or 'status').lower().split(None, 1)
     action, arg = words[0], words[1].strip() if len(words) > 1 else ''
-    if action not in ('status', 'check') and not owner(cfg, context.actor if context else None):
+    if action not in ('status', 'check') and not owner(
+        cfg, context.actor if context else None, platform=session.target.platform,
+    ):
         return reply('只有 owner 可以调整更新设置或立即安装。')
     if action in ('status', 'check', 'now') and arg:
         return reply(USAGE)

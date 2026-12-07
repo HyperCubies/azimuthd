@@ -158,11 +158,18 @@ GET /cortex/v1/context/history?session_id=... returns source-linked continuation
 POST /cortex/v1/memory {"tier":"4g","reason":"task purpose","session_id":"optional"} (or {"target_bytes":total_limit,"reason":"..."} / {"action":"release"}) adjusts or releases this session's (or a private child session's) memory limit directly from the host control plane.
 The same shared allocator decides capacity; near-limit workers also request automatically.
 GET /cortex/v1/targets?query=...
+QQ coordinators: GET /cortex/v1/subthreads returns only the current group's derived
+background status and safe milestones. Use QQ merged forward for a requested process card.
+Private native QQ owner only: GET /cortex/v1/qq/groups, POST /cortex/v1/qq/groups/preview
+{action:"add-group"|"set-mode",group_id:"...",access?,mode?,workspace_slug?,model?},
+then POST /cortex/v1/qq/groups/apply {preview_id:"..."} after an independent native
+owner message with the preview's confirmation phrase. No direct config mutation.
 Subscriptions (current channel/group; selectors do not grant read permission):
 GET/POST /cortex/v1/subscriptions, GET/PUT/DELETE /cortex/v1/subscriptions/{id}
 JSON options: type (required), source, subject, filters (exact top-level fields),
 session_id (defaults to current), mode (queue/steer), busy (queue/drop/skip),
 cooldown (seconds), coalesce (drop/merge/replace), once, expires (epoch), mutex.
+GET /cortex/v1/help?topic=overview|commands|models|integrate (read-only, current turn).
 GET /cortex/v1/history?limit=15&query=...&human_only=true
 Options: session_id, cursor, view, query, regex, sender, human_only, include_activity,
 after/before/around (Slack ts; QQ message IDs, with ts:<epoch> or ISO time for after/before),
@@ -495,6 +502,10 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
 
     from .events.http import mount as mount_events
     mount_events(app, store, service_principal=service_principal, lease=lease, permitted=permitted, bindings=session_bindings)
+    from .platform_registry import activate
+    qq = activate('qq')
+    if qq.mount_task_controls:
+        qq.mount_task_controls(app, store, route_table, lease, permitted, activity)
 
     @app.get('/health')
     async def health(liveness: bool = False):
@@ -529,6 +540,26 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     async def cortex_error(request, error):
         status = 413 if error.code=='task_transfer_limit' else (400 if error.code=='invalid_media_reference' else 502)
         return JSONResponse(status_code=status, content={'error': error.to_dict()})
+
+    @app.get('/cortex/v1/help')
+    async def task_help(topic: str = 'overview', format: Literal['text', 'json'] = 'json',
+                        x_cortex_task: str | None = Header(default=None)):
+        from .self_help import TOPICS, render, snapshot, topic_name
+        context = lease(x_cortex_task)
+        session = store.session(context['session_id'])
+        topic = topic_name(topic)
+        if topic not in TOPICS:
+            raise HTTPException(400, detail={'code': 'unknown_help_topic', 'topics': TOPICS})
+        # Trust only currently bound native turn inputs. A mixed-speaker turn
+        # can ask for generic help, not anyone's private profile or owner controls.
+        speakers = store.db.execute(
+            "SELECT DISTINCT kind,actor FROM inbox WHERE turn_id=? AND session_id=? AND control IS NULL "
+            "AND coalesce(disposition,'')<>'steer_rejected'",
+            (context['task_id'], session.session_id),
+        ).fetchall()
+        actor = speakers[0]['actor'] if len(speakers) == 1 and speakers[0]['kind'] == 'user' else None
+        data = await snapshot(store, session, actor=actor, topic=topic, catalog_reader=catalog)
+        return PlainTextResponse(render(data)) if format == 'text' else data
 
     @app.get('/cortex/v1/docs', response_class=PlainTextResponse)
     async def docs(x_cortex_task:str|None=Header(None)):
@@ -713,6 +744,14 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                             request['template_session']=matches[0].session_id
                         from .model_selection import resolve_spawn_choice,default_choice
                         choice=await resolve_spawn_choice(store,matches[0],target=target,model=body.model,harness=body.harness,catalog=catalog)
+                        if (choice is None and source.target.platform == target.platform == 'qq'
+                                and target.channel == source.target.channel
+                                and source.config.get('qq_thread_mode') == 'coordinator'):
+                            from .model_roles import as_choice, role_spec
+                            roles = route_table.data['model_roles'] if route_table else source.config.get('model_roles') or {}
+                            role = 'worker' if 'worker' in roles else 'default'
+                            spec = role_spec({'model_roles': roles}, role)
+                            choice = as_choice(spec, 'model_roles:' + role, role)
                         request['model_choice']=choice or default_choice(store,matches[0],target)
                     elif matches[0].target!=target:
                         request={**request,'original_parts':original,'target_session':matches[0].session_id,'source_turn_id':context['task_id']}

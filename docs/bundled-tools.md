@@ -1,6 +1,6 @@
 # Bundled local tools
 
-Installing `azimuthd` installs eight local CLI tools and an `azimuth-` alias
+Installing `azimuthd` installs nine CLI tools and an `azimuth-` alias
 for each. They do not use Core Python libraries or call a model.
 
 | Tool | Example |
@@ -13,6 +13,7 @@ for each. They do not use Core Python libraries or call a model.
 | `doc-view` | `doc-view read README.md --section Setup` |
 | `trace-view` | `trace-view --channel CHANNEL --latest --preset io --turn -1` |
 | `trace-search` | `trace-search threads "search text" --expand --sync` |
+| `md-render` | `md-render render report.md --layout landscape -o ./images` |
 
 PDF operations need `pip install 'azimuthd[docs]'`. DSH compressed trace
 reading uses the system `zstd` executable. Traces use local Core
@@ -46,10 +47,12 @@ private` (add `--workspace PATH` for sync/verify). Bundled plugins can be
 excluded using `--no-bundled`. Add an administrator-owned registry with
 `--plugins-dir PATH` and a controller policy with `--policy PATH`; duplicate
 names or aliases are rejected. The cards do not grant execution authority.
-The eight commands are local CLI tools, not automatically published remote
+The eight non-rendering commands are private local CLI tools, not automatically published remote
 or sandbox bridge operations, and the SDK excludes them from non-private
 catalogs. The policy governs registry authorization/projection; local shell
 access is governed separately.
+
+`markdown-images` is the service-backed example. See [operation permissions](plugins.md#service-backed-example-markdown-images) and the [runtime setup](../deploy/standalone/README.md#rich-rendering).
 
 ## Reuse notices
 

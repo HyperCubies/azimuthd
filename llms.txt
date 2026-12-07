@@ -38,13 +38,16 @@ Listeners retain inputs until downstream durable admission. Core routes turns to
 - [Custom endpoints](docs/custom-providers.md): OpenAI-compatible provider configuration.
 - [Voice transcription](docs/voice.md): Local Whisper and cloud ASR.
 - [DSH plugin](docs/dsh-plugin.md): Install and configure a DSH profile.
-- [QQ adapter](docs/qq-adapter.md): OneBot v11 bridge and QQ routes.
+- [QQ adapter](docs/qq-adapter.md): OneBot v11, private coordinator workbenches,
+  az-like public groups, natural-language progress cards and owner-confirmed route edits.
 - [Policy Packs](docs/policy-packs.md): Inspect and select instructions.
 - [Dreaming](docs/dreaming.md): Scheduled work and previews.
 - [Events](docs/events.md): Events and subscriptions.
 - [Plugins](docs/plugins.md): Scoped plugin catalog.
 - [Development workflow](docs/development-workflow.md): Integration and export.
 - [Release specification](docs/RELEASE-SPEC.md): Release scope and release gates.
+
+- IM self-service: !help [overview|commands|models|integrate] and !calibrate on Slack and QQ; QQ also accepts /help and /calibrate. Use the task-bound read-only cortex_task.help or azimuth-task help to inspect capabilities before answering. Model changes remain user-issued IM commands.
 
 ## Updates
 

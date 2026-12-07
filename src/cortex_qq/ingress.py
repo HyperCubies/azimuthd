@@ -41,6 +41,10 @@ class QQIngress:
         if not reply_to_mid:
             return ''
         sess_cfg = getattr(session, 'config', None) or {}
+        from .calibration_history import message_ids
+        from .protocol.identities import signed_message_id
+        if signed_message_id(reply_to_mid) in message_ids(getattr(self.store, 'path', None), group):
+            return ''
         qqbot_url = (
             getattr(self.gateway, 'base_url', None)
             or (getattr(self.config, 'qqbot_base_url', None) if self.config is not None else None)
@@ -57,7 +61,6 @@ class QQIngress:
             from .context import _has_established_thread, _normalize_gateway_row, _thread_bot_message_ids
             from .context_support.qq_view import format_reply_preview_snippet, resolve_member_roster
             from .external_display import enrich_external_display_entry, lookup_external_display_by_message_id
-            from .protocol.identities import signed_message_id
             try:
                 headers = (
                     getattr(self.gateway, 'headers', None)
@@ -206,7 +209,7 @@ class QQIngress:
                         or (getattr(binding, 'qq_thread_mode', None) if binding is not None else None)
                         or 'routed'
                     )
-                    if qq_thread_mode == 'coordinator':
+                    if qq_thread_mode in ('coordinator', 'direct'):
                         from .bindings import refresh_private_session
                         session = refresh_private_session(
                             self.store,
@@ -217,7 +220,7 @@ class QQIngress:
                         )
                         mode = mode or 'steer'
                         route_meta = {
-                            'reason': 'coordinator_main_thread',
+                            'reason': 'coordinator_main_thread' if qq_thread_mode == 'coordinator' else 'direct_group_thread',
                             'session_id': session.session_id,
                             'reply_to_mid': reply_to_mid,
                         }
@@ -448,17 +451,22 @@ class QQReliableIntake:
                          modes=self.modes, actors=self.actors, admin_ids=self.admin_ids)
             self.registered = True
         self.phase = 'poll'
-        result = await invoke(self.qq.reliable_poll, self.consumer_id, self.poll_timeout)
+        failed_phase = self.failure['phase'] if self.failure else None
+        ack_response_lost = (failed_phase == 'ack' and transport_error_name(self.failure.get('code')))
+        # A zero-timeout poll still checks the durable queue; it only skips
+        # waiting for new messages. Don't spend the retry grace idle after
+        # reconnect. Failures an empty poll cannot repair keep long polling.
+        can_validate_recovery = failed_phase in {'subscribe', 'poll'} or ack_response_lost
+        result = await invoke(self.qq.reliable_poll, self.consumer_id,
+                              0 if can_validate_recovery else self.poll_timeout)
         if self.failure:
-            phase = self.failure['phase']
             # A validated poll repairs subscribe/poll transport. An empty poll
             # after a failed ACK also proves that ACK committed: Gateway retains
             # an event until durable admission and ACK, so no pending event
             # means the ACK whose response was lost took effect. A redelivered
             # event still has to pass admit/ACK/callback below.
-            ack_committed = (phase == 'ack' and result['status'] == 'timeout'
-                             and transport_error_name(self.failure.get('code')))
-            if phase in {'subscribe', 'poll'} or ack_committed:
+            ack_committed = ack_response_lost and result['status'] == 'timeout'
+            if failed_phase in {'subscribe', 'poll'} or ack_committed:
                 self.failure = None
                 if self.retry_observer is not None:self.retry_observer.applied()
         if self.on_polled:
@@ -523,8 +531,13 @@ class QQReliableIntake:
                     # therefore belongs inside the retry grace exactly like
                     # subscribe/poll. Admission/callback failures stay immediate.
                     failures.failed(exc, retryable=self.phase in {'subscribe','poll','ack'} and retryable_transport(exc))
+                    # With 1/2/4/8s backoff the next unbounded retry after t=15
+                    # would be t=31, past the default 30s grace. Try at t=23
+                    # while the episode is still unreported. Sustained faults
+                    # resume the original backoff once the grace has elapsed.
+                    wait = min(delay, 8) if failures.timer is not None else delay
                     try:
-                        await asyncio.wait_for(stop.wait(), timeout=delay)
+                        await asyncio.wait_for(stop.wait(), timeout=wait)
                     except TimeoutError:
                         pass
                     delay = min(30, delay * 2)

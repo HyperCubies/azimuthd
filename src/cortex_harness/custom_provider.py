@@ -12,6 +12,8 @@ from cortex import paths
 
 _NAME = re.compile(r'[a-z0-9][a-z0-9_-]*')
 _ENV = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+_MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]*')
+_WIRES = {'codex': 'responses', 'dsh': 'openai-completions'}
 
 
 def definitions(cfg=None):
@@ -65,6 +67,33 @@ def upstream_model_id(model, provider_name=None):
     """Remove only the selected provider's explicit prefix, not vendor model slashes."""
     raw = str(model or '')
     return raw.removeprefix(f'{provider_name}/') if provider_name else raw
+
+
+def isolated_fallback(entry, backend, model, provider):
+    """None means legacy routing; an empty tuple means primary only, still isolated."""
+    if not entry or entry.get('isolate_fallback', False) is False:
+        return None
+    chains = entry.get('fallback_routes', {})
+    if entry.get('isolate_fallback') is not True or not isinstance(chains, dict):
+        raise ValueError('invalid custom provider fallback configuration')
+    chain = chains.get(backend, [])
+    if not isinstance(chain, list):
+        raise ValueError('custom provider fallback_routes must contain arrays')
+    routes = []
+    for row in chain:
+        if not isinstance(row, dict) or set(row) != {'backend', 'model'}:
+            raise ValueError('custom provider fallback route requires backend and upstream model')
+        target, upstream = row['backend'], row['model']
+        if (not isinstance(target, str) or _WIRES.get(target) not in wire_apis(entry)
+                or not isinstance(upstream, str) or not _MODEL.fullmatch(upstream)
+                or upstream.startswith(provider + '/')):
+            raise ValueError('invalid custom provider fallback backend or upstream model')
+        routes.append((target, upstream))
+    if len(set(routes)) != len(routes):
+        raise ValueError('duplicate custom provider fallback route')
+    selected = (backend, upstream_model_id(model, provider))
+    start = routes.index(selected) + 1 if selected in routes else 0
+    return tuple((target, f'{provider}/{upstream}') for target, upstream in routes[start:])
 
 
 def codex_route_provider(cfg):

@@ -60,8 +60,15 @@ def bind(store, table, config, override):
         raise ValueError('no enabled mock or cli local route; select one in cortexctl init')
     target = Target(platform, CHANNEL)
     route, defaults = table.route(platform, CHANNEL), table.defaults
-    harness = (override or route.get('preferred_harness') or defaults.get('preferred_harness')
-               or config.get('preferred_harness') or 'mock')
+    unified = table.data['schema_version'] == 3
+    if unified:
+        from cortex.model_roles import as_choice
+        from cortex.model_selection import apply_choice, bind_choice, legacy_binding
+        proposed, _, _ = table.model(platform, CHANNEL)
+        harness = override or proposed['harness']
+    else:
+        harness = (override or route.get('preferred_harness') or defaults.get('preferred_harness')
+                   or config.get('preferred_harness') or 'mock')
     if harness not in ('mock', 'dsh', 'claude'):
         raise ValueError(f'chat does not support {harness}; pass --harness mock, dsh or claude')
     session_id = f'{platform}:{CHANNEL}'
@@ -77,8 +84,13 @@ def bind(store, table, config, override):
     cfg.pop('policy_packs', None)
     cfg.update(table.session_policy(platform, CHANNEL))
     session = Session(session_id, target, workspace, harness, native, cfg)
+    if unified:
+        binding = legacy_binding(previous) if (not override and previous and previous.workspace == workspace) else None
+        spec, source, role = table.model(platform, CHANNEL, binding=binding, override=f'{override}/default' if override else None)
+        choice = as_choice(spec, source, role)
+        session = apply_choice(bind_choice(session, choice, pinned=bool(override or (binding or {}).get('pinned'))), choice)
     store.put_session(session)
-    return session
+    return store.session(session.session_id)
 
 
 async def turn(store, table, config, override, text, stream=None):
@@ -151,7 +163,7 @@ def chat(args):
     if not routes.is_file():
         raise FileNotFoundError(routes)
     with closing(Store(db)) as store, Delivery(store, {}).owner():
-        table = RouteTable(routes, store=store)
+        table = RouteTable(routes, store=store, root=config)
         if args.once is not None:
             result = asyncio.run(turn(store, table, config, args.harness, args.once))
             return result if args.json or not result['ok'] else result['text']

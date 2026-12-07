@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from client import RenderServiceClient
+from cortex.rendering.service_assets.client import RenderServiceClient
 
 
 def test_client_accepts_only_plain_loopback():

@@ -253,7 +253,7 @@ def review_session(session):
                                     'fallback_harnesses': [], 'review_output_telemetry': True})
 
 
-def _review_blocks(admission, task_api_variant='shell'):
+def _review_blocks(session, admission, task_api_variant='shell'):
     blocks = [PromptBlock(id='base_instructions', role='system', text=REVIEW_BASE,
                           source='cortex.prompts:REVIEW_BASE', reason='independent review authority and safety')]
     if admission:
@@ -261,6 +261,52 @@ def _review_blocks(admission, task_api_variant='shell'):
                 'Omit --token to resolve the active turn lease.')
         blocks.append(PromptBlock(id='task_api', role='user', source='cortex.prompts:review',
                                   text=hint, variant=task_api_variant, reason='review-only task entry'))
+    cfg = session.config
+    channel = session.target.channel
+    # A context-profile override can turn on isolation elsewhere, but cannot opt
+    # a business channel's preferences into independent review.
+    if REVIEW_CHANNEL and channel == REVIEW_CHANNEL and cfg.get('profile_preferences_file'):
+        from .preferences.profiles import for_channel
+
+        try:
+            pack = for_channel(
+                {**cfg, 'outlet_platform': session.target.platform, 'isolated_context': True},
+                channel,
+                include_digests=False,
+                include_sources=False,
+                channel_only=True,
+                actor=None,
+            )
+        except Exception:
+            raise CortexError('preference_context_unavailable',
+                              'Independent review channel preferences could not be loaded.',
+                              category='context') from None
+        rules = [
+            rule for layer in pack.get('layers', ())
+            if layer['scope'] == 'channel' and layer['target'] == channel
+            for rule in layer.get('blocks', ())
+        ]
+        if rules:
+            # Do not carry the registry-wide revision into the review projection.
+            text = '\n'.join([
+                'Profile preferences — current complete snapshot.',
+                'Only this channel layer applies to the independent review; it does not grant new authority.',
+                '', f'## [channel:{channel}]',
+                *(f"### {rule['id']}\n{rule['text'].strip()}" for rule in rules),
+                'End Profile preferences.',
+            ])
+            blocks.append(PromptBlock(
+                id='profile_preferences', role='user', source='cortex.preferences.profiles:for_channel',
+                text=text, variant='compact-no-sources', reason='independent review channel preferences only',
+                metadata={
+                    'channel_id': channel,
+                    'inherit_global': False, 'inherit_outlet_tags': False, 'isolated_context': True,
+                    'tags': [], 'sources_stripped': True,
+                    **_static_metadata('profile_preferences', text),
+                },
+                variants={'continuation': '[Independent review channel preferences unchanged; '
+                                          'continue following the active channel preferences.]'},
+            ))
     return blocks
 
 
@@ -393,6 +439,27 @@ def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBl
                 reason='no profile_preferences_file configured',
             )
         )
+
+    if (session.target.platform in {'slack', 'qq'} and not minimal and not isolated_profile
+            and cfg.get('context_profile') not in {'minimal', 'isolated_review', 'isolated_context'}
+            and not any(cfg.get(flag) for flag in ('observation', 'hidden_c2c', 'scheduled_isolated', 'companion'))):
+        from .self_help import _identity, access
+        rights = access(session, actor)
+        route = _identity({**(cfg.get('session_choice') or {}), 'provider': cfg.get('provider'),
+                           'backend': session.harness,
+                           'model': cfg.get('model')}, rights['scope'] != 'private')
+        model = route['model'] or 'default'
+        if len(model) > 48:
+            model = 'see models'
+        shortcuts = '!help, !m' + (', !m list' if rights['model_list'] else '')
+        text = (f"Azimuthd · {session.target.platform} · {session.harness}/{model} · {shortcuts}\n"
+                "For capability/model/workflow questions call cortex_task.help or azimuth-task help first: "
+                "overview/models/integrate, commands for syntax. Use returned facts only; keep one screen. "
+                "Plain-language capability replies: outcomes, no jargon, one focused question. "
+                "For switching give 1–3 exact copyable examples and the lookup command when allowed; never switch yourself.")
+        blocks.append(PromptBlock(id='azimuthd_self_guide', role='user', source='cortex.self_help',
+                                  text=text, variants={'continuation': ''},
+                                  metadata=_static_metadata('azimuthd_self_guide', text)))
 
     workspace = getattr(session, 'workspace', None)
     if not minimal and not isolated_profile and workspace and (Path(workspace) / '.cortex/plugins/INDEX.md').is_file():
@@ -570,7 +637,9 @@ def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBl
 
     if (not isolated_profile and not cfg.get('public')
             and session.target.platform == 'qq' and cfg.get('qq_thread_mode') == 'coordinator'):
-        codex_model = str(cfg.get('coordinator_codex_model') or 'gpt-6.2-sol').strip() or 'gpt-6.2-sol'
+        from .model_roles import role_spec
+        worker = role_spec(cfg, 'worker')
+        worker_model = f"{worker['harness']}/{worker['model']}"
         slack_ch = str(cfg.get('coordinator_slack_channel') or '').strip()
         if cfg.get('hidden_c2c'):
             parent_sid = str(cfg.get('c2c_parent_session_id') or cfg.get('parent_session_id') or f'qq:{session.target.channel}')
@@ -578,7 +647,7 @@ def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBl
                 channel=session.target.channel,
                 parent_session=parent_sid,
                 self_session=session.session_id,
-                codex_model=codex_model,
+                worker_model=worker_model,
             )
             coord_source = 'cortex.instructions:qq-coordinator-worker.md'
             coord_reason = 'qq coordinator hidden background subthread protocol'
@@ -590,26 +659,29 @@ def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBl
                 dispatch_cmd_suffix = ''
                 dispatch_model_rule = (
                     f'**默认不传 `--harness` / `--model`**，直接继承目标 Slack 频道 `{slack_ch}` 的默认工作模型'
-                    f'（通常为 Codex `{codex_model}`，并随频道 `!m` 或全局偏好看板自动跟随）。'
+                    f'（随频道 `!m` 或全局角色配置生效）。'
                 )
                 steer_target_hint = f'对应 Slack 工作线程 `{{"platform":"slack","channel":"{slack_ch}","thread":"<thread_ts>"}}`'
                 coord_cont = (
                     f'[QQ Coordinator Main Thread Protocol unchanged; delegate heavy work to visible Slack channel {slack_ch} '
-                    f'defaulting to channel model ({codex_model}) unless owner specifies another model.]'
+                    f'defaulting to the channel model unless owner specifies another model.]'
                 )
             else:
                 dispatch_target_json = json.dumps({'platform': 'qq', 'channel': session.target.channel}, separators=(',', ':'))
                 dispatch_surface = '本群后台静默子线程（每约 5 分钟向群内推送进展图盒）'
-                dispatch_cmd_suffix = f' --harness codex --model {codex_model}'
-                dispatch_model_rule = f'**默认直接派发 Codex 工作子线程**（`--harness codex --model {codex_model}`）。'
+                dispatch_cmd_suffix = ''
+                dispatch_model_rule = f'**默认派发工作子线程**（工作角色：`{worker_model}`）。'
                 steer_target_hint = f'对应同群子线程 `{{"platform":"qq","channel":"{session.target.channel}","thread":"<tid>"}}`'
                 coord_cont = '[QQ Coordinator Main Thread Protocol unchanged; delegate heavy work to background subthreads and keep replies concise.]'
+            coord_cont += (' For live background progress use GET /cortex/v1/subthreads; for a process card '
+                           'send those safe milestones once via qq_forward. For QQ configuration use the '
+                           'authorized preview → later owner confirmation → apply workflow, never edit files or run an admin CLI.')
             coord_cont += (' Carry the last verified live-task snapshot and readable sample highlights when users repeatedly ask; '
                            'no blind polling; repeated same-task checks may justify a bounded lifecycle-bound timer. '
                            'Cancel it when attention changes.')
             coord_text = admitted_text('cortex.instructions', 'qq-coordinator-main.md', generation=generation).format(
                 channel=session.target.channel,
-                codex_model=codex_model,
+                worker_model=worker_model,
                 dispatch_target_json=dispatch_target_json,
                 dispatch_surface=dispatch_surface,
                 dispatch_cmd_suffix=dispatch_cmd_suffix,
@@ -617,7 +689,7 @@ def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBl
                 steer_target_hint=steer_target_hint,
                 context_offshore_examples='、深查代码、翻长日志、多轮搜索' if not is_context_exempt(session) else '',
                 context_close_guidance=(
-                    '   - 阶段过程走进度图盒，勿用 C2C 反复唤醒主线程。封轮素材由 worker 预打包；发多页图优先用 cortex-md-render send 一次完成分页和送达确认。\n'
+                    '   - 阶段过程走进度图盒，勿用 C2C 反复唤醒主线程。封轮素材由 worker 预打包；发多页图优先用 md-render send 一次完成分页和送达确认。\n'
                     '   - 已交付且无本任务待处理事项时，若 Task API 提供上下文重置，用 task_close 记录 1–2 句已交付结论和别的在途任务锚点；不要为普通短问答或尚未结束的任务重置。\n'
                     if qq_controls(session) else ''
                 ),
@@ -641,14 +713,16 @@ def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBl
             and cfg.get('coordinator_slack_worker')
             and cfg.get('coordinator_qq_group')):
         qq_gid = str(cfg.get('coordinator_qq_group')).strip()
-        codex_model = str(cfg.get('coordinator_codex_model') or 'gpt-6.2-sol').strip() or 'gpt-6.2-sol'
+        from .model_roles import role_spec
+        worker = role_spec(cfg, 'worker')
+        worker_model = f"{worker['harness']}/{worker['model']}"
         parent_sid = str(cfg.get('c2c_parent_session_id') or f'qq:{qq_gid}')
         coord_text = admitted_text('cortex.instructions', 'qq-coordinator-slack-worker.md', generation=generation).format(
             qq_group=qq_gid,
             slack_channel=session.target.channel,
             parent_session=parent_sid,
             self_session=session.session_id,
-            codex_model=codex_model,
+            worker_model=worker_model,
             worker_progress_guidance=(
                 '中间态通过进度图盒同步，不用 C2C 反复唤醒 QQ。封轮时在工作侧预打包可直接发的图文、关键表格与典型样本，给主线程一份短摘要和可直接取用的产物；不让主线程再翻日志或逐页制图。'
                 if not is_context_exempt(session) else
@@ -759,7 +833,7 @@ def build_plan_sync(session, *, generation: str | None = None, admission: dict[s
     gen = _active_generation(generation)
     if is_isolated_review(session):
         return PromptPlan(session.session_id, session.target.platform, session.target.channel, session.harness,
-                          gen, tuple(_review_blocks(admission)))
+                          gen, tuple(_review_blocks(session, admission)))
     blocks = _build_base_blocks(session, generation=gen, actor=actor)
     spec = session.config.get('context_sync_provider')
     if spec:
@@ -808,8 +882,9 @@ async def build_plan_async(
 
     gen = _active_generation(generation)
     if is_isolated_review(session):
+        blocks = await asyncio.to_thread(_review_blocks, session, admission, task_api_variant)
         return PromptPlan(session.session_id, session.target.platform, session.target.channel, session.harness,
-                          gen, tuple(_review_blocks(admission, task_api_variant)))
+                          gen, tuple(blocks))
     if box is not None and any(item.source_context.get('caller_service') for item in box.items):
         session = replace(session, config={**session.config, 'companion': True})
     from .calibration.isolation import turn_actor

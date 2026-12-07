@@ -4,7 +4,7 @@ import time
 
 import httpx
 
-from cortex.contracts import CortexError, signed_message_id
+from cortex.contracts import CortexError, ReadbackPending, signed_message_id
 from cortex.transport import error, invoke
 
 from .forward_recovery import call
@@ -72,8 +72,7 @@ async def send(provider, target, sticker, receipt, checkpoint):
     if receipt.get('message_id'):
         # The Outbox has already attempted readback. Never reissue the POST
         # just because the native message is not observable yet.
-        raise CortexError('qq_sticker_not_observed', category='delivery',
-                          retryable=True, uncertain=True)
+        raise ReadbackPending('qq_sticker_not_observed')
     if receipt.get('sticker_post_started'):
         # No idempotency key or reliable way to identify a lost receipt.
         raise CortexError('qq_sticker_outcome_unknown', category='delivery', uncertain=True)

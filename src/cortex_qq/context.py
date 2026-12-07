@@ -1683,8 +1683,10 @@ async def _qq_dynamic_pieces_with_snapshot(session) -> tuple[list[str | ContextS
     sanitized_snapshot: dict[str, Any] | None = None
     member_labels: dict[str, str] = {}
     if isinstance(snapshot, dict):
-        sanitized_snapshot = _sanitize_qq_snapshot(_snapshot_after_generation(snapshot, cfg.get('workspace_generation'),
-                                                                          cfg.get('core_db'), session.target.channel))
+        from .calibration_history import hide, message_ids
+        sanitized_snapshot = _sanitize_qq_snapshot(
+            hide(_snapshot_after_generation(snapshot, cfg.get('workspace_generation'),
+                                             cfg.get('core_db'), session.target.channel), message_ids(cfg.get('core_db'), session.target.channel)))
         from cortex_qq.protocol.profile_store import enabled as profiles_enabled
 
         if cfg.get('member_context_enabled') or profiles_enabled(workspace):
@@ -1782,7 +1784,8 @@ async def _fallback_private_history_section(cfg: Mapping[str, Any], channel: str
     finally:
         await qq.close()
     budget = int(cfg.get('history_token_budget', DEFAULT_HISTORY_TOKEN_BUDGET))
-    history = select_recent(rows, budget)
+    from .calibration_history import hide, message_ids
+    history = select_recent(hide({'recent': rows}, message_ids(cfg.get('core_db'), channel))['recent'], budget)
     if not history and not paths:
         return None
     return ContextSection(
@@ -2052,7 +2055,9 @@ async def fetch_qq_history_view(
             is_public=bool(cfg.get('public')),
             is_semi_public=bool(cfg.get('semi_public')),
         )
-        sanitized = _sanitize_qq_snapshot({'recent': ordered})
+        from .calibration_history import hide, message_ids
+        sanitized = _sanitize_qq_snapshot(
+            hide({'recent': ordered}, message_ids(cfg.get('core_db'), group_id)))
         clean_rows = through_message(sanitized.get('recent') or [], around_last)
         from cortex.history_query import fit_page
         def project(rows):

@@ -4,10 +4,10 @@ from copy import deepcopy
 from urllib.parse import quote
 
 from .contracts import CortexError
-from .model_selection import apply_choice, resolve_source_model_choice
+from .model_selection import apply_choice, bind_choice, resolve_source_model_choice
 
 WORK_STATE = ('native_sessions', 'continuation_context', 'context_rebuild_request', 'context_snapshot',
-              'session_choice', 'inherited_model_choice',
+              'session_choice', 'inherited_model_choice', 'model_binding', 'native_model',
               'native_goal', 'explicit_final_turn_id', 'explicit_final_delivery_id', 'explicit_final_silent',
               'confirmed_reaction_turn_id', 'confirmed_reactions')
 
@@ -46,17 +46,17 @@ def _execution_session(store, base, key):
             if field in saved.config:
                 cfg[field] = saved.config[field]
         result = replace(saved, config=cfg)
-        if source_choice is not None and source_choice != saved.config.get('source_model_choice'):
-            result = apply_choice(result, source_choice)
-            result = replace(result, config={**result.config, 'source_model_choice': dict(source_choice)})
+        if not saved.config.get('model_binding') and source_choice is not None:
+            # Convert an old work scope without importing the parent's native ID.
+            from .model_selection import baseline
+            result = bind_choice(result, baseline(saved))
     else:
         from .sessions import derive_session
         # This scope inherits the accepted caller runtime (and follows live
         # source channel/group model defaults when present), not a stale snapshot.
         result = replace(derive_session(store, base, base.target, session_id=sid), harness=base.harness, config=cfg)
         if source_choice is not None:
-            result = apply_choice(result, source_choice)
-            result = replace(result, config={**result.config, 'source_model_choice': dict(source_choice)})
+            result = apply_choice(bind_choice(result, source_choice), source_choice)
     row = store.db.execute('SELECT default_mode FROM sessions WHERE session_id=?',
                            (base.session_id,)).fetchone()
     store.put_session(result, default_mode=row[0] if row else 'steer')

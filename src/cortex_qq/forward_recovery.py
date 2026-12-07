@@ -1,9 +1,10 @@
 """Send and recover QQ merged-forward messages via OneBot (`send_group_forward_msg`)."""
 import base64
 import time
+import httpx
 
-from cortex.contracts import CortexError
-from cortex.transport import source
+from cortex.contracts import CortexError, ReadbackPending, signed_message_id
+from cortex.transport import error, source
 from .outbound_rejection import group_membership_rejected
 
 
@@ -17,9 +18,25 @@ def eligible(exc, target):
 
 
 async def call(provider, target, action, payload, *, missing_ok=False, timeout=30):
-    base = provider.napcat_base_url or provider.files.transport(target.channel)
-    response = await provider.qq.client.post(base.rstrip('/') + '/' + action,
-                                             json=payload, timeout=timeout)
+    local = getattr(provider, 'local_forward', False)
+    if local:
+        url = provider.qq.base_url + f'/api/groups/{target.channel}/forward/{action}'
+        headers = provider.qq.headers or None
+    else:
+        base = provider.napcat_base_url or provider.files.transport(target.channel)
+        url, headers = base.rstrip('/') + '/' + action, None
+    try:
+        response = await provider.qq.client.post(url, **({'headers': headers} if local else {}),
+                                                 json=payload, timeout=timeout)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+        # No HTTP request crossed this transport. Read/write timeouts are
+        # deliberately not in this branch.
+        if action.startswith('send_'):
+            raise CortexError('qq_recovery_connect', str(exc), category='delivery', retryable=True) from exc
+        raise
+    if local and missing_ok and response.status_code == 404:
+        # Invisible and absent references have one bridge outcome.
+        return None
     response.raise_for_status()
     body = response.json()
     if body.get('status') != 'ok' or body.get('retcode', 0) != 0:
@@ -27,6 +44,8 @@ async def call(provider, target, action, payload, *, missing_ok=False, timeout=3
             return None
         if action == 'send_group_forward_msg' and group_membership_rejected(body):
             raise CortexError('qq:DeliveryRejectedError', str(body), category='delivery')
+        if local and body.get('message') in {'onebot_rejected', 'onebot_auth_failed', 'onebot_action_unavailable'}:
+            raise CortexError('qq_forward_bridge_rejected', category='delivery')
         raise CortexError('qq_recovery:' + action, str(body), category='delivery',
                           retryable=True, uncertain=action.startswith('send_'))
     return body['data']
@@ -46,6 +65,13 @@ def _forward_id_from_row(row):
     if not isinstance(content, list) or len(content) != 1 or content[0].get('type') != 'forward':
         return None
     return content[0].get('data', {}).get('id')
+
+
+async def read_forward(provider, target, row, fid):
+    payload = {'message_id': fid}
+    if getattr(provider, 'local_forward', False):
+        payload['source_message_id'] = row['message_id']
+    return await call(provider, target, 'get_forward_msg', payload, missing_ok=True)
 
 
 async def _find_forward_match(provider, target, own, record, *, check_row, seen_ids_out=None):
@@ -124,22 +150,36 @@ async def _send_forward_bundle(provider, target, build_nodes, record, checkpoint
             )
     if got_history and 'before_forward_ids' not in record and not record.get('message_id') and not record.get('original_message_id'):
         record = {**record, 'before_forward_ids': seen_ids}
+    if record.get('forward_post_started') or record.get('message_id'):
+        raise ReadbackPending(not_observed_code)
     nodes = await build_nodes() if callable(build_nodes) else build_nodes
-    checkpoint(record)
     wire_payload = _apply_forward_meta({'group_id': int(target.channel), 'messages': nodes}, forward_meta)
-    posted = await call(
-        provider,
-        target,
-        'send_group_forward_msg',
-        wire_payload,
-        timeout=timeout,
-    )
-    record = {**record, 'message_id': str(posted['message_id'])}
+    checkpoint({**record, 'forward_post_started': True})
+    try:
+        posted = await call(provider, target, 'send_group_forward_msg', wire_payload, timeout=timeout)
+    except Exception as exc:
+        failure = error(exc, writing=True)
+        if failure.retryable and failure.uncertain:
+            raise ReadbackPending(failure.code, failure.detail, retry_after=failure.retry_after) from exc
+        if not failure.uncertain:
+            checkpoint(record)
+        raise
+    record = {**record, 'forward_post_started': True}
+    mid = signed_message_id(posted.get('message_id')) if isinstance(posted, dict) else ''
+    if not mid:
+        raise ReadbackPending('qq_forward_message_id_missing')
+    record = {**record, 'message_id': mid}
     checkpoint(record)
-    found = await inspect_fn(record)
+    try:
+        found = await inspect_fn(record)
+    except Exception as exc:
+        failure = error(exc)
+        if failure.retryable:
+            raise ReadbackPending(failure.code, failure.detail, retry_after=failure.retry_after) from exc
+        raise
     if found:
         return found
-    raise CortexError(not_observed_code, category='delivery', retryable=True, uncertain=True)
+    raise ReadbackPending(not_observed_code)
 
 
 def segments(payload, reply):
@@ -200,7 +240,7 @@ async def inspect(provider, target, payload, reply, record, *, seen_ids_out=None
         fid = _forward_id_from_row(row)
         if not fid:
             return False
-        forward = await call(provider, target, 'get_forward_msg', {'message_id': fid}, missing_ok=True)
+        forward = await read_forward(provider, target, row, fid)
         nodes = (forward or {}).get('messages', [])
         if len(nodes) == len(nodes_expected) and all(
                 node_matches(node, seg_text) for node, seg_text in zip(nodes, nodes_expected)):
@@ -216,10 +256,13 @@ async def send(provider, target, payload, reply, record, checkpoint, *, forward_
     found = await inspect(provider, target, payload, reply, record)
     if found:
         return found
-    if allow_image_fallback and (record.get('image_pages') is not None or record.get('message_id')):
+    legacy_fallback = record.get('message_id') and not record.get('forward_post_started')
+    if allow_image_fallback and (record.get('image_pages') is not None or legacy_fallback):
         renderer = getattr(provider, 'root_config', {}).get('renderer_url')
         if renderer:
             return await send_images(provider, target, payload, reply, record, checkpoint, renderer)
+    if record.get('forward_post_started') or record.get('message_id'):
+        raise ReadbackPending('qq_forward_not_observed')
     login = await _resolve_login(provider, target, verify_sender=True)
     nodes = [
         {'type': 'node', 'data': {
@@ -273,7 +316,7 @@ async def inspect_forward_bundle(provider, target, nodes_spec, record, *, seen_i
         fid = _forward_id_from_row(row)
         if not fid:
             return False
-        forward = await call(provider, target, 'get_forward_msg', {'message_id': fid}, missing_ok=True)
+        forward = await read_forward(provider, target, row, fid)
         nodes = (forward or {}).get('messages', [])
         if len(nodes) != len(nodes_spec):
             return False
@@ -362,7 +405,7 @@ async def inspect_forward_images(provider, target, paths, record, *, seen_ids_ou
         fid = _forward_id_from_row(row)
         if not fid:
             return False
-        forward = await call(provider, target, 'get_forward_msg', {'message_id': fid}, missing_ok=True)
+        forward = await read_forward(provider, target, row, fid)
         nodes = (forward or {}).get('messages', [])
         return len(nodes) == expected_count and all(_image_node_matches(node, own) for node in nodes)
 
@@ -452,4 +495,4 @@ async def send_images(provider, target, payload, reply, record, checkpoint, rend
     found = await inspect_images(provider, target, record)
     if found:
         return found
-    raise CortexError('qq_recovery_image_not_observed', category='delivery', retryable=True, uncertain=True)
+    raise ReadbackPending('qq_recovery_image_not_observed')

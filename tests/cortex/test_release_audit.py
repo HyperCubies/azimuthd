@@ -111,3 +111,12 @@ def test_verify_sdist_rejects_missing_module_even_with_valid_pkg_info(tmp_path):
     assert package({path: b'answer = 0\n'}) == [
         {'kind': 'sdist_content_mismatch', 'file': prefix + path},
     ]
+
+
+def test_public_example_name_does_not_exempt_deployment_markers():
+    path = Path('examples/plugins/independent-' 'review/PLUGIN.md')
+    assert not audit['privacy_findings'](path, b'azimuth-independent-' b'review')
+    assert audit['privacy_findings'](path, b'/home/' b'operator/tools/independent-' b'review')
+    if audit['_site_pattern'].is_file():
+        assert audit['privacy_findings'](path, b'#' b'independent-' b'review')
+        assert audit['privacy_findings'](path, b'independent' b'_review')

@@ -10,6 +10,7 @@ Local FastAPI service for named, versioned, server-owned HTML/CSS renderers. It 
 - `POST /v1/renderers/tool-trace/v2/render`: landscape pages with a `1280`
   pixel width and content-fitted height.
 - `POST /v1/renderers/daily-report/v1/render`: server-owned daily-report layout with `1200`-pixel-wide, content-height pages.
+- `POST /v1/renderers/markdown/v1/render`: Markdown with inline/block KaTeX, offline Mermaid, portrait or landscape pages, and Mermaid crop coordinates in the manifest.
 
 The multipart request contains one `payload` file part with media type `application/json`. Its body is `{"items":[...]}`. Each item envelope contains exactly `index`, `item`, and `preview_ref`. Preview parts use `preview.<ref>`. The service rejects unknown fields, raw Codex items, arbitrary HTML, URLs, caller filesystem paths, missing/extra previews, invalid images, and requests outside documented bounds.
 
@@ -37,13 +38,16 @@ Daily-report pages are `1200` pixels wide and between `128` and `2000` pixels hi
 
 ## Local run
 
-Create an isolated environment, install `requirements.txt`, provide a compatible Node, `playwright-core`, and Chromium, then run:
+The canonical Python and browser sources live in `src/cortex/rendering/service_assets/` and are installed with the wheel. This deployment directory contains examples, tests, and an optional process template.
 
-    uvicorn app:app --host 127.0.0.1 --port 8792
+    pip install 'azimuthd[rendering]'
+    azimuthctl render setup
+    azimuthctl render status --json
+    azimuthctl render serve --port 18186
 
-Runtime paths default to the existing Controller Playwright bundle and can be overridden with `RENDER_SERVICE_NODE`, `RENDER_SERVICE_PLAYWRIGHT_ENTRYPOINT`, and `RENDER_SERVICE_CHROMIUM`. `package.json` records the standalone Node dependency for reconstruction. `shared-render-service.conf.example` is a deployment template only; this source addition does not install or activate it.
-
-Run the service as the named non-privileged account. Its
+See the [standalone guide](../standalone/README.md#rich-rendering) for runtime
+discovery, dependencies, overrides, and Docker. Run as a non-privileged account.
+The service's
 `RENDER_SERVICE_TEMP_ROOT` must be a real directory owned by that account with
 no group or other permissions; startup refuses a symlink or shared directory.
 
@@ -51,18 +55,12 @@ The service is serial. Busy requests receive `429`; render deadlines receive `50
 
 ## Local tests
 
-Run the ordinary contract suite without starting Chromium:
-
-    PYTHONPATH=/path/to/test-dependencies python -m pytest -q test_client.py test_service.py test_daily_report.py
-
-The real browser-disconnect acceptance is intentionally opt-in so routine test
-runs stay lightweight. It starts one temporary Chromium, terminates that browser,
-checks that health degrades, then proves the next render relaunches the browser
-and restores health before all temporary processes are stopped:
-
-    RENDER_SERVICE_REAL_BROWSER_TEST=1 PYTHONPATH=/path/to/test-dependencies python -m pytest -q test_service.py
-
-The opt-in cases cover browser recovery and the v2 height-paginated layout, including one deliberately oversized entry.
+From the project root run `pytest deploy/shared-render-service`. To include real
+Chromium tests, set `RENDER_SERVICE_REAL_BROWSER_TEST=1` and provide the setup
+runtime's `node_modules` in `NODE_PATH`; set `RENDER_SERVICE_NODE`,
+`RENDER_SERVICE_CHROMIUM`, `RENDER_SERVICE_EMOJI_FONT`, and
+`CORTEX_RENDER_RUNTIME_DIR` to the installed runtime paths. This exercises the
+HTTP layouts, browser recovery, and the Slack paragraph renderer.
 
 To reproduce a daily-report request against a locally started candidate service:
 

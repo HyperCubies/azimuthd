@@ -194,15 +194,46 @@ def test_busy_and_blacklist_without_installer(monkeypatch, tmp_path):
 @pytest.mark.parametrize('platform', ['slack', 'qq'])
 @pytest.mark.parametrize('visibility', ['private', 'semi_public', 'public'])
 async def test_im_delivers_and_edits(platform, visibility, tmp_path, monkeypatch):
+    from cortex.preferences import profiles
+    from cortex_qq.bindings import build_session, build_subthread_session
+    from cortex_qq.configuration import parse_route
     from cortex_qq.ingress import QQIngress
     from cortex_slack.ingress import SlackIngress
 
     ctx = ctx_at(tmp_path, {'restart_command': ['true']})
     with closing(Store(ctx.db)) as store:
-        target = Target(platform, '123', '1.0' if platform == 'slack' else None)
-        s = Session('session', target, str(tmp_path),
-                    config={'owner_user_ids': ['101'], visibility: True})
-        store.put_session(s)
+        channel = '74023' if platform == 'qq' else '123'
+        if platform == 'qq' and visibility != 'public':
+            registry = tmp_path / 'preferences.json'
+            registry.write_text(json.dumps({
+                'schema_version': 1, 'revision': 1, 'team_id': 'T1', 'owner_user_id': 'U1',
+                'global': [], 'tags': {}, 'channels': {}, 'profiles': {},
+            }))
+            workspace = tmp_path / 'qq-workspace'
+            workspace.mkdir()
+            raw = {'db_path':str(tmp_path/'qq-state.sqlite3'), 'media_root':str(tmp_path/'media'),
+                   'authorized_senders':['101'], 'bot_qq_id':'102',
+                   'codex':{'executable':sys.executable}, 'bindings':{channel:{
+                       'group_id':channel,'workspace':str(workspace),'env_path':str(workspace/'.venv'),
+                       'access':visibility,'agent':'codex'}}}
+            raw['preference_learning'] = {
+                'registry_file': str(registry), 'namespace': 'T1',
+                'owner_user_id': 'U1', 'qq_owner_user_id': '101',
+            }
+            route = {'group_id': channel, 'workspace': str(workspace),
+                     'scope': 'private', 'agent': 'codex', 'configuration': raw, 'session_mode': 'persistent'}
+            root = {'db_path': str(ctx.db), 'state_dir': str(tmp_path)}
+            parsed = parse_route(route, root)
+            main = build_session(store, route, parsed, root)
+            s = build_subthread_session(store, route, parsed, root, '-123')
+            for bound in (main, s):
+                assert bound.config['owner_user_ids'] == ['101']
+                assert profiles.for_channel(store.session(bound.session_id).config, channel)
+        else:
+            target = Target(platform, channel, '1.0' if platform == 'slack' else None)
+            s = Session('session', target, str(tmp_path),
+                        config={'owner_user_ids': ['101'], visibility: True})
+            store.put_session(s)
         ingress = (SlackIngress(store, StoredBindings(store)) if platform == 'slack' else
                    QQIngress(store, StoredBindings(store)))
         ingress.update_config_path = str(ctx.path)
@@ -214,7 +245,7 @@ async def test_im_delivers_and_edits(platform, visibility, tmp_path, monkeypatch
                 result = await ingress.receive({'event': {'type': 'message', 'text': text, 'channel': '123',
                     'ts': f'2.{count}', 'thread_ts': '1.0', 'user': actor}})
             else:
-                result = await ingress.receive({'text': text, 'group_id': '123',
+                result = await ingress.receive({'text': text, 'group_id': channel,
                     'message_id': str(count), 'sender_id': actor}, session=s)
             row = store.db.execute('SELECT parts FROM deliveries WHERE request_key=?', ('control:' + result,)).fetchone()
             return json.loads(row[0])[0]['text']
@@ -227,6 +258,9 @@ async def test_im_delivers_and_edits(platform, visibility, tmp_path, monkeypatch
         assert 'Azimuthd' in status
         assert ('安装方式' in status) == (visibility == 'private')
         assert '只有 owner' in await message('!update on', '1000')
+        if platform == 'qq':
+            assert '只有 owner' in await message('!update on', 'U1')
+            assert not Context.load(ctx.path).policy.enabled
         assert '自动安装' in await message('！update on')
         assert '72 小时' in await message('!update every 3d')
         assert '周期' in await message('!update every 8d')
@@ -325,11 +359,11 @@ def test_doctor_warning_and_offline_are_informational(tmp_path, monkeypatch):
     ctx = ctx_at(tmp_path)
     monkeypatch.delenv('AZIMUTHD_NO_UPDATE_CHECK')
     def refresh(current, state, **_):
-        state.update(pypi_versions=['0.3.0'], last_check_at=42)
+        state.update(pypi_versions=['0.4.0'], last_check_at=42)
         return 'checked'
     monkeypatch.setattr(engine, 'refresh', refresh)
     status, detail = doctor_update(ctx.path)
-    assert status == 'warn' and '0.3.0' in detail
+    assert status == 'warn' and '0.4.0' in detail
     monkeypatch.setattr(engine, 'refresh', lambda c, s, **_: s.update(pypi_versions=[]) or 'offline')
     assert doctor_update(ctx.path) == ('pass', 'release check: offline')
 

@@ -12,6 +12,6 @@ if [ ! -f "$CORTEX_CONFIG" ]; then
   "$cli" init --data-dir "$CORTEX_DATA_DIR" >/dev/null
 fi
 if [ "$1" = serve ]; then
-  exec python -m cortex.adapters.local_api
+  exec azimuthctl serve
 fi
 exec "$@"

@@ -55,7 +55,7 @@ class CodexConfig(FrozenConfigModel):
 
 class AgySummaryConfig(FrozenConfigModel):
     credential_file: AbsolutePath
-    model: str = Field(default=DEFAULT_AGY_MODEL, pattern=r"^gemini-[a-zA-Z0-9.\-]+$")
+    model: str | None = Field(default=DEFAULT_AGY_MODEL, pattern=r"^gemini-[a-zA-Z0-9.\-]+$")
     proxy: str | None = None
     timeout_seconds: float = Field(default=30, gt=0)
     interval_seconds: float = Field(default=90, gt=0)

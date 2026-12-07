@@ -8,7 +8,8 @@
   [plugin registry](plugins.md), [model catalog ranking](cortex/model-order-catalog.md),
   [execution status and phase handoffs](cortex/codex-efficiency-w1.md),
   and the [subsystems reference](cortex/unified-subsystems.md).
-- [DSH terminal plugin](dsh-plugin.md) and [OneBot v11](qq-adapter.md).
+- [Official plugin examples](../examples/plugins/) and [writing plugins](writing-plugins.md).
+- [DSH terminal plugin](dsh-plugin.md) and [OneBot v11: private coordinator, az-like public group, and natural-language operations](qq-adapter.md).
 
 - [Audience calibration](audience-calibration.md): opt-in personal communication preferences.
 
@@ -16,3 +17,8 @@ Managed IM supports DSH, OpenAI Codex, AGY and Claude Code. See [custom endpoint
 
 - [Operational security and configurable resource limits](operational-security.md)
 - [Claude Code harness](claude-code-harness.md)
+
+In Slack or QQ, send **!help**. It reads the current instance without invoking
+a model. See [Quickstart](quickstart.md#discover-features-from-chat) for model
+selection and bringing your own workflow, and [audience calibration](audience-calibration.md)
+for optional communication preferences.

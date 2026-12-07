@@ -1,12 +1,14 @@
 """Unified declarative route table with fail-safe mtime_ns hot reload."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from copy import deepcopy
+from contextlib import contextmanager
 import json
 from pathlib import Path
 from typing import Any
 
 from .contracts import Session, Target, CortexError
+from .model_roles import DEFAULT_ROLES, normalize_spec, resolve_spec, resolve_effective_model
 
 
 def _empty_table() -> dict[str, Any]:
@@ -18,15 +20,37 @@ def _empty_table() -> dict[str, Any]:
     }
 
 
-VALID_SCHEMA_VERSIONS = {1, 2, 'v1', '2026-11-03-cortex-routes-v1'}
+VALID_SCHEMA_VERSIONS = {1, 2, 3, 'v1', 'v2', '2026-11-03-cortex-routes-v1'}
 
 
-def validate_routes_payload(raw: Any) -> dict[str, Any]:
+def validate_routes_payload(raw: Any, *, root=None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError('routes.json requires a JSON object')
     sv = raw.get('schema_version', 1)
-    if sv not in VALID_SCHEMA_VERSIONS:
+    if not isinstance(sv, (int, str)) or type(sv) is bool or sv not in VALID_SCHEMA_VERSIONS:
         raise ValueError(f'routes.json unsupported schema_version={sv!r}')
+    root = root or {}
+    raw = deepcopy(raw)
+    roles = raw.get('model_roles', DEFAULT_ROLES)
+    if not isinstance(roles, dict) or 'default' not in roles:
+        raise ValueError('model_roles must define default')
+    roles = {name: normalize_spec(spec) for name, spec in roles.items()}
+    for name in roles:
+        if not isinstance(name, str):
+            raise ValueError('model role names must be strings')
+        normalize_spec('role:' + name)
+        resolve_spec('role:' + name, roles)
+
+    def normalize_models(entry, harness='codex'):
+        if not isinstance(entry, dict):
+            raise ValueError('route/default must be an object')
+        if entry.get('model') is not None:
+            value = normalize_spec(entry['model'], legacy=sv != 3, harness=harness, effort=entry.get('effort'))
+            resolve_spec(value, roles)
+            entry['model'] = value
+        if sv == 3 and 'effort' in entry:
+            raise ValueError('effort belongs in the model object')
+
     from .platform_registry import activate
     declarations = raw.get('platforms', {})
     if not isinstance(declarations, dict):
@@ -59,6 +83,14 @@ def validate_routes_payload(raw: Any) -> dict[str, Any]:
     groups = qq.get('groups') or {}
     if not isinstance(channels, dict) or not isinstance(groups, dict):
         raise ValueError('routes.json slack.channels and qq.groups must be objects')
+    for platform in platforms.keys() | {'slack', 'qq'}:
+        if platform in defaults:
+            normalize_models(defaults[platform])
+    if isinstance(slack.get('default_workspace'), dict):
+        normalize_models(slack['default_workspace'])
+    for platform, declaration in platforms.items():
+        for entry in (declaration.get('routes') or {}).values():
+            normalize_models(entry)
     default_slack_home = (defaults.get('slack') or {}).get('codex_home') if isinstance(defaults.get('slack'), dict) else None
     norm_channels: dict[str, dict[str, Any]] = {}
     for cid, entry in channels.items():
@@ -66,6 +98,7 @@ def validate_routes_payload(raw: Any) -> dict[str, Any]:
             raise ValueError(f'slack channel {cid} missing workspace')
         _validate_generation(entry)
         ch = dict(entry)
+        normalize_models(ch)
         if not ch.get('codex_home') and default_slack_home:
             ch['codex_home'] = default_slack_home
         norm_channels[str(cid)] = ch
@@ -81,17 +114,21 @@ def validate_routes_payload(raw: Any) -> dict[str, Any]:
                 raise ValueError(f'qq archive group {gid} requires archive_expected_self_id')
             norm_groups[str(gid)] = {**entry, 'group_id': str(gid), 'enabled': False}
             continue
-        if entry.get('scope') not in {'private', 'public'}:
-            raise ValueError(f'qq group {gid} requires scope in private|public')
-        mode = entry.get('session_mode') or ('per_request' if entry['scope'] == 'public' else 'persistent')
-        if mode not in {'persistent', 'per_request'}:
-            raise ValueError(f'qq group {gid} requires session_mode in persistent|per_request')
+        adapter = activate('qq')
+        if not adapter or not adapter.normalize_route:
+            raise ValueError('QQ platform adapter unavailable')
+        entry = adapter.normalize_route(str(gid), entry, defaults, root, strict=sv == 3)
+        normalize_models(entry, entry.get('agent') or 'codex')
         _validate_generation(entry)
-        if entry.get('workspace_generation') and (entry['scope'] != 'private' or mode != 'persistent'):
+        if entry.get('workspace_generation') and (entry['scope'] != 'private' or entry['session_mode'] != 'persistent'):
             raise ValueError('QQ workspace_generation requires a private persistent route')
-        if not entry.get('workspace'):
-            raise ValueError(f'qq group {gid} missing workspace')
-        norm_groups[str(gid)] = {**entry, 'group_id': str(gid), 'session_mode': mode}
+        norm_groups[str(gid)] = entry
+    if sv == 3:
+        _check_public_roots(norm_groups, norm_channels, defaults, slack, root)
+        for gid, group in norm_groups.items():
+            if not group.get('archive_only'):
+                group['_model_spec'] = resolve_effective_model(
+                    {'qq': {'groups': norm_groups}, 'defaults': defaults, 'model_roles': roles}, 'qq', gid)[0]
     slack = {**slack, 'channels': norm_channels}
     qq = {**qq, 'groups': norm_groups}
     platforms.update(slack=slack, qq=qq)
@@ -99,10 +136,136 @@ def validate_routes_payload(raw: Any) -> dict[str, Any]:
         **raw,
         'platforms': platforms,
         'schema_version': sv,
+        'model_roles': roles,
         'defaults': defaults,
         'slack': slack,
         'qq': qq,
     }
+
+
+def _check_public_roots(groups, channels, defaults, slack, root):
+    def roots(entry):
+        return [Path(entry[key]).resolve() for key in ('workspace', 'codex_home', 'agy_home') if entry.get(key)]
+
+    reserved = [Path.home().joinpath(name).resolve() for name in ('.codex','.config','.ssh')]
+    reserved.extend(Path(name).resolve() for name in ('/etc','/proc','/sys','/dev','/boot','/usr','/root'))
+    reserved.extend(Path(path).resolve() for path in root.get('qq_private_roots', []))
+    for entry in (*channels.values(), slack.get('default_workspace') or {},
+                  defaults, defaults.get('slack') or {}, defaults.get('qq') or {},
+                  *(entry for entry in groups.values() if entry.get('access') != 'public')):
+        reserved.extend(roots(entry))
+    for gid, entry in groups.items():
+        if entry.get('access') != 'public':
+            continue
+        for path in roots(entry):
+            if path == Path('/') or any(path.is_relative_to(p) or p.is_relative_to(path) for p in reserved):
+                raise ValueError(f'QQ public group {gid} path overlaps another public or private root: {path}')
+            for key in ('data_dir', 'state_dir'):
+                if root.get(key) and Path(root[key]).resolve().is_relative_to(path):
+                    raise ValueError(f'QQ public group {gid} path covers the {key}')
+            reserved.append(path)
+
+
+def canonical_document(raw, *, root=None):
+    """Convert declaration shape without persisting inferred workspaces or aliases."""
+    normalized = validate_routes_payload(raw, root=root)
+    version = normalized['schema_version']
+    result = {k: deepcopy(v) for k, v in raw.items() if k not in ('slack', 'qq', 'platforms', 'defaults', 'model_roles')}
+    result.update(schema_version=3, model_roles=normalized['model_roles'], defaults=normalized['defaults'])
+    result['platforms'] = deepcopy(raw.get('platforms', {}))
+    for name in ('slack', 'qq'):
+        if name in raw:
+            result['platforms'].setdefault(name, deepcopy(raw[name]))
+        table_key = 'channels' if name == 'slack' else 'groups'
+        for ident, entry in result['platforms'].get(name, {}).get(table_key, {}).items():
+            norm = normalized[name][table_key][ident]
+            if norm.get('model') is not None:
+                entry['model'] = norm['model']
+            entry.pop('effort', None)
+            if name == 'qq' and not entry.get('archive_only'):
+                entry['access'] = norm['access']
+                entry.pop('scope', None)
+                entry.pop('configuration_source', None)
+                if entry.get('legacy_config_path') and not entry.get('configuration'):
+                    raise ValueError('import external QQ configuration with route migrate-legacy first')
+                entry.pop('legacy_config_path', None)
+                nested = ((entry.get('configuration') or {}).get('bindings') or {}).get(ident, {})
+                nested.pop('access', None)
+        default = result['platforms'].get(name, {}).get('default_workspace')
+        if isinstance(default, dict):
+            default.update(normalized[name]['default_workspace'])
+            default.pop('effort', None)
+    if version != 3:
+        for default in result['defaults'].values():
+            if isinstance(default, dict):
+                default.pop('effort', None)
+    return result
+
+
+@contextmanager
+def route_edit(path, root):
+    """Stage a validated edit under the same lock as every other writer.
+
+    Ordered IM controls can stage their durable receipt before committing the
+    file; presentation errors then leave both the old routes and receipt intact.
+    """
+    from .atomic_config import write_json
+    from .config_guard import check_file, config_lock, require_service_user
+
+    path = Path(path)
+    with config_lock(path):
+        if path.exists() or path.is_symlink():
+            check_file(path, require_service_user(path.parent))
+            before = json.loads(path.read_text(encoding='utf-8'))
+        else:
+            before = {}
+        after = before
+        def stage(update):
+            nonlocal after
+            candidate = update(deepcopy(after))
+            if not isinstance(candidate, dict) or candidate.get('schema_version') != 3:
+                raise ValueError('route edits must write schema_version 3')
+            checked = validate_routes_payload(candidate, root=root)
+            after = candidate
+            return checked
+        yield stage
+        if after != before:
+            write_json(path, after)
+
+
+def edit_routes(path, root, update):
+    result = None
+    def save(raw):
+        nonlocal result
+        result = update(raw)
+        return result
+    with route_edit(path, root) as stage:
+        stage(save)
+    return result
+
+
+def set_route_model(raw, platform, channel, spec, *, root=None, workspace=None):
+    if platform not in ('slack', 'qq'):
+        raise ValueError('expected slack:<channel> or qq:<group>')
+    document = canonical_document(raw, root=root)
+    section = document['platforms'].setdefault(platform, {})
+    entries = section.setdefault('channels' if platform == 'slack' else 'groups', {})
+    if channel not in entries:
+        if platform != 'slack':
+            raise ValueError('unknown QQ group; use qq add-group first')
+        inherited = workspace or section.get('default_workspace') or document['defaults'].get('slack') or {}
+        profile = {k: inherited[k] for k in ('workspace', 'codex_home', 'name') if inherited.get(k)}
+        if not profile.get('workspace'):
+            raise ValueError('unknown Slack channel and no workspace declared')
+        entries[channel] = profile
+    entry = entries[channel]
+    if entry.get('archive_only'):
+        raise ValueError('archive-only QQ group cannot run a model')
+    if spec is None:
+        entry.pop('model', None)
+    else:
+        entry['model'] = normalize_spec(spec)
+    return document
 
 
 def generation_key(key: str, route: dict | None) -> str:
@@ -126,9 +289,12 @@ class RouteTable:
     validated table stays active and an incident is recorded if a Store is bound.
     """
 
-    def __init__(self, path: str | Path, *, store=None):
+    def __init__(self, path: str | Path, *, store=None, root=None):
         self.path = Path(path)
         self.store = store
+        self.root = root or {}
+        if store is not None:
+            store.event_route_table = self
         self._mtime_ns: int | None = None
         self._data: dict[str, Any] = _empty_table()
         self.last_error: str | None = None
@@ -144,7 +310,7 @@ class RouteTable:
         if not force and self._mtime_ns == stat.st_mtime_ns:
             return False
         try:
-            parsed = validate_routes_payload(json.loads(self.path.read_text(encoding='utf-8')))
+            parsed = validate_routes_payload(json.loads(self.path.read_text(encoding='utf-8')), root=self.root)
         except Exception as exc:
             self.last_error = str(exc)
             if self.store is not None:
@@ -183,6 +349,18 @@ class RouteTable:
             return self.qq_group(channel)
         entry = self.data.get('platforms', {}).get(platform, {}).get('routes', {}).get(str(channel))
         return dict(entry) if entry and entry.get('enabled', True) else None
+
+    def model(self, platform, channel, **options):
+        return resolve_effective_model(self.data, platform, channel, **options)
+
+    def set_model(self, platform, channel, spec, *, workspace=None, stage=None):
+        def update(raw):
+            return set_route_model(raw, platform, channel, spec, root=self.root, workspace=workspace)
+        if stage is not None:
+            return resolve_effective_model(stage(update), platform, channel)
+        edit_routes(self.path, self.root, update)
+        self.reload(force=True)
+        return self.model(platform, channel)
 
     def session_policy(self, platform, channel):
         """Resolved context and presentation settings; explicit false/[] are meaningful."""

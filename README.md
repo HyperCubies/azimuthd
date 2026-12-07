@@ -6,6 +6,8 @@
 
 [What’s new in v0.2.0](docs/release-notes-v0.2.0.md)
 
+[Official plugin examples](examples/plugins/) · [Writing plugins](docs/writing-plugins.md)
+
 Azimuthd is a self-hosted control plane for coding agents across **Slack**,
 **QQ (OneBot v11 / NapCat)**, and a **local CLI**. It routes work to
 **DeepSeek Harness (DSH)**, **OpenAI Codex**, **AGY**, or **Claude Code**, with a durable SQLite

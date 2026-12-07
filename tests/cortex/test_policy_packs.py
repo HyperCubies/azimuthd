@@ -52,6 +52,23 @@ def test_invalid(value):
         resolve_policy_packs({"policy_packs": value})
 
 
+@pytest.mark.parametrize(("locale", "opening", "ending"), [
+    ("en", "Evaluate safeguards, cutoffs and savings by end-to-end expected cost to real completion",
+     "over destructive auto-cleanup triggered by transient control-plane faults or recoverable local errors."),
+    ("zh", "评估防损、截断与节省措施须按“直至真实交付完成”的端到端总期望核算",
+     "不以破坏性自动清理一刀切毁态。"),
+])
+def test_constraint_hierarchy_end_to_end_cost_is_in_rendered_plan(tmp_path, locale, opening, ending):
+    session = Session("sample", Target("slack", "C1"), str(tmp_path), config={
+        "policy_packs": ["constraint-hierarchy"], "policy_pack_locale": locale,
+    })
+    plan = build_plan_sync(session, generation="worktree")
+    pack_text = plan.get("policy_packs").text
+    assert pack_text in plan.render_context()
+    [paragraph] = [line for line in pack_text.splitlines() if line.startswith(opening)]
+    assert paragraph.endswith(ending)
+
+
 def test_inherited_selection_and_audience_boundaries(tmp_path):
     assert inherited_selection([{"scope": "channel", "blocks": [{"id": "policy-pack-selection", "text": "zh: execution-closure"}]}]) == ("en", [])
     assert inherited_selection([{"scope": "global", "blocks": [{"id": "policy-pack-selection", "text": "zh: execution-closure delivery-readability"}]}]) == (

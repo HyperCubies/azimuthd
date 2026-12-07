@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import time
 from cortex.contracts import CortexError,Session,Target
-from cortex.model_selection import apply_choice,default_choice
+from cortex.model_selection import refresh_model
 from cortex.native_bindings import assemble_session
 from cortex_harness.availability import default_agy_model, reconcile_fallback_harnesses
 from .bootstrap import prepare
@@ -14,6 +14,8 @@ from .bootstrap import prepare
 class SlackBindings:
     def __init__(self,core,config_path,*,routes=None,root=None):
         self.core,self.path,self.routes,self.root=core,Path(config_path),routes,root or {}
+        if routes is not None:
+            self.core.event_route_table = routes
         prepare(self.path)
         self.source=self.path.parent/'state.sqlite3'
 
@@ -45,6 +47,8 @@ class SlackBindings:
     def template(self,target):
         """Channel configuration, not a persisted or native conversation."""
         template=self.resolve(target,_persist=False)
+        if template is None:
+            return None
         return replace(template,config={**template.config,'channel_template':True})
 
     def spawn_session(self,base,target,model=None):
@@ -97,7 +101,7 @@ class SlackBindings:
             agy_route['model'] = default_agy_model(runtime, self.root, cfg)
             harnesses_cfg['agy'] = agy_route
             cfg['harnesses'] = harnesses_cfg
-        changed=replace(session,config=cfg)
+        changed=refresh_model(self.core, replace(session,config=cfg))
         mode=self.core.db.execute('SELECT default_mode FROM sessions WHERE session_id=?',(session.session_id,)).fetchone()[0]
         self.core.put_session(changed,default_mode=mode);return changed
 
@@ -109,16 +113,34 @@ class SlackBindings:
 
     def _has(self,table):return bool(self._read("SELECT name FROM sqlite_master WHERE name=?",(table,)))
 
+    def route_policy(self, channel, cfg=None, *, register=False):
+        """Read v3 route options before constructing the first native binding."""
+        from .ops.session_policies import DEFAULT_POLICY, policy_for_channel
+        from .ops.reply_modes import effective_mode
+        cfg = cfg or self.config()
+        if self.routes is not None and self.routes.data['schema_version'] == 3:
+            defaults = self.routes.defaults.get('slack') or {}
+            route = self.routes.slack_channel(channel, enabled_only=False) or {}
+            values = {**defaults, **route}
+            return ({**DEFAULT_POLICY, 'scope': values.get('session_scope', 'thread'),
+                     **{k:values[k] for k in ('rotation','timezone') if k in values}},
+                    values.get('reply_mode', 'all'), route.get('enabled', True))
+        return (policy_for_channel(channel, cfg.get('session_policies_file', self.path.parent/'session-policies.json'),
+                                   register=register),
+                effective_mode(channel, cfg.get('reply_modes_file', self.path.parent/'reply-modes-v2.json')), True)
+
     def resolve(self,target,*,_persist=True,_model=None):
         if target.platform!='slack':return None
         cfg=self.config()
-        from cortex_slack.ops.session_policies import policy_for_channel,session_key
-        policy=policy_for_channel(target.channel,cfg.get('session_policies_file',self.path.parent/'session-policies.json'))
-        # New conversations belong to a native Slack thread. Keep old IDs on
-        # lookup, but never derive a new thread from a channel's native history.
+        from cortex_slack.ops.session_policies import session_key
+        route=self.routes.slack_channel(target.channel) if self.routes else None
+        defaults=(self.routes.defaults.get('slack') or {}) if self.routes else {}
+        unified=self.routes is not None and self.routes.data['schema_version'] == 3
+        policy, _, enabled = self.route_policy(target.channel, cfg)
+        if not enabled:
+            return None
         if target.thread:policy={**policy,'scope':'thread'}
         conv=session_key(cfg['team_id'],target.channel,target.thread,policy,time.time()) if _persist else cfg['team_id']+':'+target.channel+':defaults'
-        route=self.routes.slack_channel(target.channel) if self.routes else None
         workspace_generation=(route or {}).get('workspace_generation')
         from cortex.routes import generation_key
         conv=generation_key(conv,route)
@@ -163,21 +185,27 @@ class SlackBindings:
                     (root['session_id'],'slack:'+target.channel+':'+target.thread,target.thread)).fetchone()
                 if previous:return self.refresh(self.core.session(root['session_id']))
         from cortex_slack.ops.workspace_routes import resolve_workspace
-        workspace=route or resolve_workspace(cfg,target.channel)
+        if unified and not route and not defaults.get('workspace'):
+            return None
+        workspace=(route or defaults) if unified else (route or resolve_workspace(cfg,target.channel))
         if _persist and not workspace_generation and self._has('session_runtimes'):
             recorded=self._read('SELECT workspace,codex_home FROM session_runtimes WHERE conversation=?',(conv,))
             if recorded:workspace=recorded[0]
-        runtime={**cfg,**workspace,'session_key':conv}
-        from cortex_slack.models.harness_selection import apply_channel_model,selection
-        runtime=apply_channel_model(runtime);chosen=selection(runtime,conv)
+        runtime={**cfg,**defaults,**workspace,'session_key':conv}
+        runtime.setdefault('codex_home', str(Path.home()/'.codex'))
+        from cortex.model_roles import as_choice
+        if self.routes and (unified or self.routes.model('slack',target.channel)[1] != 'model_roles:default'):
+            chosen=as_choice(*self.routes.model('slack',target.channel))
+        else:
+            chosen={'backend':'codex','model':cfg.get('model') or 'default','effort':cfg.get('effort'),'source':'compatibility'}
         backend=chosen['backend'];native=None
         if _persist and not workspace_generation and backend=='codex' and self._has('sessions'):
             rows=self._read('SELECT thread_id FROM sessions WHERE conversation=?',(conv,));native=rows[0]['thread_id'] if rows else None
         elif _persist and not workspace_generation and self._has('harness_sessions'):
             rows=self._read('SELECT native_id FROM harness_sessions WHERE conversation=? AND harness=?',(conv,backend));native=rows[0]['native_id'] if rows else None
         from cortex_slack.base_instructions import configured_base
-        options={k:runtime[k] for k in ('model','effort','codex_home','codex_executable','team_id','owner_user_id','owner_user_ids','profile_preferences_file','voice_model','voice_timeout','file_fetching','model_capacity_recovery','transient_retry') if runtime.get(k) is not None}
-        for key in ('profile_preferences_file', 'team_id', 'owner_user_id', 'owner_user_ids', 'custom_providers', 'mcp_image_max_bytes', 'service_ingress_url', 'service_ingress_available', 'voice', 'data_dir', 'state_dir', 'voice_local_model',
+        options={k:runtime[k] for k in ('codex_home','codex_executable','team_id','owner_user_id','owner_user_ids','profile_preferences_file','voice_model','voice_timeout','file_fetching','model_capacity_recovery','transient_retry') if runtime.get(k) is not None}
+        for key in ('profile_preferences_file', 'team_id', 'owner_user_id', 'owner_user_ids', 'custom_providers', 'mcp_image_max_bytes', 'service_ingress_url', 'service_ingress_available', 'voice', 'data_dir', 'state_dir', 'voice_local_model', 'dreaming_config',
                     'voice_model', 'voice_timeout', 'deepseek_api_key_file', 'dsh_api_key_file'):
             if key in self.root:
                 options.setdefault(key, self.root[key])
@@ -195,7 +223,7 @@ class SlackBindings:
             artifact_dir=str(Path(self.root.get('state_dir',Path(self.core.path).parent))/'artifacts'/('slack-'+target.channel)),
             renderer_url=self.root.get('renderer_url') or runtime.get('renderer_url'),turn_timeout=runtime.get('turn_timeout_seconds',1800),
             preferred_harness=backend,
-            harnesses={'codex':{k:runtime[k] for k in ('model','effort') if runtime.get(k) is not None},'agy':{'model':default_agy_model(runtime,self.root)}})
+            harnesses={})
         reconcile_fallback_harnesses(
             options,
             harness=backend,
@@ -203,16 +231,14 @@ class SlackBindings:
             model=chosen.get('model'),
             explicit_disable=((route or {}).get('fallback_harnesses') == [] or runtime.get('fallback_harnesses') == []),
         )
-        from .models.thread_model_policy import legacy_choice
-        options['channel_choice']=legacy_choice(str(self.source),cfg['team_id'],target.channel)
         canonical=Target('slack',target.channel,target.thread if policy['scope']=='thread' or conv.split(':')[2] not in {'main'} else None)
         session=assemble_session('slack:'+conv,canonical,runtime['workspace'],backend,native,options,state_dir=self.root.get('state_dir'))
-        from cortex.model_selection import baseline
-        session=replace(session,config={**session.config,'inherited_model_choice':baseline(session)})
-        session=apply_choice(session,default_choice(self.core,session,target))
-        if chosen.get('model'):session=apply_choice(session,chosen)
-        if _model is not None:session=apply_choice(session,_model,bind=True)
-        if _persist:self.core.put_session(session,default_mode=options.get('input_mode','steer'))
+        from cortex.model_selection import apply_choice, bind_choice
+        chosen = _model or chosen
+        session=apply_choice(bind_choice(session, chosen, pinned=_model is not None), chosen)
+        if _persist:
+            self.core.put_session(session,default_mode=options.get('input_mode','steer'))
+            return self.core.session(session.session_id)
         return session
 
     def catalog(self,query=''):
@@ -239,10 +265,7 @@ def create_bindings(core,routes,cfg,root):
 def spawn_session(store,base,target,model=None):
     """Bind a real Slack thread to a logical Core session, preserving old IDs."""
     from cortex.sessions import derive_session
-    from .models.thread_model_policy import legacy_choice
     team=base.config.get('team_id') or str(base.config.get('legacy_session','')).split(':')[0]
-    if 'channel_choice' not in base.config:
-        base=replace(base,config={**base.config,'channel_choice':legacy_choice(base.config.get('legacy_source'),team,target.channel)})
     identity=team+':'+target.channel+':'+str(target.thread)
     existing=[store.session(row[0]) for row in store.db.execute('SELECT session_id FROM sessions')
         if store.session(row[0]).target==target and store.session(row[0]).config.get('channel_session_key',store.session(row[0]).config.get('legacy_session'))==identity]

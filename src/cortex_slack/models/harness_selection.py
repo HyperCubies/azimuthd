@@ -47,51 +47,6 @@ def agy_model_catalog(executable=DEFAULT_AGY_EXECUTABLE):
     return catalog
 
 
-def apply_channel_model(cfg):
-    """Apply an exact per-channel model override without changing routing identity."""
-    models = cfg.get('channel_models')
-    if models is None:
-        return cfg
-    if not isinstance(models, dict):
-        raise ValueError('invalid channel model map')
-    for channel, model in models.items():
-        if (not isinstance(channel, str) or CHANNEL_ID.fullmatch(channel) is None or
-                not isinstance(model, str) or MODEL_NAME.fullmatch(model) is None):
-            raise ValueError('invalid channel model entry')
-    conversation = cfg.get('session_key')
-    parts = conversation.split(':') if isinstance(conversation, str) else []
-    if len(parts) < 3 or parts[0] != cfg.get('team_id'):
-        raise ValueError('invalid channel model conversation')
-    model = models.get(parts[1])
-    return {**cfg, 'model': model} if model is not None else cfg
-
-
-def selection(cfg, conversation):
-    path = Path(cfg['workspace']) / '.slack-harness.json'
-    if not path.exists():
-        return {'backend': 'codex'}
-    value = json.loads(path.read_text())
-    if (not isinstance(value, dict) or value.get('version') != 1 or
-            set(value) - {'version', 'channels', 'conversations'}):
-        raise ValueError('invalid harness selection')
-    parts = conversation.split(':')
-    if len(parts) < 3 or parts[0] != cfg['team_id']:
-        raise ValueError('invalid harness conversation')
-    channels, conversations = value.get('channels', {}), value.get('conversations', {})
-    if not isinstance(channels, dict) or not isinstance(conversations, dict):
-        raise ValueError('invalid harness routes')
-    chosen = conversations.get(conversation, channels.get(parts[1], {'backend': 'codex'}))
-    if (not isinstance(chosen, dict) or chosen.get('backend') not in SUPPORTED_HARNESSES or
-            set(chosen) - {'backend', 'executable', 'model', 'effort'}):
-        raise ValueError('invalid harness route')
-    for key in ('executable', 'model', 'effort'):
-        if key in chosen and (not isinstance(chosen[key], str) or not chosen[key]):
-            raise ValueError('invalid harness option')
-    if 'executable' in chosen and not Path(chosen['executable']).is_absolute():
-        raise ValueError('harness executable must be absolute')
-    return dict(chosen)
-
-
 class ThreadOptionError(ValueError):
     """A user command needs correction, not a service failure/retry."""
 
@@ -100,10 +55,6 @@ def thread_input(text):
     """Read leading model/harness options; leave task text out of shell parsing."""
     if re.match(r'^--(?:\s|$)', text):
         return text[2:].lstrip(), None
-    if __package__:
-        from cortex.model_selection import MODEL_ALIASES
-    else:
-        from cortex.model_selection import MODEL_ALIASES
     rest = text
     model = None
     harness = None
@@ -116,7 +67,7 @@ def thread_input(text):
             requested = match[1]
             if not CLAUDE_MODEL_NAME.fullmatch(requested):
                 raise ThreadOptionError('模型名称无效；请填写 3.8f、4 或完整模型 ID。')
-            model = MODEL_ALIASES.get(requested.lower(), requested)
+            model = requested
             rest = rest[match.end():]
             continue
         if rest in ('--model', '-m') or rest.startswith(('--model=', '-m=')):
@@ -135,37 +86,5 @@ def thread_input(text):
     if harness and model:
         return rest, f'{harness}/{model}'
     return rest, (harness or model)
-
-
-def bind_thread_model(cfg, conversation, model):
-    """Persist one new thread's selection using the existing guarded config."""
-    from cortex.atomic_config import write_json
-    from cortex.config_guard import config_lock
-    path = Path(cfg['workspace']) / '.slack-harness.json'
-    known_agy = frozenset()
-    if not model.lower().startswith('gemini-'):
-        try:
-            initial = selection(cfg, conversation)
-        except Exception:
-            initial = {'backend': 'codex'}
-        if initial.get('backend') != 'agy':
-            known_agy = agy_model_catalog(cfg.get('agy_executable', DEFAULT_AGY_EXECUTABLE))
-    with config_lock(path):
-        chosen = selection(cfg, conversation)
-        if chosen['backend'] != 'agy':
-            if not (model.lower().startswith('gemini-') or model in known_agy):
-                raise ThreadOptionError(
-                    '跨后端选模请填写有效的 AGY 模型（如 Gemini 简写 3.8f、4，或 !m list / agy models 中的完整 ID）。'
-                )
-            # Explicit AGY model selection affects only this new conversation.
-            # A Codex executable/effort must not leak into the AGY launch.
-            chosen = {'backend': 'agy'}
-        data = json.loads(path.read_text()) if path.exists() else {'version': 1}
-        route = {**chosen, 'model': model}
-        conversations = data.setdefault('conversations', {})
-        if conversations.get(conversation) != route:
-            conversations[conversation] = route
-            write_json(path, data)
-    return route
 
 

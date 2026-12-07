@@ -1,6 +1,7 @@
 """Bounded OneBot media materialization; never fetch caller-supplied origins."""
 import asyncio
 import importlib.util
+import io
 import ipaddress
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import socket
 import stat
 import sys
 from tempfile import TemporaryDirectory
+import wave
 
 import httpx
 
@@ -154,24 +156,41 @@ def image_type(data):
     raise GatewayError(415, "image_format_unsupported")
 
 
+def is_silk_v3(data):
+    return data.startswith((b"#!SILK_V3", b"\x02#!SILK_V3"))
+
+
+def silk_has_complete_packets(data):
+    # The native decoder can write concealment samples even for a header-only
+    # stream. Check packet boundaries before treating its output as speech.
+    pos = 10 if data.startswith(b"\x02") else 9
+    has_payload = False
+    while pos + 2 <= len(data):
+        size = int.from_bytes(data[pos:pos + 2], "little")
+        pos += 2
+        if size == 0xffff:
+            break
+        pos += size
+        has_payload |= size > 0
+    return has_payload and pos == len(data)
+
+
 async def voice_wav(data, limit, timeout, directory):
     if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
         return data
-    if not data.lstrip(b"\x02").startswith(b"#!SILK_V3"):
+    if not is_silk_v3(data):
         raise GatewayError(415, "voice_format_unsupported")
     if importlib.util.find_spec("pilk") is None:
         raise GatewayError(415, "silk_decoder_unavailable")
+    if not silk_has_complete_packets(data):
+        raise GatewayError(422, "silk_decode_failed")
     # Isolate the optional native decoder behind a wall-clock and output file
     # limit. The standard library wraps its raw mono PCM as WAV without ffmpeg.
     code = """
-import resource, sys, wave
+import resource, sys
 resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[1]),) * 2)
 import pilk
 pilk.decode('input.silk', 'output.pcm', pcm_rate=24000)
-with wave.open('output.wav', 'wb') as wav, open('output.pcm', 'rb') as pcm:
-    wav.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
-    while chunk := pcm.read(65536):
-        wav.writeframesraw(chunk)
 """
     with TemporaryDirectory(prefix="decode-", dir=directory) as tmp:
         Path(tmp, "input.silk").write_bytes(data)
@@ -191,6 +210,14 @@ with wave.open('output.wav', 'wb') as wav, open('output.pcm', 'rb') as pcm:
                 except ProcessLookupError:
                     pass
                 await process.wait()
-        if rc or not Path(tmp, "output.wav").is_file():
+        pcm = Path(tmp, "output.pcm")
+        if rc or not pcm.is_file() or not pcm.stat().st_size or pcm.stat().st_size % 2:
             raise GatewayError(422, "silk_decode_failed")
-        return read_local(str(Path(tmp, "output.wav")), (Path(tmp),), limit)
+        if pcm.stat().st_size + 44 > limit:
+            raise GatewayError(413, "media_too_large")
+        output = io.BytesIO()
+        with wave.open(output, "wb") as wav, pcm.open("rb") as stream:
+            wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            while chunk := stream.read(65536):
+                wav.writeframesraw(chunk)
+        return output.getvalue()

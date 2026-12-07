@@ -783,9 +783,15 @@ def inspect_systemd_wakeup_sync(spec: dict[str, Any], rt_state: dict[str, Any], 
         }
 
     # Unit is actively running: track progress & check stall / max_runtime
-    # For a managed attempt, byte churn and CPU activity don't prove useful progress.
-    local_fp = _local_progress_fingerprint(None, None) if attempt else _local_progress_fingerprint(
-        spec.get('log_path'), spec.get('run_dir'))
+    is_local_active = active_state in {'active', 'activating', 'reloading'}
+    reattached = (rt.get('reattached') or {}) if not is_local_active else {}
+    managed_fp = reattached.get('progress')
+    if managed_fp is None:
+        managed_fp = attempt.get('progress')
+    heartbeat_path = spec.get('heartbeat_path')
+    structured = managed_fp is not None or bool(heartbeat_path)
+    local_fp = _local_progress_fingerprint(None, None) if structured else _local_progress_fingerprint(
+        spec.get('log_path'), spec.get('run_dir') or attempt.get('local_out_dir'))
 
     prev_fp = rt.get('progress_fingerprint')
     prev_local = prev_fp[:5] if isinstance(prev_fp, list) and len(prev_fp) >= 5 else None
@@ -795,17 +801,19 @@ def inspect_systemd_wakeup_sync(spec: dict[str, Any], rt_state: dict[str, Any], 
     last_progress_at = float(rt.get('last_progress_at') or now)
     probe_interval = min(DEFAULT_REMOTE_PROBE_MIN_INTERVAL, max(2.0, stall_seconds / 2.0)) if stall_seconds > 0 else DEFAULT_REMOTE_PROBE_MIN_INTERVAL
 
+    log_bytes = ((reattached if reattached else attempt).get('activity') or {}).get('log_bytes')
+    remote_probe = not structured and log_bytes is None
     leased_info: dict[str, Any] | None = None
-    if not attempt and stall_seconds > 0 and prev_local == local_fp and (now - float(rt.get('last_remote_probe_at') or 0.0)) >= probe_interval:
+    if remote_probe and stall_seconds > 0 and prev_local == local_fp and (now - float(rt.get('last_remote_probe_at') or 0.0)) >= probe_interval:
         leased_info = _remote_unit_progress(sys_state, spec.get('colab_leases_dir'))
         rt['last_remote_probe_at'] = now
         if leased_info is not None and leased_info.get('exists'):
             remote_fp = [int(leased_info.get('size') or 0), str(leased_info.get('last_modified') or '')]
 
-    managed_fp = (rt.get('reattached') or {}).get('progress') if active_state not in {
-        'active', 'activating', 'reloading'} else attempt.get('progress')
-    heartbeat = _file_sample(spec.get('heartbeat_path'))
-    extra = [heartbeat, managed_fp] if spec.get('heartbeat_path') or attempt else []
+    heartbeat = _file_sample(heartbeat_path)
+    extra = [heartbeat, managed_fp] if structured else [log_bytes] if log_bytes is not None else []
+    if structured or log_bytes is not None:
+        remote_fp = [-1, '']
     combined_fp = [*local_fp, *remote_fp, *extra]
     if prev_fp is None or combined_fp != prev_fp:
         rt['progress_fingerprint'] = combined_fp
@@ -828,7 +836,8 @@ def inspect_systemd_wakeup_sync(spec: dict[str, Any], rt_state: dict[str, Any], 
         alerts.append({'kind': attempt_state or 'observer_lost'})
     stalled_for = now - last_progress_at
     if managed_uncertainty_since is None and stall_seconds > 0 and stalled_for >= stall_seconds and not rt.get('stall_alerted_for_fingerprint'):
-        remote_tail_info = None if attempt else _remote_unit_progress(sys_state, spec.get('colab_leases_dir'), fetch_tail=True)
+        remote_tail_info = (_remote_unit_progress(sys_state, spec.get('colab_leases_dir'), fetch_tail=True)
+                            if remote_probe else None)
         # Re-verify remote size didn't advance right before alerting!
         if remote_tail_info and remote_tail_info.get('exists'):
             fresh_remote_fp = [int(remote_tail_info.get('size') or 0), str(remote_tail_info.get('last_modified') or '')]

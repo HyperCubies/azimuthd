@@ -24,6 +24,7 @@ import httpx
 from cortex import paths
 from cortex.contracts import CortexError, signed_message_id
 from . import repost_context
+from . import repost_retrieval as retrieval
 
 
 def _first_group_id(value) -> str:
@@ -52,7 +53,6 @@ GIFS = (
     'references/az_cat_5.gif',
     'collection/images/8074baa844275ec1be53dc89352cf4f4a1d8243b1d3ddba2d4e00d30a7cde410.gif',
 )
-MODEL = 'gemini-4-hydrogen-high'
 LOG = logging.getLogger(__name__)
 QQ_IMAGE_HOSTS = {'multimedia.nt.qq.com.cn', 'gchat.qpic.cn', 'c2cpicdw.qpic.cn'}
 FILE_MD5 = re.compile(r'([a-fA-F0-9]{32})\.[a-zA-Z0-9]+')
@@ -95,36 +95,41 @@ class Fingerprints:
             gray[max(1, h//k):h-max(1, h//k), max(1, w//k):w-max(1, w//k)]
             for k in (16, 8) if min(h, w) >= 24
         ]
-        # Use ordered text shingles, rather than raw OCR or character overlap.
+        # Preserve the legacy shingle identity as well as normalized OCR evidence.
         lines, _ = self.ocr(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
         shingles = set()
         for _, line, _ in lines or ():
             t = ''.join(c for c in unicodedata.normalize('NFKC', line).lower() if c.isalnum())
             shingles.update(hashlib.blake2s(t[i:i+3].encode(), digest_size=6).hexdigest()
                             for i in range(len(t)-2))
-        return {'hashes': [hashes(c) for c in crops], 'ocr': sorted(shingles)}
+        return {'hashes': [hashes(c) for c in crops], 'ocr': sorted(shingles),
+                'ocr_text': retrieval.clean_lines(line for _, line, _ in lines or ())}
 
 
 def distance(a, b):
+    return fingerprint_distance(a['hashes'], b['hashes'], set(a['ocr']), set(b['ocr']))
+
+
+def fingerprint_distance(left, right, x, y):
     best = 100
-    for i, (p, d) in enumerate(a['hashes']):
-        for j, (q, e) in enumerate(b['hashes']):
+    for i, (p, d) in enumerate(left):
+        for j, (q, e) in enumerate(right):
             pd, dd = (p ^ q).bit_count(), (d ^ e).bit_count()
             if pd <= 10 and dd <= 12:
                 best = min(best, pd + dd + 2 * (bool(i) + bool(j)))
             # Both perceptual hashes invert with a negative/dark-mode image.
             if pd >= 54 and dd >= 54:
                 best = min(best, 63-pd + 64-dd + 4)
-    x, y = set(a['ocr']), set(b['ocr'])
-    union = x | y
     common = len(x & y)
-    if common >= 12 and common / len(union) >= .72:
-        best = min(best, 4 + int(12 * (1 - common / len(union))))
+    if common >= 12:
+        similarity = common / (len(x) + len(y) - common)
+        if similarity >= .72:
+            best = min(best, 4 + int(12 * (1 - similarity)))
     return best if best <= 22 else None
 
 
 @dataclass
-class Picture:
+class Picture(retrieval.Features):
     mid: str
     slot: int
     sender: str
@@ -133,6 +138,7 @@ class Picture:
     md5: str = ''
     qq_md5: str = ''
     fp: dict | None = None
+    ocr_text: str | None = None
 
     def same_bytes(self, other):
         return bool((self.sha and self.sha == other.sha)
@@ -141,8 +147,12 @@ class Picture:
 
 
 class Index:
+    SELECT = """SELECT items.mid,items.slot,sender,ts,items.sha,md5,qq_md5,fp,ocr.text
+                FROM items LEFT JOIN image_ocr AS ocr
+                ON (ocr.mid,ocr.slot,ocr.sha)=(items.mid,items.slot,items.sha) """
+
     def __init__(self, path):
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, uri=True)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS items (
@@ -151,6 +161,14 @@ class Index:
             );
             CREATE INDEX IF NOT EXISTS items_ts ON items(ts);
             CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, value INTEGER);
+            CREATE TABLE IF NOT EXISTS image_ocr (
+              mid TEXT NOT NULL, slot INTEGER NOT NULL, sha TEXT NOT NULL,
+              text TEXT NOT NULL, PRIMARY KEY(mid,slot)
+            );
+            CREATE TRIGGER IF NOT EXISTS prune_image_ocr AFTER DELETE ON items
+            BEGIN
+              DELETE FROM image_ocr WHERE mid=OLD.mid AND slot=OLD.slot;
+            END;
         """)
 
     def get(self, key, default=0):
@@ -161,16 +179,27 @@ class Index:
         self.db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, value))
 
     def older(self, image):
-        return [Picture(*r[:-1], json.loads(r[-1]) if r[-1] else None)
-                for r in self.db.execute(
-                    'SELECT mid,slot,sender,ts,sha,md5,qq_md5,fp FROM items '
-                    'WHERE ts>=? AND ts<=? AND mid!=? ORDER BY ts, rowid',
-                    (image.ts-WINDOW, image.ts, image.mid))]
+        return self.pictures('WHERE ts>=? AND ts<=? AND items.mid!=? ORDER BY ts, items.rowid',
+                             (image.ts-WINDOW, image.ts, image.mid))
+
+    def pictures(self, where='', parameters=()):
+        return [Picture(*r[:7], json.loads(r[7]) if r[7] else None, r[8])
+                for r in self.db.execute(self.SELECT + where, parameters)]
+
+    def add_text(self, mid, slot, sha, text):
+        # Empty text is a completed OCR run, not a perpetual backfill target.
+        self.db.execute(
+            '''INSERT OR REPLACE INTO image_ocr
+               SELECT mid,slot,sha,? FROM items WHERE mid=? AND slot=? AND sha=?''',
+            (text, mid, slot, sha),
+        )
 
     def add(self, image):
         self.db.execute('INSERT OR REPLACE INTO items VALUES (?,?,?,?,?,?,?,?)', (
             image.mid, image.slot, image.sender, image.ts, image.sha, image.md5, image.qq_md5,
             json.dumps(image.fp, separators=(',', ':')) if image.fp else None))
+        if image.ocr_text is not None:
+            self.add_text(image.mid, image.slot, image.sha, image.ocr_text)
 
 
 def shortlist(image, history):
@@ -183,7 +212,7 @@ def shortlist(image, history):
         return 'exact', direct
     if not image.fp:
         return 'none', []
-    related = [(d, p) for p in history if p.fp and (d := distance(image.fp, p.fp)) is not None
+    related = [(d, p) for p in history if p.fp and (d := picture_distance(image, p)) is not None
                and (p.sender != image.sender or p.ts > image.ts-QUIET)]
     if not related:
         return 'none', []
@@ -194,6 +223,80 @@ def shortlist(image, history):
     if any(p.ts > image.ts-QUIET for p in family):
         return 'fuzzy_recent', [lead]
     return 'fuzzy', [lead, *(p for p in eligible if p != lead and p.same_bytes(lead))]
+
+
+def picture_distance(image, old):
+    return fingerprint_distance(image.fp['hashes'], old.fp['hashes'], image.shingles, old.shingles)
+
+
+@dataclass
+class Candidate:
+    picture: Picture
+    recent: bool
+    channels: dict
+
+
+def recall(image, history):
+    """All eligible local hits and a byte-verified short-repeat flag."""
+    history = [p for p in history if image.ts-WINDOW <= p.ts <= image.ts and p.mid != image.mid]
+    if any(p.same_bytes(image) and p.ts > image.ts-QUIET for p in history):
+        return True, []
+    by_id = {
+        (p.mid, p.slot): channels for p, channels in retrieval.content_matches(image, history)
+    } if image.fp else {}
+    candidates = []
+    for p in history:
+        recent = p.ts > image.ts-QUIET
+        if not recent and p.sender == image.sender:
+            continue
+        channels = by_id.get((p.mid,p.slot), {})
+        if p.same_bytes(image):
+            channels['exact'] = True
+        elif image.fp and p.fp and (d := picture_distance(image,p)) is not None:
+            channels['legacy_fuzzy'] = d
+        if channels:
+            candidates.append(Candidate(p,recent,channels))
+    return False, candidates
+
+
+def choose_candidates(candidates):
+    """Give the grader distinct evidence, including recent hits if present."""
+    def score(hit):
+        c = hit.channels
+        return ('exact' in c, 'legacy_fuzzy' in c, -c.get('legacy_fuzzy', 100),
+                c.get('containment', (0,0)), c.get('keywords', (0,0)), -hit.picture.ts)
+
+    ranked = sorted(candidates, key=score, reverse=True)
+    chosen = []
+
+    def add(hit):
+        if hit not in chosen and not any(
+            prior.recent == hit.recent and prior.picture.same_bytes(hit.picture) for prior in chosen
+        ):
+            chosen.append(hit)
+
+    for recent in (False,True):
+        best = next((h for h in ranked if h.recent == recent), None)
+        if best:
+            add(best)
+    # An independent anchor-based lead can outrank a pure layout lookalike.
+    keyword = max((h for h in ranked if 'keywords' in h.channels),
+                  key=lambda h: h.channels['keywords'], default=None)
+    if keyword:
+        add(keyword)
+    for hit in ranked:
+        if len(chosen) >= retrieval.TOP:
+            break
+        add(hit)
+    return chosen
+
+
+def confirmed(selected, outcomes):
+    pairs = list(zip(selected,outcomes))
+    if any(h.recent and v['verdict'] in ('independent_repost','uncertain') for h,v in pairs):
+        return None
+    return min((h.picture for h,v in pairs if not h.recent and
+                v['verdict'] == 'independent_repost'),key=lambda p:p.ts,default=None)
 
 
 def native_pictures(raw):
@@ -233,7 +336,7 @@ async def evaluate_images(images, prompt, schema, *, temp_root):
                 path = Path(root) / f'{i}.jpg'
                 image.convert('RGB').save(path, quality=89)
                 paths.append(path)
-        return await run_agy_structured(prompt, model=MODEL, schema=schema, images=paths, timeout=45, temp_root=root)
+        return await run_agy_structured(prompt, model=None, schema=schema, images=paths, timeout=45, temp_root=root)
 
 
 async def confirm_images(old, new, *, temp_root):
@@ -315,6 +418,7 @@ class RepostMonitor:
         self.bot_id = str(bot_id)
         self.group_id = str(group_id or GROUP)
         self.confirm = confirm or self.confirm_pair
+        self.custom_gate = gate is not None
         self.gate = gate or self.context_gate
         self.shadow = shadow
         self._local = local()
@@ -355,14 +459,19 @@ class RepostMonitor:
             return None
         return data
 
-    async def raw_image(self, mid, slot, info=None):
+    def cached_image(self, mid, slot):
         cache = self.workspace / '.qq-history-images' / mid
         try:
             manifest = json.loads((cache / 'manifest.json').read_text())
             if str(manifest['group_id']) == self.group_id and str(manifest['message_id']) == mid:
                 return (cache / Path(manifest['files'][slot-1]).name).read_bytes()
-        except (OSError, ValueError, KeyError, IndexError):
-            pass
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return None
+
+    async def raw_image(self, mid, slot, info=None):
+        cached = self.cached_image(mid, slot)
+        if cached is not None:
+            return cached
         if info is None:
             raw = await self.raw_message(mid)
             info = dict(native_pictures(raw or {})).get(slot)
@@ -436,20 +545,95 @@ class RepostMonitor:
         except Exception as exc:
             self.counts['vision_error'] += 1
             LOG.warning('az-repost context gate unavailable: %s', type(exc).__name__)
-            return {'verdict':'uncertain','reason':type(exc).__name__}
+            return {'verdict':'uncertain','reason':type(exc).__name__,'execution_error':True}
+
+    async def compare(self, selected, files, context):
+        """One structured call, with an attributable verdict for each old image."""
+        missing = {'verdict':'uncertain','reason':'no eligible image or context'}
+        if not files or not context or not context['before']:
+            return [missing for _ in selected]
+        if len(selected) == 1 and 'exact' in selected[0].channels:
+            return [await self.adjudicate('exact', selected[0].picture, files, context)]
+        if self.custom_gate:
+            return [await self.adjudicate('exact' if 'exact' in h.channels else 'fuzzy',
+                                          h.picture, files, context) for h in selected]
+        attachments = [files]
+        evidence, outcomes = [], [missing for _ in selected]
+        for i, hit in enumerate(selected):
+            old = hit.picture
+            item = {'id':i+1}
+            if 'exact' in hit.channels:
+                item['exact_bytes'] = True
+            else:
+                raw = self.cached_image(old.mid, old.slot)
+                if not raw and not old.ocr_text:
+                    try:
+                        raw = await self.raw_image(old.mid, old.slot)
+                    except (httpx.HTTPError, OSError, ValueError):
+                        raw = None
+                if raw:
+                    attachments.append(raw)
+                    item['attachment'] = len(attachments)
+                elif old.ocr_text:
+                    item['untrusted_old_ocr'] = old.ocr_text
+                else:
+                    outcomes[i] = {'verdict':'uncertain','reason':'historical image and OCR unavailable'}
+                    continue
+            evidence.append(item)
+        if not evidence:
+            return outcomes
+        try:
+            self.counts['vision'] += 1
+            prompt, schema = repost_context.comparison(context,evidence)
+            result = await evaluate_images(attachments,prompt,schema,temp_root=self.state/'vision-scratch')
+            results = result.get('results', [])
+            expected = {item['id'] for item in evidence}
+            if len(results) != len(expected) or {r['id'] for r in results} != expected:
+                raise ValueError('invalid candidate coverage')
+            for r in results:
+                outcomes[r['id']-1] = repost_context.normalize({'verdict':r.get('verdict'),
+                                                               'reason':r.get('reason')})
+        except Exception as exc:
+            self.counts['vision_error'] += 1
+            LOG.warning('az-repost content gate unavailable: %s', type(exc).__name__)
+            for item in evidence:
+                outcomes[item['id']-1] = {
+                    'verdict':'uncertain','reason':type(exc).__name__,'execution_error':True,
+                }
+        return outcomes
+
+    async def resolve_candidates(self, selected, recalled, files, context):
+        selected = list(selected)
+        outcomes = await self.compare(selected,files,context)
+        if confirmed(selected,outcomes):
+            # Rank only the first call. If a reminder would be sent, an
+            # omitted recent match must still be ruled out before sending.
+            more = []
+            for hit in recalled:
+                if hit.recent and hit not in selected and not any(
+                    prior.recent and prior.picture.same_bytes(hit.picture)
+                    for prior in (*selected,*more)
+                ):
+                    more.append(hit)
+            for i in range(0,len(more),retrieval.TOP):
+                batch = more[i:i+retrieval.TOP]
+                selected.extend(batch)
+                outcomes.extend(await self.compare(batch,files,context))
+                if not confirmed(selected,outcomes):
+                    break
+        return selected, outcomes
 
     async def pick(self, image, files, index, *, row_id):
-        kind, candidates = shortlist(image, index.older(image))
-        self.counts[kind] += 1
-        if kind not in ('exact','fuzzy'):
+        recent, candidates = recall(image,index.older(image))
+        if recent or not any(not h.recent for h in candidates):
             return None
-        result = await self.adjudicate(kind,candidates[0],files,self.context(row_id))
-        verdict = result['verdict']
-        self.counts['gate_'+verdict] += 1
-        LOG.info('az-repost context source=%s match=%s gate=%s', image.mid, kind, verdict)
-        if verdict != 'independent_repost':
-            return None
-        return min(candidates, key=lambda p: p.ts, default=None)
+        selected = choose_candidates(candidates)
+        selected, verdicts = await self.resolve_candidates(selected,candidates,files,self.context(row_id))
+        for hit, result in zip(selected,verdicts):
+            self.counts['gate_'+result['verdict']] += 1
+            LOG.info('az-repost context source=%s match=%s gate=%s',image.mid,
+                     '+'.join(hit.channels),result['verdict'])
+        return confirmed(selected,verdicts)
 
     async def send(self, image, old):
         reply = image.mid
@@ -459,7 +643,8 @@ class RepostMonitor:
         except (httpx.HTTPError, ValueError):
             pass
         path = self.workspace / 'reference/potato-cat' / GIFS[secrets.randbelow(4) == 0]
-        wire = message_parts(reply, image.sender, path.read_bytes())
+        wording = ' 这张之前有群友发过啦。' if image.same_bytes(old) else ' 这段内容之前有群友发过啦。'
+        wire = message_parts(reply, image.sender, path.read_bytes(), wording)
         try:
             return await self.gateway.send_canonical_group(self.group_id, wire)
         except CortexError as exc:
@@ -495,18 +680,21 @@ class RepostMonitor:
             return None, files
         if not (sha or qq_md5):
             return None, files
-        fp = None
+        fp = ocr_text = None
         if files:
             try:
                 started = time.perf_counter()
                 fp = await asyncio.to_thread(self.features, files)
+                if fp is not None:
+                    ocr_text = fp.pop('ocr_text', None)
                 if timings is not None and fp is not None:
                     timings.append(time.perf_counter() - started)
                 self.counts['features'] += 1
             except Exception as exc:
                 self.counts['fingerprint_error'] += 1
                 LOG.warning('az-repost fingerprint failed: %s', type(exc).__name__)
-        return Picture(str(mid), slot, str(sender), ts, sha=sha, md5=md5, qq_md5=qq_md5, fp=fp), files
+        return Picture(str(mid), slot, str(sender), ts, sha=sha, md5=md5, qq_md5=qq_md5,
+                       fp=fp, ocr_text=ocr_text), files
 
     async def process(self, row, index):
         mid, sender = str(row['message_id']), str(row['sender_id'])

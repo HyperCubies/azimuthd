@@ -55,8 +55,18 @@ class SlackIngress:
                 route = routes.slack_channel(event['channel'], enabled_only=False) or {}
                 if route.get('enabled') is False:
                     return None
-            from .ops.reply_modes import effective_mode
-            if event['type']=='message' and event.get('channel_type') != 'im' and effective_mode(event['channel'],cfg.get('reply_modes_file',Path(self.bindings.path).parent/'reply-modes-v2.json'))!='all':return None
+            route_policy = getattr(self.bindings, 'route_policy', None)
+            if route_policy is None:
+                from .ops.session_policies import policy_for_channel
+                from .ops.reply_modes import effective_mode
+                directory = Path(self.bindings.path).parent
+                def route_policy(channel, config, *, register=False):
+                    return (policy_for_channel(channel, config.get('session_policies_file', directory/'session-policies.json'),
+                                               register=register),
+                            effective_mode(channel, config.get('reply_modes_file', directory/'reply-modes-v2.json')), True)
+            policy, reply_mode, enabled = route_policy(event['channel'], cfg)
+            if not enabled or (event['type']=='message' and event.get('channel_type') != 'im' and reply_mode!='all'):
+                return None
             if cfg.get('allowed_user_ids') and event['user'] not in cfg['allowed_user_ids']:
                 if cfg.get('public_channel_members_enabled') is not True:return None
                 if not await asyncio.to_thread(public_member,self.web,event):return None
@@ -73,8 +83,7 @@ class SlackIngress:
             for file in event.get('files',[]) or []:
                 if not str(file.get('mimetype','')).startswith(('audio/','image/')) and file.get('id'):
                     files.setdefault(file['id'],{k:file[k] for k in ('id','name','mimetype','filetype') if k in file})
-            from .ops.session_policies import policy_for_channel
-            policy=policy_for_channel(event['channel'],cfg.get('session_policies_file',Path(self.bindings.path).parent/'session-policies.json'),register=True)
+            policy, _, _ = route_policy(event['channel'], cfg, register=True)
             source_context={'event_id':payload['event_id'],'message_ts':event['ts'],'team_id':cfg['team_id'],
                 'scope':policy['scope'],'scope_thread':event.get('thread_ts','') if policy['scope']=='thread' else '',
                 'audio_files':audio,'audio_settings':settings,'image_files':images,**(source_context or {})}
@@ -103,7 +112,7 @@ class SlackIngress:
         if command and command.name in ('m','model','interrupt','stop','goal','h','help','login','calibrate','update'):
             item=await receive(self,command,target=target,ts=str(ts),actor=event.get('user'),parts=parts,references=references,mode=mode,source_context=source_context)
         elif event.get('thread_ts') and text and not parts and not references and not command:
-            from cortex.calibration.slack_flow import has_draft
+            from cortex.calibration.im_flow import has_draft
             if has_draft(self.store, target, event.get('user')):
                 context = IngressContext(source_key='slack:'+str(channel)+':'+str(ts), actor=event.get('user'),
                     source_context=source_context, presenter='cortex_slack.commands:present')

@@ -64,3 +64,54 @@ files show how to schedule a local **dry run**. Edit paths before installing
 anything. Nothing in onboarding copies or enables these files. Real runs
 also require a configured job and an authorized runner/Task API lease; do not
 write a task token into a cron table or unit.
+
+## Rich rendering
+
+Markdown, KaTeX, Mermaid and Emoji images are optional. The wheel contains
+the renderer code, not the Node dependencies, Chromium or the Emoji font.
+
+```sh
+pip install 'azimuthd[rendering]'
+azimuthctl init --data-dir ./demo
+export CORTEX_DATA_DIR="$PWD/demo"
+azimuthctl render setup
+azimuthctl render status --json
+azimuthctl serve
+# In another terminal with the same data directory:
+md-render render report.md --layout landscape -o ./images
+```
+
+Setup needs Node.js 22.12+, npm and a supported Chromium host. Install the
+OS packages required by [Playwright](https://playwright.dev/docs/browsers)
+and a CJK font (e.g. Noto Sans CJK on a minimal Linux system) for Chinese
+text. The renderer uses browser font discovery on Linux/macOS; override local
+font family names with `RENDER_SERVICE_SANS_FONT`, `RENDER_SERVICE_CJK_FONT`
+or `RENDER_SERVICE_MONO_FONT`. Setup downloads the [pinned Noto Emoji
+COLRv1 font](https://github.com/googlefonts/noto-emoji/tree/v2.051/fonts) and
+verifies the bytes. The font is under the SIL Open Font License 1.1;
+the [license](../../src/cortex/rendering/service_assets/Noto-Emoji-OFL.txt)
+ships alongside the renderer. The service uses local or embedded fonts and
+scripts; Mermaid rendering does not fetch scripts from the network.
+
+Reuse an existing browser and compatible font with
+`azimuthctl render setup --chromium PATH --emoji-font PATH`
+(or `RENDER_SERVICE_CHROMIUM` and `RENDER_SERVICE_EMOJI_FONT`).
+For offline setup, supply these files and prepopulate the npm cache for the
+shipped lockfile; use `npm_config_offline=true`. If only the Emoji download
+fails, setup reports system-font fallback. The runtime lives in
+`<data_dir>/render-runtime` by default; use `CORTEX_RENDER_RUNTIME_DIR` or
+`--runtime-dir` (use the same location for serve/status).
+
+`azimuthctl serve` uses a ready local runtime on a free loopback port and
+stops it at shutdown. Set `renderer_port` to select a fixed port, e.g. for
+another process. An explicit `renderer_url` wins; `renderer_enabled: false`
+disables local autostart. If setup is absent, Core still accepts text.
+`azimuthctl render serve --port 18186` runs the renderer separately; set
+`renderer_url` in separately launched Slack/QQ adapter configurations when
+using that deployment mode. Slack's local formula fallback discovers this
+same source and runtime unless explicitly overridden.
+
+The default Compose image stays lightweight; it does not provision Chromium.
+Use a private external renderer with `renderer_url`, or prepare a custom
+image with Node/Chromium dependencies and run setup under the container's
+service user. Do not expose the unauthenticated render port to the Internet.

@@ -2,7 +2,7 @@
 from copy import deepcopy
 from dataclasses import replace
 from .contracts import CortexError
-from .model_selection import apply_choice, default_choice
+from .model_selection import apply_choice, bind_choice, default_choice
 from .store import uid
 
 
@@ -31,14 +31,15 @@ def derive_session(store, base, target, model=None, *, session_id=None,
             return matched[0]
     cfg = deepcopy(base.config)
     for field in ('native_sessions', 'continuation_context', 'context_rebuild_request', 'context_snapshot',
-                  'legacy_session', 'channel_session_key', 'session_choice', 'inbound_control_handler'):
+                  'legacy_session', 'channel_session_key', 'session_choice', 'model_binding', 'actual_model', 'inbound_control_handler'):
         cfg.pop(field, None)
     cfg['parent_session_id'] = base.session_id
     if request_key:
         cfg['spawn_request_key'] = request_key
     fresh = replace(base, session_id=session_id or base.session_id + ':session:' + uid(),
                     target=target, native_session_id=None, config=cfg)
-    fresh = apply_choice(fresh, default_choice(store, base, target))
+    chosen = default_choice(store, base, target)
+    fresh = apply_choice(bind_choice(fresh, chosen), chosen)
     if model is not None:
         if not isinstance(model, dict):
             raise TypeError('model must be a catalog-resolved route')

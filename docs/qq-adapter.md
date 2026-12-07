@@ -34,6 +34,7 @@ QQ client. Choose one gateway for the bridge account:
     "qq": {
       "base_url": "http://127.0.0.1:9088",
       "bot_user_id": "100000001",
+      "owner_user_id": "100000002",
       "factory": "cortex_qq.provider:create_provider",
       "binding_factory": "cortex_qq.bindings:create_bindings",
       "onebot_token_file": "onebot.token",
@@ -48,58 +49,69 @@ QQ client. Choose one gateway for the bridge account:
 }
 ```
 
-3. Add each authorized QQ group to `platforms.qq.groups` in `routes.json`.
-   Below is one private-group example (replace all IDs, owner paths and the
-   executable). The consumer ID and channel are stable labels: keep them when
-   restarting the host. Do not point `archive_source` or the route's business
-   `db_path` at the gateway inbox database. Leave the route's direct OneBot
-   HTTP transport disabled (`napcat_base_url: null`) in built-in mode so QQ
-   media uses the gateway checks.
+3. In schema v3 `routes.json`, add a group under `platforms.qq.groups`. The
+   group ID is the object key; the bot must already be a member of the group.
+   A private workbench:
 
 ```json
-{
-  "schema_version": 2,
-  "platforms": {
-    "qq": {
-      "groups": {
-        "100000011": {
-          "scope": "private",
-          "workspace": "/srv/azimuth/work",
-          "agent": "dsh",
-          "archive_source": "/srv/azimuth/state/qq-business.sqlite3",
-          "reliable_consumer_id": "local-group-100000011",
-          "reliable_consumer_channel": "local-qq",
-          "configuration": {
-            "qqbot_base_url": "http://127.0.0.1:9088",
-            "napcat_base_url": null,
-            "db_path": "/srv/azimuth/state/qq-business.sqlite3",
-            "media_root": "/srv/azimuth/state/qq-media",
-            "bot_qq_id": "100000001",
-            "authorized_senders": ["100000002"],
-            "codex": {"executable": "/usr/local/bin/codex"},
-            "bindings": {
-              "100000011": {"env_path": "/srv/azimuth/state/group.env"}
-            }
-          }
-        }
-      }
-    }
-  }
-}
+{"100000011": {
+  "name": "research",
+  "access": "private",
+  "authorized_senders": ["100000002"]
+}}
 ```
 
-4. On a fresh setup, initialize the example route's business source with
-   `sqlite3 /srv/azimuth/state/qq-business.sqlite3 'PRAGMA user_version=0;'`
-   after creating the service-owned state directory. Leave an existing
-   business database unchanged. Start `azimuth-qq-gateway --config ./qq-state/config.json`. Check
-   `http://127.0.0.1:9088/health` for `onebot_ws_connected: true` and
-   `/api/groups` for discovery. It discovers all bridge groups but only
-   collects WS messages for enabled configured routes (or explicit archive
-   routes). Restart the gateway after altering its source routes. Run the
-   Core, workers and appropriate QQ host as in the
-   [managed example](../deploy/cortex/config.example.json), **without** also
-   starting the separate QQ WS listener. Send an authorized group message and
-   check its reply in QQ.
+   A public community (az-like):
+
+```json
+{"100000022": {
+  "access": "public",
+  "preset": "az_like"
+}}
+```
+
+   Set `providers.qq.bot_user_id` and `providers.qq.owner_user_id` in
+   `config.json`. Authorized private senders do not gain owner privileges.
+   Models inherit `defaults.qq.model` then `model_roles.default`. By default
+   each private group gets its own workspace under `defaults.workspace_root`
+   (or `<data_dir>/workspaces`), and each public group has its own
+   `<data_dir>/public/<group_id>/{workspace,codex-home,agy-home}`.
+
+4. Run the gateway, Core, worker and the QQ host for the chosen access tier.
+   Check gateway `/health` and `/api/groups`. The built-in gateway reads group
+   collection changes from `routes.json` without reconnecting to OneBot.
+   An external gateway still needs to collect the configured group.
+
+### Multiple groups, separate workbenches; one group, parallel work
+
+Private groups default to one coordinator. Ask it to take on work, ask
+“what is running?”, or request a merged card of the steps. The background
+workers use `model_roles.worker`, falling back to the default role if no
+worker role is declared. Routing and progress cards use deterministic rules
+without a separately configured `fast` role or when its call fails.
+Explicit `routed` (route each message to a work thread) and `direct`
+(no coordinator policy) remain available.
+
+From a private coordinator, the owner can ask to add a group or change an
+existing group's execution mode. The assistant displays the route, workspace
+and model before asking for a separate confirmation. Reply with the short
+confirmation sentence it shows; an “okay” from a different user, an earlier
+turn, or about a different preview does not write configuration.
+Terminal equivalents: `azimuthctl qq groups`,
+`azimuthctl qq add-group 100000011 --access private`, and
+`azimuthctl qq set-mode 100000011 --mode direct`. In-place mode changes do
+not change the access tier of an existing group.
+
+The public preset responds to @mentions, uses independent request sessions
+with same-sender reply/short-window continuation (900s for quoted replies,
+180s for explicit unquoted continuation, six turns), and uses compact group
+context and native mentions. It forwards text over 450 characters as a
+merged card when the bridge supports native forwarding. Model listing and
+member calibration/configuration are not available in public; the
+configured QQ owner can switch the public group's model. Optional top-level
+switches: `status_reactions`, `active_participation`, `group_schedules`.
+The built-in gateway uses the configured bridge's merged-forward actions;
+a bridge without those extensions cannot deliver a native process card.
 
 ### Data, media and network
 
@@ -161,3 +173,33 @@ deadline previously specified as `print_timeout_seconds`, set it explicitly
 as `agy.turn_timeout_seconds`.
 
 See [Voice transcription](voice.md) for ASR setup and QQ SILK conversion.
+
+### Help and personal calibration
+
+Send !help, !h, or /help; append commands, models, or integrate for a
+topic. Full-width ！ is accepted. Where subscription is set to at-only,
+mention the bot on the command **and on each questionnaire reply**; this
+does not change which messages the gateway admits. Quote a previous bot
+message to continue that conversation where the route permits it.
+
+!m and !m list show the current model and the enabled directory. If you
+are allowed to switch models, copy an exact !m HARNESS/MODEL command
+from help (the command may also use /model). A group with
+model_list_enabled: false still supports looking up the current model.
+
+Use !calibrate or /calibrate to start; optional arguments are start,
+status, reset and cancel. Replies advance only your draft in that group.
+A public group must explicitly set allow_member_calibration: true on the
+binding. Answers and cards are ordinary visible group messages; choose a
+restricted group if you do not want other members to see them.
+
+### Turn status reactions
+
+Version 3 QQ routes show turn status reactions by default in private and
+public groups. Set `"status_reactions": false` on a group to disable the
+built-in status sequence. Routes with their own working or completion emoji
+keep their existing custom behavior unless they explicitly enable the sequence.
+The built-in gateway uses the OneBot `set_msg_emoji_like` extension. It only
+writes reactions for messages in configured chats, never for archive-only
+groups. If the protocol endpoint lacks the extension, replies still work;
+they just have no turn status reactions.

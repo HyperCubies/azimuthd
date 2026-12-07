@@ -12,7 +12,8 @@ from pathlib import Path
 
 from cortex.contracts import CortexError, HarnessEvent, InterruptResult, Part
 from .common import native_key
-from .errors import classify_harness_error
+from .custom_provider import definition, isolated_fallback, upstream_model_id
+from .errors import INVALID_NATIVE_MEDIA, classify_harness_error
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +88,7 @@ class FallbackHarness:
         self._attempt_failed = False
         self._active_native_id = None
 
-    def backend_session(self, session, backend, *, context=''):
+    def backend_session(self, session, backend, *, context='', pool_route=None):
         config = dict(session.config)
         overrides = config.get('harnesses', {}).get(backend, {})
         if backend != session.harness:
@@ -111,6 +112,11 @@ class FallbackHarness:
             config.update(overrides)
             config.update(selected)
             native = session.native_session_id
+        if pool_route is not None:
+            config.update(pool_route, preferred_harness=backend)
+            key = native_key(backend, config)
+            native = (session.native_session_id if key == native_key(session.harness, session.config)
+                      else config.get('native_sessions', {}).get(key))
         if context:
             config['context'] = '\n\n'.join(filter(None, (config.get('context', ''), context)))
         if context and isinstance(config.get('prompt_plan'), dict):
@@ -262,6 +268,9 @@ class FallbackHarness:
                 return await self.active.run(attempt_session, box, emit)
             except CortexError as exc:
                 failure = classify_harness_error(exc)
+                if failure.code == INVALID_NATIVE_MEDIA and exc.code != INVALID_NATIVE_MEDIA:
+                    raise CortexError(INVALID_NATIVE_MEDIA, exc.detail, category='harness',
+                                      uncertain=exc.uncertain) from exc
                 submitted = getattr(self.active, 'submitted', False)
                 effects = effects or self.active.side_effects
                 output = output or self.active.output_seen
@@ -348,7 +357,8 @@ class FallbackHarness:
         timeout = session.config.get('turn_timeout', 1800)
         self._turn_timeout = None if timeout is None else float(timeout)
         from .availability import (agy_family_fallback_model, availability_domain,
-                                   configured_backend_model, default_fallbacks, is_carbon_model)
+                                   configured_backend_model, default_fallbacks,
+                                   gateway_auth_domain, is_carbon_model, _route_scope)
         primary = session.config.get('preferred_harness') or session.harness
 
         def backend_model(name):
@@ -362,11 +372,23 @@ class FallbackHarness:
 
         configured = ([] if is_carbon_model(backend_model(primary))
                       else session.config.get('fallback_harnesses', default_fallbacks(primary)))
+        explicit = session.config.get('model_fallbacks')
+        if (session.config.get('public') or session.config.get('internal_reuse_gate')) and session.config.get('fallback_harnesses') == []:
+            explicit = None
+        if is_carbon_model(backend_model(primary)):
+            explicit = None
+        if explicit is not None:
+            configured = []
+        provider = provider_route(primary)
+        entry = definition(provider, session.config) if primary in {'codex', 'dsh'} else None
+        pool = isolated_fallback(entry, primary, backend_model(primary), provider) if configured else None
+        pool_enabled = pool is not None and bool(configured)
+        pool_routes = {}
         routes = {}
         primary_home = None
         current_account = session.config.get('agy_account_id')
         internal = session.config.get('internal_reuse_gate')
-        for name in dict.fromkeys([primary, *configured]):
+        for name in dict.fromkeys([primary, *(configured if pool is None else ())]):
             if name != 'agy':
                 routes[name] = (name, None, None)
                 continue
@@ -374,7 +396,10 @@ class FallbackHarness:
             primary_home = self._environment(self.backend_session(session, 'agy')).get('HOME')
             model = backend_model('agy')
             allow_routes = configured and not is_carbon_model(model) and provider_route('agy') != 'gemini-api'
-            accounts = load_accounts(session.config, exclude_home=primary_home) if allow_routes or (internal and current_account) else []
+            # Public QQ routes have isolated native homes; rotating to an
+            # account registered from a private home would break that boundary.
+            rotate_accounts = not session.config.get('public') and (allow_routes or (internal and current_account))
+            accounts = load_accounts(session.config, exclude_home=primary_home) if rotate_accounts else []
             if internal and current_account:
                 account = next((acct for acct in accounts if acct['id'] == current_account), None)
                 if not account:
@@ -385,6 +410,26 @@ class FallbackHarness:
                 alternate = agy_family_fallback_model(session.config, model, provider_route('agy')) if allow_routes else None
                 routes.update((label, ('agy', override, account))
                               for label, override, account in build_agy_route_chain(model, alternate, accounts))
+        if pool_enabled:
+            preferred_cfg = self.backend_session(session, primary).config
+            for backend, model in pool:
+                label = f'{backend}/{model}'
+                upstream = upstream_model_id(model, provider)
+                capacity = (entry.get('model_capacities') or {}).get(upstream, {})
+                effort = None
+                if primary == backend == 'codex':
+                    defaults = entry.get('codex_models') or {}
+                    effort = preferred_cfg.get('effort') or defaults.get(upstream_model_id(
+                        backend_model(primary), provider)) or defaults.get(upstream)
+                pool_routes[label] = dict(provider=provider, model=model, effort=effort,
+                                          context_window=capacity.get('context_window'),
+                                          max_tokens=capacity.get('max_tokens'))
+                routes[label] = (backend, model, None)
+        declared = {}
+        for index, spec in enumerate(explicit or ()):
+            label = 'model-fallback:' + str(index)
+            routes[label] = (spec['harness'], None, None)
+            declared[label] = spec
         chain = list(routes)
         current_continuation_key = native_key(session.harness, session.config)
 
@@ -393,25 +438,48 @@ class FallbackHarness:
 
         def continuation_key(label):
             backend, _, account = routes[label]
-            config = dict(self.backend_session(session, backend).config)
-            if routes[label][1]:
+            config = dict(self.backend_session(session, backend, pool_route=pool_routes.get(label)).config)
+            if label in declared:
+                for field in ('model','effort','provider','context_window','max_tokens'):
+                    config.pop(field, None)
+                config.update({k:v for k,v in declared[label].items() if k != 'harness' and v is not None})
+                if config.get('model') == 'default':
+                    config.pop('model')
+            if routes[label][1] and label not in pool_routes:
                 config['model'] = routes[label][1]
             if backend == 'agy':
                 config = {**config, 'agy_account_id': account['id'] if account else None}
             return native_key(backend, config)
 
         def route_model(label):
-            return routes[label][1] or backend_model(route_backend(label))
+            return declared[label]['model'] if label in declared else routes[label][1] or backend_model(route_backend(label))
 
         def route_domain(label):
             backend, _, account = routes[label]
-            return availability_domain(backend, route_model(label), provider_route(backend),
-                                       account=account['id'] if account else None)
+            return availability_domain(backend, route_model(label), route_provider(label),
+                                       account=account['id'] if account else None, cfg=session.config)
+
+        def route_provider(label):
+            if label in declared:
+                return declared[label].get('provider')
+            return provider if label in pool_routes else provider_route(route_backend(label))
+
+        def route_auth(label):
+            return gateway_auth_domain(route_backend(label), route_provider(label), session.config)
 
         def route_session(label, *, context=''):
             backend, model, account = routes[label]
-            chosen = self.backend_session(session, backend, context=context)
+            chosen = self.backend_session(session, backend, context=context, pool_route=pool_routes.get(label))
             config = dict(chosen.config)
+            if label in declared:
+                for field in ('model','effort','provider','context_window','max_tokens'):
+                    config.pop(field, None)
+                spec = declared[label]
+                config.update({k:v for k,v in spec.items() if k in ('model','effort','provider','context_window','max_tokens') and v is not None})
+                if config.get('model') == 'default':
+                    config.pop('model')
+                if spec.get('executable'):
+                    config[backend + '_executable'] = spec['executable']
             if backend == 'agy':
                 config.pop('agy_account_id', None)
                 if account:
@@ -420,7 +488,7 @@ class FallbackHarness:
                     config['environment'] = {**(config.get('environment') or {}), 'HOME': str(home)}
                     config['agy_home'] = str(home)
                     config['agy_account_id'] = account['id']
-            if model:
+            if model and label not in pool_routes:
                 for key in ('effort', 'context_window', 'max_tokens'):
                     config.pop(key, None)
                 config['model'] = model
@@ -428,7 +496,7 @@ class FallbackHarness:
                 config['model'] = route_model(label)
             native = chosen.native_session_id
             key = continuation_key(label)
-            if backend == 'agy' and key != current_continuation_key:
+            if (backend == 'agy' or label in declared) and key != current_continuation_key:
                 native = config.get('native_sessions', {}).get(key)
             return replace(chosen, config=config, native_session_id=native)
 
@@ -448,6 +516,11 @@ class FallbackHarness:
         # instead of receiving a cross-provider history projection.
         carried_native = {}
         attempt_context = {}
+        missing_history_key = None
+
+        def pool_unavailable(code, reason):
+            return CortexError(code, f'{provider} 池内无可用候选，本轮未切换到其他供应方。{reason}',
+                               category='harness')
 
         async def announce_fallback(previous, code, detail, selected, *, until=None):
             if (route_backend(previous) == route_backend(selected)
@@ -469,19 +542,28 @@ class FallbackHarness:
                 raise previous_error or CortexError('turn_timeout', category='harness')
             domains = ({label: route_domain(label) for label in remaining}
                        if availability is not None else {})
+            auth_domains = {label: route_auth(label) for label in remaining}
             candidates = (availability.candidates(remaining, limit=1, domains=domains, claim_probe=True,
-                                                  backends={label: route_backend(label) for label in remaining})
-                          if availability is not None and configured
+                                                  backends={label: route_backend(label) for label in remaining},
+                                                  auth_domains=auth_domains)
+                          if availability is not None and (configured or declared)
                           else [(remaining[0], None)])
             if not candidates:
                 if previous_error is not None:
+                    if pool_enabled:
+                        raise pool_unavailable(previous_failure[1], previous_failure[2]) from previous_error
                     raise previous_error
-                cooling = availability.cooldown(primary, domain=domains.get(primary)) or {}
+                cooling = availability.cooldown(primary, domain=route_domain(primary),
+                                                auth_domain=route_auth(primary)) or {}
+                if pool_enabled:
+                    raise pool_unavailable(cooling.get('code') or 'provider_unavailable',
+                                           '候选均在冷却或恢复探测中。')
                 raise CortexError(cooling.get('code') or 'provider_unavailable',
                                   '所有已配置候选当前均在冷却或恢复探测中。', category='harness')
             label, selected_at = candidates[0]
             backend = route_backend(label)
             domain = domains.get(label)
+            auth_domain = auth_domains[label]
             remaining.remove(label)
             probe_settled = False
             attempt_started = False
@@ -491,7 +573,8 @@ class FallbackHarness:
                 if self.cancelled:
                     raise CortexError('interrupted', category='harness')
                 if index == 0 and label != primary and previous_failure is None:
-                    cooling = (availability.cooldown(primary, backend_model(primary), provider_route(primary))
+                    cooling = (availability.cooldown(primary, domain=route_domain(primary),
+                                                     auth_domain=route_auth(primary))
                                if availability is not None else None) or {}
                     await announce_fallback(
                         primary, cooling.get('code') or 'provider_unavailable',
@@ -526,6 +609,10 @@ class FallbackHarness:
                 native_reusable = (not session.config.get('ephemeral') or (
                     session.config.get('native_session_reuse') and not session.config.get('observation')))
                 key = continuation_key(label)
+                if missing_history_key and key != missing_history_key:
+                    raise CortexError('fallback_context_unavailable',
+                                      'Native history could not be recovered for a backend change.',
+                                      category='harness') from previous_error
                 reuse_attempt_native = key in carried_native and native_reusable
                 chosen = route_session(label, context=attempt_context.get(key, context)
                                        if reuse_attempt_native and not continuing else context)
@@ -554,7 +641,8 @@ class FallbackHarness:
                 async def emit_attempt(event):
                     nonlocal probe_settled
                     if availability is not None and selected_at is not None and not probe_settled and _upstream_activity(event):
-                        availability.release_probe(backend, selected_at=selected_at, domain=domain)
+                        availability.release_probe(backend, selected_at=selected_at, domain=domain,
+                                                   auth_domain=auth_domain)
                         probe_settled = True
                     if backend == 'agy' and event.kind == 'started':
                         event = replace(event, data={**event.data, 'agy_account_id': chosen.config.get('agy_account_id')})
@@ -564,27 +652,30 @@ class FallbackHarness:
                 result = await self.run_with_transient_retry(chosen, box, emit_attempt, transcriber)
                 self._active_native_id = result.native_session_id or chosen.native_session_id
                 if availability is not None and not probe_settled:
-                    availability.release_probe(backend, selected_at=selected_at, domain=domain)
+                    availability.release_probe(backend, selected_at=selected_at, domain=domain,
+                                               auth_domain=auth_domain)
                     probe_settled = True
                 return result
             except CortexError as exc:
                 if not attempt_started:
                     raise
                 self._attempt_failed = True
-                failure = classify_harness_error(exc)
+                failure = classify_harness_error(exc, gateway=bool(auth_domain))
                 previous_error = exc
                 until = None
                 entry = None
                 if availability is not None and failure.cooldown_eligible and not (self.cancelled or exc.uncertain):
-                    availability.record_failure(backend, exc, selected_at=selected_at, domain=domain)
-                    entry = availability.cooldown(backend, domain=domain)
-                    until = (entry or {}).get('until')
+                    availability.record_failure(backend, exc, selected_at=selected_at, domain=domain,
+                                                auth_domain=auth_domain)
+                    cooldown = availability.cooldown(backend, domain=domain, auth_domain=auth_domain)
+                    until = (cooldown or {}).get('until')
+                else:
+                    cooldown = None
                 if failure.kind == 'auth_failed':
-                    from .availability import _route_scope
-                    scoped_auth = _route_scope(backend, route_domain(label))[1]
+                    scoped_auth = _route_scope(backend, route_domain(label), auth_domain)[1]
                     remaining = [item for item in remaining if
-                                 _route_scope(route_backend(item), route_domain(item))[1] != scoped_auth]
-                elif failure.kind == 'quota_exhausted':
+                                 _route_scope(route_backend(item), route_domain(item), route_auth(item))[1] != scoped_auth]
+                elif failure.kind in {'quota_exhausted', 'model_forbidden'}:
                     scoped_quota = route_domain(label)
                     remaining = [item for item in remaining if route_domain(item) != scoped_quota]
                 native = getattr(self.active, 'native_session_id', None) or chosen.native_session_id
@@ -593,11 +684,15 @@ class FallbackHarness:
                 activity = self.active.side_effects or self.active.output_seen
                 can_switch = (failure.cooldown_eligible or
                               (primary != 'agy' and failure.code in _NON_AGY_FAILOVER
-                               and not getattr(exc, 'capacity', False)))
-                if (not remaining or self.cancelled or not can_switch or exc.uncertain
+                               and (pool_enabled or not getattr(exc, 'capacity', False))))
+                if (self.cancelled or not can_switch or exc.uncertain
                         or (activity and not failure.cooldown_eligible and failure.code != 'transient_capacity')
                         or (failure.code == 'turn_timeout' and self._turn_deadline is not None
                             and self._turn_deadline <= asyncio.get_running_loop().time())):
+                    raise
+                if not remaining:
+                    if pool_enabled:
+                        raise pool_unavailable(failure.code, (cooldown or {}).get('reason') or str(exc)) from exc
                     raise
                 continuing = continuing or activity
                 recovered = await self.continuation_context(chosen, live_export=failure.code != 'turn_timeout')
@@ -612,14 +707,17 @@ class FallbackHarness:
                         category='harness') from exc
                 if (not continuing and not recovered and not context and prior_native
                         and not _uses_scoped_history(chosen)):
-                    raise CortexError('fallback_context_unavailable',
-                        'Native history could not be recovered for a backend change. '
-                        f'Original failure: {exc.code}: {exc.detail or exc.code}.',
-                        category='harness') from exc
+                    if pool_enabled:
+                        missing_history_key = continuation_key(label)
+                    else:
+                        raise CortexError('fallback_context_unavailable',
+                            'Native history could not be recovered for a backend change. '
+                            f'Original failure: {exc.code}: {exc.detail or exc.code}.',
+                            category='harness') from exc
                 logger.warning('Harness fallback turn=%s route=%s code=%s detail=%s',
                                box.turn_id, label, exc.code, exc.detail or exc.code)
                 context = '\n\n'.join(filter(None, (context, recovered)))
-                previous_failure = (label, failure.code, (entry or {}).get('reason') or str(exc), until)
+                previous_failure = (label, failure.code, (cooldown or {}).get('reason') or str(exc), until)
                 # Preserve identities and correction order across all attempts.
                 # After activity, send continuation references instead of replaying
                 # the original request, attachments or consumed tool inputs.
@@ -636,7 +734,8 @@ class FallbackHarness:
                 if availability is not None and not probe_settled:
                     # A non-health failure must not keep an unrelated expired
                     # probe leased or turn the transient into shared cooldown.
-                    availability.release_probe(backend, selected_at=selected_at, domain=domain, recovered=False)
+                    availability.release_probe(backend, selected_at=selected_at, domain=domain,
+                                               auth_domain=auth_domain, recovered=False)
                 if self.cancelled and self.active:
                     await self.active.close()
 

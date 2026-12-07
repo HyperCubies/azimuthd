@@ -104,17 +104,12 @@ def _resolve_audio_routing(cfg, ledger, task):
             agy_exec = route['executable']
     conv = task_map.get('conversation')
     if not backend and conv:
-        try:
-            from cortex_slack.models.harness_selection import apply_channel_model, selection
-            from cortex_slack.models.thread_model_policy import settings_for
-            routed_cfg = settings_for(apply_channel_model({**cfg, 'session_key': conv}), ledger, conv)
-            selected = routed_cfg.get('_thread_model_route') or selection(routed_cfg, conv)
-            if isinstance(selected, dict) and selected.get('backend'):
-                backend = selected['backend']
-                if backend == 'agy' and selected.get('executable') and not agy_exec:
-                    agy_exec = selected['executable']
-        except Exception:
-            pass
+        bindings = getattr(ledger, 'bindings', None)
+        routes = getattr(bindings, 'routes', None)
+        if routes and len(conv.split(':')) >= 3:
+            selected, _, _ = routes.model('slack', conv.split(':')[1])
+            backend = selected['harness']
+            agy_exec = agy_exec or selected.get('executable')
     routing = {}
     if backend:
         routing['_audio_backend'] = backend

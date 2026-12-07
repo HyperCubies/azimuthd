@@ -114,6 +114,15 @@ def object_file(path):
     return data
 
 
+def route_groups(routes):
+    groups = routes.get("platforms", {}).get("qq", routes.get("qq", {})).get("groups", {})
+    return {identifier(k): {
+        "archive_only": v.get("archive_only") is True,
+        **({"archive_expected_self_id": identifier(v.get("archive_expected_self_id"))}
+           if v.get("archive_only") is True else {}),
+    } for k, v in groups.items() if v.get("enabled", True) or v.get("archive_only") is True}
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path
@@ -131,6 +140,7 @@ class Settings:
     media_origins: frozenset = frozenset()
     media_limit: int = MEDIA_LIMIT
     media_timeout: float = MEDIA_TIMEOUT
+    routes_file: Path | None = None
 
     @classmethod
     def load(cls, file):
@@ -144,13 +154,7 @@ class Settings:
         settings = qq.get("local_gateway", {})
         data = path(root.get("data_dir") or root.get("state_dir") or ".")
         routes_file = path(root.get("routes_file") or root.get("routes_path") or data / "routes.json")
-        routes = object_file(routes_file) if routes_file.exists() else {}
-        groups = routes.get("platforms", {}).get("qq", routes.get("qq", {})).get("groups", {})
-        groups = {identifier(k): {
-            "archive_only": v.get("archive_only") is True,
-            **({"archive_expected_self_id": identifier(v.get("archive_expected_self_id"))}
-               if v.get("archive_only") is True else {}),
-        } for k, v in groups.items() if v.get("enabled", True) or v.get("archive_only") is True}
+        groups = route_groups(object_file(routes_file)) if routes_file.exists() else {}
 
         def token_at(value):
             if not value:
@@ -197,6 +201,7 @@ class Settings:
             onebot_token=token_at(settings.get("onebot_token_file") or qq.get("onebot_token_file")),
             gateway_token=gateway_token, host=host, port=port, base_url=str(base).rstrip("/"),
             groups=groups, bot_user_id=str(qq.get("bot_user_id") or qq.get("bot_qq_id") or ""),
+            routes_file=routes_file,
             private_users=frozenset(identifier(v) for v in settings.get("private_users", [])),
             media_roots=roots, media_origins=frozenset(origins),
         )
@@ -204,7 +209,9 @@ class Settings:
 
 class OneBot:
     ACTIONS = {"get_group_list", "send_group_msg", "get_msg", "get_record",
-               "get_image", "get_group_member_info", "get_forward_msg"}
+               "get_image", "get_group_member_info", "get_forward_msg",
+               "get_login_info", "get_group_msg_history", "send_group_forward_msg",
+               "set_msg_emoji_like"}
 
     def __init__(self, client, settings):
         self.client, self.settings = client, settings
@@ -220,6 +227,12 @@ class OneBot:
                 ) as response:
                     if response.status_code in {401, 403}:
                         raise GatewayError(502, "onebot_auth_failed")
+                    if response.status_code == 404 and action in {"get_msg", "get_forward_msg"}:
+                        raise GatewayError(404, "forward_source_not_found")
+                    if response.status_code == 404 and action == "set_msg_emoji_like":
+                        raise GatewayError(501, "onebot_action_unavailable")
+                    if response.status_code == 404 and action in {"get_group_msg_history", "send_group_forward_msg"}:
+                        raise GatewayError(502, "onebot_action_unavailable")
                     if response.status_code != 200:
                         raise GatewayError(502, "onebot_http_failed")
                     payload = json.loads(await limited(response, limit))
@@ -229,6 +242,10 @@ class OneBot:
             raise GatewayError(502, "onebot_response_invalid") from exc
         if not isinstance(payload, dict):
             raise GatewayError(502, "onebot_response_invalid")
+        if action == "set_msg_emoji_like":
+            # The provider distinguishes idempotent and missing-target replies
+            # by the original OneBot envelope, not a translated error string.
+            return payload
         if payload.get("status") == "failed" and type(payload.get("retcode")) is int and payload["retcode"]:
             raise GatewayError(502, "onebot_rejected")
         if payload.get("status") != "ok" or payload.get("retcode") != 0:
@@ -248,9 +265,29 @@ class Source(OneBotWsIngress):
             bot_user_ids={settings.bot_user_id} if settings.bot_user_id else None,
             http_client=client, connect_fn=self._connect,
         )
-        self.archive_groups = {
-            int(key): value for key, value in settings.groups.items() if value.get("archive_only")
-        }
+        self._groups = settings.groups
+        self._routes_version = None
+        self._set_archive_groups()
+
+    def _set_archive_groups(self):
+        self.archive_groups = {int(key): value for key, value in self._groups.items() if value.get("archive_only")}
+
+    def groups(self):
+        path = self.settings.routes_file
+        if path is None:
+            return self._groups
+        try:
+            stat = path.stat()
+            version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if version != self._routes_version:
+                self._routes_version = version
+                self._groups = route_groups(object_file(path))
+                self._set_archive_groups()
+        except FileNotFoundError:
+            self._routes_version = None
+        except (OSError, TypeError, ValueError, GatewayError):
+            log.warning("Invalid QQ route update; keeping the last valid collection table")
+        return self._groups
 
     @staticmethod
     def _connect(*args, **kwargs):
@@ -280,9 +317,10 @@ class Source(OneBotWsIngress):
             and str(event["self_id"]) != self.settings.bot_user_id
         ):
             return
+        groups = self.groups()
         if event.get("post_type") in {"message", "message_sent"}:
             try:
-                if event.get("message_type") == "group" and identifier(event.get("group_id")) not in self.settings.groups:
+                if event.get("message_type") == "group" and identifier(event.get("group_id")) not in groups:
                     return
                 message_id(event.get("message_id"))
             except GatewayError:
@@ -554,15 +592,16 @@ def create_app(settings: Settings, *, update_config_path=None):
                     pass
                 app.state.group_refresh = time.monotonic()
         saved = await asyncio.to_thread(app.state.inbox.groups)
+        configured = app.state.source.groups()
         return {"status": "ok", "groups": {
-            gid: {**saved.get(gid, {}), "controller_owned": gid in settings.groups,
-                  "archive_only": settings.groups.get(gid, {}).get("archive_only", False)}
-            for gid in sorted(saved.keys() | settings.groups.keys())
+            gid: {**saved.get(gid, {}), "controller_owned": gid in configured,
+                  "archive_only": configured.get(gid, {}).get("archive_only", False)}
+            for gid in sorted(saved.keys() | configured.keys())
         }}
 
     @app.get("/api/inbound/channels")
     async def channels():
-        return {"channels": [*sorted(settings.groups), *[f"private:{user}" for user in sorted(settings.private_users)]]}
+        return {"channels": [*sorted(app.state.source.groups()), *[f"private:{user}" for user in sorted(settings.private_users)]]}
 
     async def record(request, archive):
         row = row_for(await body(request), archive=archive)
@@ -698,10 +737,90 @@ def create_app(settings: Settings, *, update_config_path=None):
             raise GatewayError(422, "expected_group_target")
         return await send(target.get("id"), payload.get("message"))
 
+    @app.post("/api/delivery/reaction")
+    async def reaction(request: Request):
+        payload = await body(request)
+        mid = message_id(payload.get("source_message_id"))
+        emoji = int(identifier(payload.get("emoji_id")))
+        setting = payload.get("set_reaction", True)
+        if type(setting) is not bool:
+            raise GatewayError(422, "invalid_set_reaction")
+
+        chats = await asyncio.to_thread(app.state.inbox.message_chats, mid)
+        if not chats:
+            try:
+                data = await app.state.onebot.call("get_msg", {"message_id": int(mid)})
+            except GatewayError as exc:
+                if exc.code == "forward_source_not_found":
+                    raise GatewayError(422, "reaction_target_missing") from exc
+                # Rejected/failed lookup does not prove this anchor is gone.
+                # Keep the upstream failure retryable without writing anything.
+                raise
+            if not isinstance(data, dict):
+                raise GatewayError(422, "reaction_target_unknown")
+            if data.get("message_id") is not None and message_id(data["message_id"]) != mid:
+                raise GatewayError(422, "reaction_target_unknown")
+            if data.get("message_type") == "group":
+                chats = [identifier(data.get("group_id"))]
+            elif data.get("message_type") == "private":
+                sender = data.get("sender")
+                sender_id = identifier(sender.get("user_id") if isinstance(sender, dict) else None)
+                if settings.bot_user_id and sender_id == settings.bot_user_id:
+                    sender_id = identifier(data.get("target_id"))
+                chats = ["private:" + sender_id]
+        if len(chats) != 1:
+            raise GatewayError(422, "reaction_target_unknown")
+        chat = chats[0]
+        if chat.startswith("private:"):
+            route = {} if chat.removeprefix("private:") in settings.private_users else None
+        else:
+            route = app.state.source.groups().get(chat)
+        if route is None:
+            raise GatewayError(403, "reaction_target_not_configured")
+
+        action = {"type": "set_reaction", "status": "error", "message_id": mid, "emoji_id": emoji}
+        if route.get("archive_only"):
+            return JSONResponse({"status": "error", "gateway_action": {
+                "type": "set_reaction", "status": "skipped", "reason": "archive_only"}}, status_code=403)
+        try:
+            native = await app.state.onebot.call("set_msg_emoji_like", {
+                "message_id": int(mid), "emoji_id": str(emoji), "set": setting})
+        except GatewayError as exc:
+            return JSONResponse({"status": "error", "gateway_action": {
+                **action, "reason": exc.code}}, status_code=exc.status)
+        data = native.get("data")
+        ok = (native.get("status") == "ok" and native.get("retcode") == 0
+              and (data is None or isinstance(data, dict) and data.get("result") in (None, 0)))
+        if not ok:
+            return JSONResponse({"status": "error", "gateway_action": {
+                **action, "response": native}}, status_code=502)
+        return {"status": "ok", "gateway_action": {**action, "status": "ok"}}
+
     @app.post("/api/send_group")
     async def send_group(request: Request):
         payload = await body(request, 2 * settings.media_limit + JSON_LIMIT)
         return await send(payload.get("group_id"), payload.get("message"))
+
+    @app.post("/api/groups/{group_id}/forward/{action}")
+    async def forward_call(group_id: str, action: str, request: Request):
+        gid = identifier(group_id)
+        route = app.state.source.groups().get(gid)
+        if route is None or route.get("archive_only"):
+            raise GatewayError(404, "group_not_configured")
+        payload = await body(request, 2 * settings.media_limit + JSON_LIMIT)
+        from .local_gateway_forward import call_forward
+        try:
+            data = await call_forward(app.state.onebot, action, payload, gid, settings.media_limit)
+        except GatewayError as exc:
+            if (action in {"get_msg", "get_forward_msg"}
+                    and exc.code in {"forward_source_not_found", "onebot_rejected", "onebot_auth_failed"}):
+                raise GatewayError(404, "forward_source_not_found") from None
+            # Definite bridge rejection is distinguishable from ambiguous
+            # transport failure so existing recovery never blindly resends.
+            if exc.code in {"onebot_rejected", "onebot_auth_failed", "onebot_action_unavailable"}:
+                return {"status": "failed", "retcode": -1, "message": exc.code}
+            raise
+        return {"status": "ok", "retcode": 0, "data": data}
 
     async def lookup_media(gid, mid, index, kind):
         if type(index) is not int or index < 1:

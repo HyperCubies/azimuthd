@@ -1,13 +1,7 @@
-[program:shared-render-service]
-user=admin
-directory=/srv/cortex/tools/render-service
-command=/path/to/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8792
-environment=RENDER_SERVICE_NODE="/opt/cortex/playwright/node",RENDER_SERVICE_PLAYWRIGHT_ENTRYPOINT="/opt/cortex/playwright/playwright-mcp.js",RENDER_SERVICE_CHROMIUM="/opt/cortex/playwright/chromium",RENDER_SERVICE_TEMP_ROOT="/var/lib/cortex/render/tmp"
-autostart=true
-autorestart=true
-startsecs=3
-stopsignal=TERM
-stopasgroup=true
-killasgroup=true
-stdout_logfile=/var/log/shared-render-service.log
-stderr_logfile=/var/log/shared-render-service.err.log
+; Optional separate renderer service. Run setup as the service account first.
+[program:azimuth-render]
+command=/path/to/venv/bin/azimuthctl render serve --config /etc/azimuthd/config.json --port 18186
+user=azimuthd
+autostart=false
+autorestart=unexpected
+stopwaitsecs=15

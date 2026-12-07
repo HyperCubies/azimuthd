@@ -10,4 +10,4 @@
      - 若上级是另一个子线程 `qq:{channel}:s:<tid>`：目标为 `{{"platform":"qq","channel":"{channel}","thread":"<tid>"}}`。
    - 确认 C2C 回报投递（`delivered`）后，本轮最终回复只输出 `[[cortex:no-reply]]`。
 3. 仅在明确需要时再派下游子线程：
-   - 常规任务直接在本线程完成实现与验收；若上级或 owner 明确要求继续拆分子任务，可派发同群后台 Codex 工程子线程（`--mode c2c --destination new_thread --target '{{"platform":"qq","channel":"{channel}"}}' --harness codex --model {codex_model}`，除非显式指定其他模型）并用 `cortex-watch child` 监控，在指示中明确要求其向你（`{self_session}`）回报；核验终端效果后再汇总回报给 `{parent_session}`。
+   - 常规任务直接在本线程完成实现与验收；若上级或 owner 明确要求继续拆分子任务，可派发同群后台工程子线程（`--mode c2c --destination new_thread --target '{{"platform":"qq","channel":"{channel}"}}'`，默认工作角色 `{worker_model}`）并用 `cortex-watch child` 监控，在指示中明确要求其向你（`{self_session}`）回报；核验终端效果后再汇总回报给 `{parent_session}`。

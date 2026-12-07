@@ -17,7 +17,7 @@ from cortex.rendering import render_markdown
 from cortex.store import ACTIVE_TURN_STATES, LIVE_INBOX_STATES
 from cortex.tool_reuse_guard import strip_inline_reuse_markers
 from cortex_harness.agy_acp import is_agy_system_banner, strip_agy_retry_banners
-from cortex_harness.availability import run_deepseek_http_structured
+from .fast_role import FastUnavailable, call as call_fast_structured, configured as configured_fast
 from cortex_qq.configs.qq import DEFAULT_QQ_PROGRESS_BOX_INTERVAL_SECONDS
 
 log = logging.getLogger(__name__)
@@ -561,6 +561,9 @@ async def summarize_progress_box(
     *,
     timeout: float = 8.0,
     summarizer_fn=None,
+    role=None,
+    state_dir=None,
+    model_config=None,
 ) -> dict[str, Any]:
     """Summarize active coordinator snapshot into a concise user-friendly Markdown card."""
     payload = {
@@ -573,15 +576,16 @@ async def summarize_progress_box(
             res = summarizer_fn(payload)
             if asyncio.iscoroutine(res):
                 res = await res
-        else:
-            res = await run_deepseek_http_structured(
+        elif role:
+            res = await call_fast_structured(
                 prompt=json.dumps(payload, ensure_ascii=False),
                 system_prompt=PROGRESS_BOX_SYSTEM_PROMPT,
                 schema=PROGRESS_BOX_SCHEMA,
                 timeout=float(timeout),
-                max_tokens=600,
-                allow_trailing_data=True,
+                role=role, root={**(model_config or {}), 'state_dir': state_dir}, allow_trailing_data=True,
             )
+        else:
+            res = None
         if (isinstance(res, dict)
                 and isinstance(res.get('title'), str)
                 and isinstance(res.get('markdown'), str)
@@ -595,8 +599,10 @@ async def summarize_progress_box(
                 'needs_coordinator': needs_coordinator,
                 'alert_reason': alert_reason if needs_coordinator else '',
             }
+    except FastUnavailable:
+        pass
     except Exception as exc:
-        log.warning('Coordinator progress summarizer fell back deterministically: %s', exc)
+        log.debug('Coordinator progress summarizer fell back deterministically: %s', type(exc).__name__)
     fallback = _deterministic_progress_box(snapshot)
     return {
         **fallback,
@@ -676,12 +682,14 @@ class CoordinatorProgressReporter:
         state_dir: str | Path | None = None,
         summarizer_fn=None,
         render_fn=None,
+        model_config=None,
     ):
         self.store = store
         self.hub = hub
         self.renderer_url = renderer_url
         self.state_dir = Path(state_dir) if state_dir else None
         self.summarizer_fn = summarizer_fn
+        self.model_config = model_config
         self.render_fn = render_fn or render_markdown
         self._state: dict[str, ProgressWave] = {}
         self._inflight: dict[str, asyncio.Task] = {}
@@ -782,6 +790,7 @@ class CoordinatorProgressReporter:
                     clock_offset=ts - time.time(),
                     retry_interval=interval,
                     slack_channel=slack_ch,
+                    role=configured_fast(cfg),
                 ),
                 name=f'qq-progress-box:{gid}',
             )
@@ -801,6 +810,7 @@ class CoordinatorProgressReporter:
         clock_offset: float,
         retry_interval: float,
         slack_channel: str | None = None,
+        role=None,
     ) -> None:
         temp_paths: list[Path] = []
 
@@ -814,7 +824,8 @@ class CoordinatorProgressReporter:
             return bool(live['stages'].keys() & snapshot['stages'].keys())
 
         try:
-            summary = await summarize_progress_box(snapshot, summarizer_fn=self.summarizer_fn)
+            summary = await summarize_progress_box(snapshot, summarizer_fn=self.summarizer_fn,
+                                                   role=role, state_dir=self.state_dir, model_config=self.model_config)
             # Re-verify work is still active after async LLM call so we never post after final delivery.
             if not still_active():
                 return

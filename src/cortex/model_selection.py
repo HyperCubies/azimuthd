@@ -8,7 +8,6 @@ import inspect
 import json
 import re
 from .contracts import CortexError,Target
-from cortex_harness.agy_models import AGY_FAST_MODEL, AGY_REVIEW_MODEL
 from cortex_harness.availability import default_agy_model
 from cortex_harness.app_server import AsyncJsonlAppServer
 from cortex_harness.common import environment, load_env_value, native_key
@@ -24,78 +23,93 @@ MODEL_NAME=re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]*')
 CLAUDE_MODEL_NAME = re.compile(MODEL_NAME.pattern + r'(?:\[1m\])?')
 
 
-def baseline(base):
-    cfg = base.config
-    backend = cfg.get('preferred_harness', base.harness)
-    route = dict(cfg.get('harnesses', {}).get(backend, {}))
-    if backend == 'claude':
-        route = {k: v for k, v in route.items() if k in ('model', 'effort', 'executable')}
-    if backend == base.harness:
-        for field in ('model', 'effort'):
-            if cfg.get(field) is not None:
-                route.setdefault(field, cfg[field])
-    route['backend'] = backend
-    return route
+from .model_roles import as_choice, choice_spec, make_binding, resolve_effective_model
 
+
+def legacy_binding(session):
+    cfg = session.config
+    preset = cfg.get('session_choice')
+    if cfg.get('model_binding') and not preset:
+        return cfg['model_binding']
+    backend = cfg.get('preferred_harness') or session.harness
+    choice = None
+    if isinstance(preset, dict) and preset.get('backend') and preset.get('model'):
+        choice = preset
+    else:
+        route = dict((cfg.get('harnesses') or {}).get(backend) or {})
+        if backend == session.harness:
+            route.update({k: cfg[k] for k in ('model', 'effort', 'provider', 'context_window', 'max_tokens')
+                          if cfg.get(k) is not None})
+        choice = {**route, 'backend': backend}
+    return make_binding(choice_spec({**choice, 'model': choice.get('model') or 'default'}),
+                        'explicit' if preset else 'session:legacy', pinned=bool(preset))
+
+
+def baseline(base):
+    binding = legacy_binding(base)
+    return as_choice(choice_spec(binding), binding.get('source', 'session'), binding.get('role'))
+
+
+def _routes(store):
+    table = getattr(store, 'event_route_table', None)
+    return table if callable(getattr(table, 'model', None)) else None
 
 
 def default_choice(store, base, target):
-    row = store.db.execute('SELECT choice FROM model_defaults WHERE platform=? AND channel=?',
-                           (target.platform, target.channel)).fetchone()
-    # A persisted NULL explicitly resets to inherited baseline, not the old file.
-    chosen = json.loads(row['choice']) if row and row['choice'] is not None else None
-    if row is None:
-        chosen = base.config.get('channel_choice')
-    if chosen is None:
-        return base.config.get('inherited_model_choice') or baseline(base)
-    if not isinstance(chosen, dict) or not chosen.get('backend') or not isinstance(chosen.get('model'), str):
-        raise ValueError('invalid channel model choice')
-    return dict(chosen)
+    table = _routes(store)
+    if table:
+        data = table.data
+        choice = table.model(target.platform, target.channel)
+        if data['schema_version'] == 3 or choice[1] != 'model_roles:default':
+            return as_choice(*choice)
+    # An old durable row can still carry the accepted inherited choice.
+    # It is read-only compatibility, never projected onto a new session.
+    inherited = base.config.get('inherited_model_choice')
+    if isinstance(inherited, dict) and inherited.get('backend') and inherited.get('model'):
+        return {**inherited, 'source': 'session:legacy'}
+    return baseline(base)
 
 
 def resolve_source_model_choice(store, base):
-    """Resolve the live model choice bound to ``base``'s source channel/group or session."""
-    cfg = base.config or {}
-    session_choice = cfg.get('session_choice')
-    if isinstance(session_choice, dict) and session_choice.get('backend') and isinstance(session_choice.get('model'), str):
-        return dict(session_choice)
-    target = base.target
-    if target and target.platform and target.channel and not target.thread:
-        row = store.db.execute(
-            'SELECT choice FROM model_defaults WHERE platform=? AND channel=?',
-            (target.platform, target.channel),
-        ).fetchone()
-        if row is not None:
-            if row['choice'] is not None:
-                chosen = json.loads(row['choice'])
-                if not isinstance(chosen, dict) or not chosen.get('backend') or not isinstance(chosen.get('model'), str):
-                    raise ValueError('invalid channel model choice')
-                return dict(chosen)
-            reset_choice = cfg.get('inherited_model_choice') or baseline(base)
-            return dict(reset_choice) if isinstance(reset_choice, dict) and reset_choice.get('model') else None
-    if base.harness != cfg.get('preferred_harness', base.harness):
-        return None
-    channel_choice = cfg.get('channel_choice')
-    if isinstance(channel_choice, dict) and channel_choice.get('backend') and isinstance(channel_choice.get('model'), str):
-        return dict(channel_choice)
-    base_route = baseline(base)
-    return dict(base_route) if base_route.get('model') else None
+    """A live conversation takes its binding; a provisioning template takes the route."""
+    if base.config.get('channel_template') or (not base.target.thread and not base.config.get('model_binding') and not base.config.get('session_choice')):
+        if _routes(store) is not None or base.config.get('channel_template'):
+            return default_choice(store, base, base.target)
+        if base.harness != base.config.get('preferred_harness', base.harness):
+            return {'backend':base.harness, **{k:base.config[k] for k in ('model','effort','provider') if base.config.get(k)}}
+        return baseline(base)
+    return dialogue_choice(store, base)
 
+
+def bind_choice(session, route, *, pinned=False):
+    cfg = deepcopy(session.config)
+    cfg['model_binding'] = make_binding(choice_spec(route), route.get('source') or
+                                        ('explicit' if pinned else 'session'), route.get('role'), pinned=pinned)
+    for key in ('session_choice', 'channel_choice', 'inherited_model_choice', 'model_switch_after_turn'):
+        cfg.pop(key, None)
+    return replace(session, config=cfg)
 
 
 def apply_choice(session, route, *, bind=False):
-    cfg = deepcopy(session.config)
+    cfg = deepcopy((bind_choice(session, route, pinned=True) if bind else session).config)
     backend = route['backend']
     route_fields = ('model', 'effort', 'provider', 'context_window', 'max_tokens')
     for field in route_fields:
         cfg.pop(field, None)
+    previous_backend_cfg = (cfg.get('harnesses') or {}).get(session.harness, {})
+    if backend != session.harness:
+        for field in ('environment', 'agy_home'):
+            if field in previous_backend_cfg:
+                cfg.pop(field, None)
     backend_cfg = cfg.setdefault('harnesses', {}).setdefault(backend, {})
     for field in route_fields:
         backend_cfg.pop(field, None)
     for field, value in backend_cfg.items():
         cfg[field] = value
     for field, value in route.items():
-        if field in ('backend', 'display_name'):
+        if field in ('backend', 'display_name', 'source', 'role', 'pinned', 'fallbacks', 'no_fallback'):
+            continue
+        if field == 'model' and value == 'default':
             continue
         if field == 'executable':
             cfg[backend + '_executable'] = value
@@ -103,13 +117,16 @@ def apply_choice(session, route, *, bind=False):
             cfg[field] = value
         backend_cfg[field] = value
     cfg['preferred_harness'] = backend
-    if bind and route.get('model'):
-        cfg['session_choice'] = {k: v for k, v in route.items() if k != 'display_name'}
+    cfg.pop('model_fallbacks', None)
+    if 'fallbacks' in route:
+        cfg['model_fallbacks'] = route['fallbacks']
     from cortex_harness.availability import reconcile_fallback_harnesses
-    reconcile_fallback_harnesses(cfg, harness=backend, backend=backend, model=route.get('model'))
+    reconcile_fallback_harnesses(cfg, harness=backend, backend=backend, model=route.get('model'),
+                                 explicit_disable=route.get('no_fallback') or route.get('fallbacks') == [])
     native=session.native_session_id
     old_key = native_key(session.harness, session.config)
-    cfg.pop('agy_account_id', None)
+    if backend != session.harness or cfg.get('provider') != session.config.get('provider'):
+        cfg.pop('agy_account_id', None)
     new_key = native_key(backend, cfg)
     if new_key != old_key:
         if native:cfg.setdefault('native_sessions',{})[old_key]=native
@@ -128,48 +145,33 @@ def qq_group_dialogue(session):
 
 
 def dialogue_choice(store, session):
-    """Read the current binding, including when input was queued before the switch."""
-    choice = session.config.get('session_choice')
-    if choice or not qq_group_dialogue(session):
-        return choice
-    row = store.db.execute("SELECT choice FROM model_defaults WHERE platform='qq' AND channel=?",
-                           (session.target.channel,)).fetchone()
-    if row is not None:
-        return json.loads(row[0]) if row[0] else session.config.get('inherited_model_choice')
-    return session.config.get('channel_choice')
+    binding = legacy_binding(session)
+    table = _routes(store)
+    if table:
+        spec, _, role = table.model(session.target.platform, session.target.channel, binding=binding)
+        return as_choice(spec, 'session', role)
+    return baseline(session)
 
 
-def sync_qq_dialogues(store, root, choice):
-    """Called inside the group-default transaction, before its success receipt."""
-    rows = store.db.execute(
-        'SELECT session_id,default_mode FROM sessions WHERE session_id=? OR session_id GLOB ?',
-        (root.session_id, root.session_id + ':s:*')).fetchall()
-    for sid, mode in rows:
-        original = session = store.session(sid)
-        if not qq_group_dialogue(session):
-            continue
-        cfg = dict(session.config)
-        if sid == root.session_id:
-            # Older group commands stored an extra pin on the root.
-            cfg.pop('session_choice', None)
-        elif cfg.get('session_choice'):
-            continue
-        cfg.setdefault('inherited_model_choice', baseline(session))
-        selected = choice or cfg['inherited_model_choice']
-        active = store.active_turn(sid)
-        cfg.pop('model_switch_after_turn', None)
-        if active and (session.harness != selected['backend'] or any(
-                session.config.get(key) != selected.get(key) for key in ('model', 'provider', 'effort'))):
-            cfg['model_switch_after_turn'] = active['turn_id']
-        session = replace(session, config=cfg)
-        if not active:
-            session = apply_choice(session, selected)
-        if session != original:
-            store.put_session(session, default_mode=mode)
+def refresh_model(store, session, *, new=False, override=None, reset=False):
+    choice = override or (default_choice(store, session, session.target) if new or reset else dialogue_choice(store, session))
+    pinned = bool(override) or (not new and not reset and legacy_binding(session).get('pinned', False))
+    if not new and not reset and not override:
+        choice = {**choice, 'source': legacy_binding(session)['source']}
+    changed = bind_choice(session, choice, pinned=pinned)
+    if store.active_turn(session.session_id):
+        return changed
+    if not (new or reset or override):
+        old = legacy_binding(session)
+        if choice_spec(choice) == choice_spec(old) and not session.config.get('session_choice'):
+            # A presentation refresh never rewrites the actual native route
+            # adopted by a completed fallback.
+            return changed
+    return apply_choice(changed, choice)
 
 
 def retired_choice_replacement(session):
-    choice = session.config.get('session_choice') or baseline(session)
+    choice = baseline(session)
     name = choice.get('provider')
     if choice.get('backend') != 'dsh':
         return None
@@ -269,7 +271,7 @@ async def catalogs(session):
     except Exception as exc:
         notes.append('DSH live catalog unavailable: ' + type(exc).__name__)
     for model in DSH_MODELS:
-        choices.setdefault(model, {'backend': 'dsh', 'model': model})
+        choices.setdefault(model, {'backend': 'dsh', 'model': model, 'catalog_static_fallback': True})
     claude = (claude_config(cfg) if session.harness == 'claude'
               else cfg.get('harnesses', {}).get('claude'))
     model = (claude.get('model') or 'default') if isinstance(claude, dict) else None
@@ -287,10 +289,6 @@ async def read_catalog(session, injected):
 
 
 def channel_base(store, session, target):
-    # Slack threads carry the channel's configured baseline, independently of
-    # any historical channel conversation or another thread's model choice.
-    if session.target.platform=='slack' and session.config.get('inherited_model_choice'):
-        return apply_choice(session,session.config['inherited_model_choice'])
     # Logical ancestry is authoritative when several sessions share an IM target.
     seen=set()
     while session.config.get('parent_session_id'):
@@ -312,21 +310,14 @@ def channel_base(store, session, target):
 
 
 # Preserve established aliases even when a catalog is only partly read.
-MODEL_ALIASES = {
-    # Retired subscription Flash/Argon shorthands move to their active defaults.
-    '3.8f': AGY_FAST_MODEL,
-    '4': AGY_REVIEW_MODEL,
-    'orch': 'gemini-pro-orchestrator',
-    'orchestrator': 'gemini-pro-orchestrator',
-    'orch-c': 'gemini-pro-orchestrator',
-    'orch-carbon': 'gemini-pro-orchestrator',
-    'orchestrator-carbon': 'gemini-pro-orchestrator',
-    'orch-a': 'gemini-pro-orchestrator-argon',
-    'orch-argon': 'gemini-pro-orchestrator-argon',
-    'orchestrator-argon': 'gemini-pro-orchestrator-argon',
+# Match the shorthand to the live catalog, not to a preinstalled model ID.
+_SHORT_ALIAS_SHAPES = {
+    '4': re.compile(r'gemini-(?:4)-hydrogen-medium'),
+    '3.8f': re.compile(r'gemini-\d+(?:\.\d+)*-neon-medium'),
 }
 SUPPORTED_HARNESSES = ('codex', 'agy', 'dsh', 'claude')
-DSH_MODELS = ('deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner')
+from cortex_harness.dsh_provider import DEFAULT_DSH_MODEL
+DSH_MODELS = (DEFAULT_DSH_MODEL, 'deepseek-chat', 'deepseek-reasoner')
 
 
 def dsh_catalog():
@@ -509,13 +500,23 @@ def default_harness_choice(store, session, target, harness):
         for field in ('model', 'effort'):
             if cfg.get(field) is not None:
                 route.setdefault(field, cfg[field])
+    table = _routes(store)
+    if table:
+        from .model_roles import role_spec
+        for role in ('default', 'worker', 'fast', 'distill', 'review'):
+            option = role_spec(table.data, role)
+            if option['harness'] == harness:
+                for key in ('model', 'effort', 'provider', 'executable'):
+                    if option.get(key) is not None:
+                        route.setdefault(key, option[key])
+                break
     if harness == 'agy':
-        route.setdefault('model', default_agy_model(cfg))
+        route.setdefault('model', default_agy_model(cfg) or 'default')
         route.setdefault('executable', cfg.get('agy_executable', paths.resolve_agy_executable()))
     elif harness == 'dsh':
         route.setdefault('model', 'deepseek-flash')
     elif harness == 'codex':
-        route.setdefault('model', (cfg.get('model') if session.harness == 'codex' else None) or 'gpt-6.1-sol')
+        route.setdefault('model', (cfg.get('model') if session.harness == 'codex' else None) or 'default')
     elif harness == 'claude':
         route.setdefault('model', 'default')  # Claude CLI resolves its native default.
     route['backend'] = harness
@@ -526,8 +527,6 @@ def _configured_choices(store, session, target):
     cfg = session.config
     executable = cfg.get('agy_executable', paths.resolve_agy_executable())
     known = {}
-    for canonical in MODEL_ALIASES.values():
-        known[canonical] = {'backend': 'agy', 'model': canonical, 'executable': executable}
     for dsh_model in DSH_MODELS:
         known[dsh_model] = {'backend': 'dsh', 'model': dsh_model}
     for b_name, b_cfg in (cfg.get('harnesses') or {}).items():
@@ -553,6 +552,14 @@ def _configured_choices(store, session, target):
 async def resolve_spawn_choice(store, session, *, target=None, model=None, harness=None, catalog=None):
     harness = harness.strip().lower() if isinstance(harness, str) and harness.strip() else None
     model = model.strip() if isinstance(model, str) and model.strip() else None
+    if model and model.startswith('role:'):
+        from .model_roles import DEFAULT_ROLES, normalize_spec, resolve_spec
+        table = _routes(store)
+        roles = table.data['model_roles'] if table else DEFAULT_ROLES
+        spec, role = resolve_spec(normalize_spec(model), roles)
+        if harness and harness != spec['harness']:
+            raise ValueError('model_backend_mismatch')
+        return as_choice(spec, 'explicit', role)
     if model:
         for sep in ('/', ':'):
             prefix, found, rest = model.partition(sep)
@@ -582,8 +589,7 @@ async def resolve_spawn_choice(store, session, *, target=None, model=None, harne
             return {'backend': 'dsh', 'model': canonical}
     if catalog is None:
         fast = _configured_choices(store, session, target)
-        token = MODEL_ALIASES.get(model.lower(), model).lower()
-        exact = [name for name in fast if name.lower() == token]
+        exact = model_matches(model, fast) if model.lower() in _SHORT_ALIAS_SHAPES else [name for name in fast if name.lower() == model.lower()]
         if len(exact) == 1:
             chosen = dict(fast[exact[0]])
             if harness and chosen.get('backend') != harness:
@@ -614,12 +620,11 @@ def _forms(model):
     name = model.lower()
     short = re.sub(r'^(?:gpt|gemini|claude|deepseek)-', '', name)
     forms = [short] if short != name else []
-    if name == 'deepseek-flash':
+    if name == DEFAULT_DSH_MODEL:
         forms.insert(0, 'dsh')
-    elif name == 'gemini-pro-orchestrator':
-        forms = ['orch', 'orchestrator', 'orch-c', 'orch-carbon', 'orchestrator-carbon', *forms]
-    elif name == 'gemini-pro-orchestrator-argon':
-        forms = ['orch-a', 'orch-argon', 'orchestrator-argon', *forms]
+    elif re.fullmatch(r'gemini-pro-orchestrator(?:-argon)?', name):
+        forms.extend(('orch-a', 'orch-argon', 'orchestrator-argon') if name.endswith('-argon')
+                       else ('orch', 'orchestrator', 'orch-c', 'orch-carbon', 'orchestrator-carbon'))
     gpt_match = re.fullmatch(r'gpt-(\d+(?:\.\d+)*)-(.+)', name)
     if gpt_match:
         version, family = gpt_match.groups()
@@ -647,6 +652,7 @@ def _forms(model):
         forms.insert(0, stem + (EFFORT_ABBREVS[effort] if effort else '') + billing)
         if effort == 'medium':
             forms.insert(0, stem + billing)
+    forms.extend(key for key, shape in _SHORT_ALIAS_SHAPES.items() if shape.fullmatch(name))
     return list(dict.fromkeys(forms))
 
 
@@ -660,9 +666,8 @@ def model_matches(requested, choices):
     exact = [name for name in choices if name.lower() == token]
     if exact:
         return exact
-    if token in MODEL_ALIASES:
-        pinned = [name for name in choices if name.lower() == MODEL_ALIASES[token]]
-        return pinned if pinned else [name for name in choices if token in _forms(name)]
+    if token in _SHORT_ALIAS_SHAPES:
+        return [name for name in choices if _SHORT_ALIAS_SHAPES[token].fullmatch(name.lower())]
     aliases = [name for name in choices if token in _forms(name)]
     if aliases:
         return aliases

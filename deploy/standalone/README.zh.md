@@ -33,3 +33,41 @@ Slack 和 QQ 沿用现有频道／群组配置结构。本地平台也使用同�
 本地定时**干跑**。安装前需改成实际路径；初始化不会复制或启用它们。
 真实派发需要配置任务并满足执行器授权（Task API 还需有效租约），不要在
 cron 或 unit 中写入 task token。
+
+## 富排版
+
+wheel 自带渲染源码，不捆绑 Node 依赖、Chromium 或 Emoji 字体。
+
+```sh
+pip install 'azimuthd[rendering]'
+azimuthctl init --data-dir ./demo
+export CORTEX_DATA_DIR="$PWD/demo"
+azimuthctl render setup
+azimuthctl render status --json
+azimuthctl serve
+# 在使用相同数据目录的另一个终端中：
+md-render render report.md --layout landscape -o ./images
+```
+
+安装需要 Node.js 22.12+、npm 和 Chromium 的[系统依赖](https://playwright.dev/docs/browsers)。
+最小 Linux 镜像还需安装 CJK 字体（如 Noto Sans CJK）。浏览器会按系统查找字体，
+也可用 `RENDER_SERVICE_SANS_FONT`、`RENDER_SERVICE_CJK_FONT`、
+`RENDER_SERVICE_MONO_FONT` 指定本机字体族。安装器下载并校验
+[Noto Emoji COLRv1](https://github.com/googlefonts/noto-emoji/tree/v2.051/fonts)，
+按 [OFL 1.1](../../src/cortex/rendering/service_assets/Noto-Emoji-OFL.txt) 授权；
+实际渲染不访问 Mermaid CDN。
+
+离线时用 `render setup --chromium PATH --emoji-font PATH` 复用现有文件，并
+预填锁定依赖对应的 npm 缓存后设置 `npm_config_offline=true`。仅字体下载失败时
+会明确报告回退到系统 Emoji。默认运行时位于 `<data_dir>/render-runtime`，
+用 `CORTEX_RENDER_RUNTIME_DIR` 或 `--runtime-dir` 可覆盖。
+
+`azimuthctl serve` 在可用时自动启动本机渲染器、退出时回收；未安装仍能正常
+处理文本。端口默认由系统选取，也可用 `renderer_port` 固定。显式
+`renderer_url` 优先，`renderer_enabled: false` 则关闭自动启动。
+独立部署可用 `azimuthctl render serve --port 18186` 并为各 Slack/QQ
+进程配置 `renderer_url`；Slack 局部公式默认发现同一份源码和运行时。
+
+默认 Compose 镜像仍不安装浏览器。可通过 `renderer_url` 接入私网渲染器，
+或在自定义镜像中安装 Node/Chromium 依赖后，以服务用户运行 setup。
+不要把无认证的渲染端口暴露到公网。

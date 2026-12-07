@@ -8,7 +8,8 @@ from uuid import uuid4
 from cortex.routes import generation_key
 from cortex.paths import resolve_codex_executable
 from cortex.contracts import Session, Target
-from cortex.model_selection import apply_choice, baseline, default_choice, dialogue_choice
+from cortex.model_selection import refresh_model
+from cortex_harness.dsh_provider import DEFAULT_DSH_MODEL
 from cortex.native_bindings import assemble_session, binding_environment
 from cortex_harness.availability import default_agy_model, default_fallbacks, reconcile_fallback_harnesses
 from cortex_qq.configs.qq import (
@@ -38,7 +39,10 @@ def _sync_policy(cfg, route):
 
 def resolved_route(routes, gid, route=None):
     route = route if route is not None else routes.qq_group(gid)
-    return {**route, **routes.session_policy('qq', gid)} if route else None
+    if not route:
+        return None
+    data = getattr(routes, 'data', {})
+    return {**route, **routes.session_policy('qq', gid), 'model_roles': data.get('model_roles', {})}
 
 
 def qq_session_key(group_id, route, thread=None):
@@ -227,7 +231,7 @@ def _build_persistent_qq_base(
     if existing and Path(existing.workspace).resolve() != Path(route['workspace']).resolve():
         raise ValueError('QQ route would move an existing workspace binding: ' + sid)
     generation = route.get('workspace_generation')
-    primary_agent = str(route.get('agent') or 'codex')
+    primary_agent = str((route.get('_model_spec') or {}).get('harness') or route.get('agent') or 'codex')
     agent = existing.harness if existing else primary_agent
     native = existing.native_session_id if existing else (None if is_subthread or generation else route.get('initial_native_session_id'))
     codex_cfg = dict(route.get('codex') or {})
@@ -237,8 +241,10 @@ def _build_persistent_qq_base(
         codex_home=(existing.config.get('codex_home') if existing else None) or codex_cfg.get('home') or str(Path.home() / '.codex'),
     )
     state_dir = str(defaults.get('state_dir') or Path(store.path).resolve().parent)
-    selected = agy_cfg if agent == 'agy' else codex_cfg
-    initial_model = selected.get('model') or (default_agy_model(defaults, route) if agent == 'agy' else None)
+    selected = agy_cfg if agent == 'agy' else {} if agent == 'dsh' else codex_cfg
+    initial_model = selected.get('model') or (
+        default_agy_model(defaults, route) if agent == 'agy' else
+        defaults.get('dsh_model') or DEFAULT_DSH_MODEL if agent == 'dsh' else None)
     cfg: dict[str, Any] = {
         **(existing.config if existing else {}),
         **({'workspace_generation': generation} if generation else {}),
@@ -324,6 +330,7 @@ def _build_persistent_qq_base(
         semi_public=is_semi_public,
     )
     session = assemble_session(sid, target, str(route['workspace']), agent, native, cfg, existing=existing, state_dir=state_dir)
+    session = refresh_model(store, session, new=existing is None)
     if persist:
         mode = store.db.execute('SELECT default_mode FROM sessions WHERE session_id=?', (sid,)).fetchone()[0] if existing else cfg.get('input_mode', 'steer')
         store.put_session(session, default_mode=mode)
@@ -345,11 +352,13 @@ def _sync_update_owners(cfg, route, root):
     configured = route.get('owner_user_ids', root.get('owner_user_ids')) or ()
     if isinstance(configured, (str, int)):
         configured = (configured,)
-    single = route.get('qq_owner_user_id') or root.get('qq_owner_user_id') or route.get(
+    single = route.get('qq_owner_user_id') or root.get('qq_owner_user_id') or cfg.get('qq_owner_user_id') or route.get(
         'owner_user_id', root.get('owner_user_id'))
-    ids = sorted({str(v) for v in (*configured, single) if str(v).isdigit()})
+    gateway_owner = ((root.get('providers') or {}).get('qq') or {}).get('owner_user_id')
+    ids = sorted({str(v) for v in (*configured, single, gateway_owner) if str(v).isascii() and str(v).isdecimal()})
     cfg['owner_user_ids'] = ids
-    cfg.pop('owner_user_id', None)
+    # owner_user_id, together with team_id, identifies the preference registry.
+    # The update command must not use that field as a QQ sender identity.
 
 
 def _enrich_qq_session_config(
@@ -392,6 +401,8 @@ def _enrich_qq_session_config(
         visible_source_groups=binding.visible_source_groups,
         contextual_social_replies=binding.contextual_social_replies,
         model_list_enabled=binding.model_list_enabled,
+        qq_control_owners=tuple(sorted(binding.authorized_senders or config.authorized_senders)),
+        allow_member_calibration=bool(route.get('allow_member_calibration', getattr(binding, 'allow_member_calibration', False))),
         public_owner_model_switch=binding.public_owner_model_switch,
         transfer_limit_bytes=config.public_task_transfer_limit_bytes if binding.is_public else None,
     )
@@ -412,10 +423,18 @@ def _enrich_qq_session_config(
         cfg['native_http_client'] = client
     else:
         cfg.pop('native_http_client', None)
-    for key in ('custom_providers', 'mcp_image_max_bytes', 'voice', 'data_dir', 'state_dir', 'voice_model',
+    for key in ('custom_providers', 'mcp_image_max_bytes', 'voice', 'data_dir', 'state_dir', 'voice_model', 'dreaming_config',
                 'voice_local_model', 'voice_timeout', 'deepseek_api_key_file', 'dsh_api_key_file'):
         if key in root:
             cfg.setdefault(key, root[key])
+    if (registry := getattr(config, 'preference_learning', None)) and registry.enabled:
+        from .configuration import registry_config_for
+        cfg.update(registry_config_for(config), profile_channel=gid)
+    else:
+        # Standalone init provisions preferences without a QQ learning worker.
+        for key in ('profile_preferences_file', 'team_id', 'owner_user_id'):
+            if root.get(key):
+                cfg.setdefault(key, root[key])
 
     if not binding.is_public:
         from .native_policy import prepare_private
@@ -481,7 +500,7 @@ def _enrich_qq_session_config(
             **(cfg.get('harnesses') if isinstance(cfg.get('harnesses'), dict) else {}),
             'codex': {'environment': env, 'model': config.codex.model, 'effort': config.codex.effort},
             'agy': {'environment': agy_env, 'model': config.agy.model or default_agy_model(root, route), 'effort': config.agy.effort},
-            'dsh': {'environment': env, 'model': cfg.get('dsh_model') or 'deepseek-flash'},
+            'dsh': {'environment': env, 'model': cfg.get('dsh_model') or DEFAULT_DSH_MODEL},
         }
         if base.harness == 'agy':
             cfg['environment'] = agy_env
@@ -515,10 +534,10 @@ def _enrich_qq_session_config(
 
 
 def build_session(core, route, config, root, *, request_key=None, source_context=None,
-                  persist=True, session_id=None):
+                  persist=True, session_id=None, calibration_actor=None):
     gid = str(route['group_id'])
     binding = config.bindings[gid]
-    ephemeral = route.get('session_mode') == 'per_request'
+    ephemeral = route.get('session_mode') == 'per_request' or calibration_actor is not None
     if ephemeral and request_key:
         row = core.db.execute(
             "SELECT session_id FROM inbox WHERE source_key=? AND json_extract(target,'$.platform')='qq' AND json_extract(target,'$.channel')=? ORDER BY created LIMIT 1",
@@ -532,10 +551,13 @@ def build_session(core, route, config, root, *, request_key=None, source_context
     else:
         # Inbox source_key, rather than a content digest, is the stable retry
         # identity. A new independent request gets its own native conversation.
-        sid = session_id or ('qq:' + gid + ':req:' + uuid4().hex)
+        sid = (f'qq:{gid}:calibration:{calibration_actor}' if calibration_actor is not None
+               else session_id or ('qq:' + gid + ':req:' + uuid4().hex))
         agent = binding.agent
         selected = config.agy if agent == 'agy' else config.codex
-        env = converted['environment']
+        env = dict(converted['environment'])
+        if agent == 'agy' and config.agy and config.agy.home:
+            env['HOME'] = str(config.agy.home)
         home = converted['codex'].get('home')
         cfg = {
             'public': binding.is_public,
@@ -543,7 +565,7 @@ def build_session(core, route, config, root, *, request_key=None, source_context
             'idle_seconds': 0,
             'codex_home': home,
             'environment': env,
-            'model': ((root.get('dsh_model') or 'deepseek-flash') if agent == 'dsh'
+            'model': ((root.get('dsh_model') or DEFAULT_DSH_MODEL) if agent == 'dsh'
                       else selected.model or (default_agy_model(root, route) if agent == 'agy' else None)),
             'effort': None if agent == 'dsh' else selected.effort,
             'codex_executable': str(config.codex.executable),
@@ -562,16 +584,18 @@ def build_session(core, route, config, root, *, request_key=None, source_context
         source_context=source_context,
     )
     session = replace(base, config=cfg)
-    if ephemeral:
-        cfg['inherited_model_choice'] = baseline(session)
-        session = replace(session, config=cfg)
-    chosen = cfg.get('session_choice')
-    if chosen is None and ephemeral:
-        chosen = default_choice(core, session, session.target)
-    if chosen is None and not ephemeral:
-        chosen = dialogue_choice(core, session)
-    if chosen is not None and not core.active_turn(session.session_id):
-        session = apply_choice(session, chosen)
+    if calibration_actor is not None:
+        session = replace(session, config={**cfg, 'calibration_control_only': True})
+    if ephemeral and route.get('_model_spec'):
+        from cortex.model_roles import as_choice
+        from cortex.model_selection import apply_choice, bind_choice
+        selected = as_choice(route['_model_spec'], f'route:qq:{gid}')
+        if callable(getattr(getattr(core, 'event_route_table', None), 'model', None)):
+            session = refresh_model(core, session, new=True)
+        else:
+            session = apply_choice(bind_choice(session, selected), selected)
+    else:
+        session = refresh_model(core, session, new=ephemeral)
     if not persist:
         return session
     mode = core.db.execute('SELECT default_mode FROM sessions WHERE session_id=?', (session.session_id,)).fetchone() if not ephemeral else None
@@ -643,51 +667,22 @@ def build_subthread_session(
         for field in WORK_STATE:
             cfg.pop(field, None)
         fresh = replace(base, native_session_id=None, config=cfg)
-        inherited = baseline(fresh)
-        fresh = replace(fresh, config={**fresh.config, 'inherited_model_choice': inherited})
-        chosen = dict(model_choice) if model_choice is not None else default_choice(core, fresh, Target('qq', gid))
-        if chosen is not None:
-            fresh = apply_choice(fresh, chosen)
-            if model_choice is not None:
-                fresh = replace(fresh, config={**fresh.config, 'session_choice': dict(chosen)})
-        session = fresh
+        session = refresh_model(core, fresh, new=True, override=model_choice)
     else:
-        session = replace(base, config=cfg)
-        if model_choice is not None:
-            chosen = dict(model_choice)
-            session = replace(session, config={**session.config, 'session_choice': chosen})
+        updated = replace(base, config=cfg)
+        table = getattr(core, 'event_route_table', None)
+        if clear_model_choice and not callable(getattr(table, 'model', None)):
+            from cortex.model_selection import apply_choice, bind_choice
+            backend = str(converted.get('agent') or 'codex')
+            options = converted.get(backend) or {}
+            baseline = {'backend': backend, 'model': options.get('model') or 'default',
+                        **({'effort':options['effort']} if options.get('effort') else {}),
+                        'source':'compatibility'}
+            session = bind_choice(updated, baseline)
             if not core.active_turn(sid):
-                session = apply_choice(session, chosen)
-        elif clear_model_choice:
-            next_cfg = dict(session.config)
-            next_cfg.pop('session_choice', None)
-            session = replace(session, config=next_cfg)
-            if not core.active_turn(sid):
-                chosen = default_choice(core, session, Target('qq', gid))
-                if chosen is not None:
-                    session = apply_choice(session, chosen)
-                else:
-                    primary_agent = str(converted.get('agent') or 'codex')
-                    sel_cfg = dict((converted.get('agy') if primary_agent == 'agy' else converted.get('codex')) or {})
-                    route_model = sel_cfg.get('model') or (default_agy_model(root_cfg, converted) if primary_agent == 'agy' else None)
-                    refreshed_cfg = {
-                        **session.config,
-                        'preferred_harness': primary_agent,
-                        'model': route_model,
-                        'effort': sel_cfg.get('effort'),
-                    }
-                    reconcile_fallback_harnesses(
-                        refreshed_cfg,
-                        harness=primary_agent,
-                        backend=primary_agent,
-                        model=route_model,
-                        explicit_disable=(converted.get('fallback_harnesses') == []),
-                    )
-                    session = replace(session, harness=primary_agent, config=refreshed_cfg)
-        elif not core.active_turn(sid):
-            selected = dialogue_choice(core, session)
-            if selected is not None:
-                session = apply_choice(session, selected)
+                session = apply_choice(session, baseline)
+        else:
+            session = refresh_model(core, updated, override=model_choice, reset=clear_model_choice)
 
     mode_row = core.db.execute('SELECT default_mode FROM sessions WHERE session_id=?', (sid,)).fetchone() if existing else None
     core.put_session(session, default_mode=mode_row[0] if mode_row else session.config.get('input_mode', 'steer'))
@@ -744,36 +739,8 @@ def refresh_public_session(
         ephemeral=bool(session.config.get('ephemeral', True)),
         source_context={'origin': 'qq'},
     )
-    # Preserve Turn 1's existing session_choice / native_sessions / reply_to_message_id
-    for preserved in ('session_choice', 'native_sessions', 'reply_to_message_id'):
-        if preserved in session.config:
-            cfg[preserved] = session.config[preserved]
-    agent = binding.agent
-    selected = config.agy if agent == 'agy' else config.codex
-    cfg['turn_timeout'] = _qq_turn_timeout(agent, session_route(route, config))
-    route_baseline: dict[str, Any] = {
-        'backend': agent,
-        'model': (
-            ((root or {}).get('dsh_model') or 'deepseek-flash')
-            if agent == 'dsh'
-            else (selected.model or (default_agy_model(root or {}, route) if agent == 'agy' else None))
-        ),
-    }
-    if agent != 'dsh' and selected is not None and selected.effort:
-        route_baseline['effort'] = selected.effort
-    if agent == 'agy' and config.agy and config.agy.executable:
-        route_baseline['executable'] = str(config.agy.executable)
-    cfg['inherited_model_choice'] = route_baseline
-    updated = replace(session, config=cfg)
-    if not core.active_turn(session.session_id):
-        chosen = cfg.get('session_choice') or default_choice(core, updated, updated.target)
-        if chosen is not None and (
-            updated.harness != chosen.get('backend')
-            or updated.config.get('model') != chosen.get('model')
-            or updated.config.get('provider') != chosen.get('provider')
-            or updated.config.get('effort') != chosen.get('effort')
-        ):
-            updated = apply_choice(updated, chosen)
+    cfg['turn_timeout'] = _qq_turn_timeout(session.harness, session_route(route, config))
+    updated = refresh_model(core, replace(session, config=cfg))
     mode_row = core.db.execute('SELECT default_mode FROM sessions WHERE session_id=?', (session.session_id,)).fetchone()
     core.put_session(updated, default_mode=mode_row[0] if mode_row else cfg.get('input_mode', 'steer'))
     return core.session(session.session_id)
@@ -782,9 +749,11 @@ def refresh_public_session(
 class QQBindings:
     def __init__(self, core, routes, root=None):
         self.core, self.routes, self.root = core, routes, root or routes.defaults
+        if callable(getattr(routes, 'model', None)):
+            self.core.event_route_table = routes
 
     def _parsed_config(self, route: dict[str, Any]):
-        if route.get('configuration'):
+        if route.get('configuration') or route.get('_schema_v3'):
             from .configuration import parse_route
             return parse_route(route, self.root)
         return None

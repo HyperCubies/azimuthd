@@ -15,7 +15,7 @@ async function main() {
   const serviceRequire = createRequire(path.join(input.service_root, "package.json"));
   const katex = serviceRequire("katex");
   const { mathStyles } = serviceRequire("./markdown.js");
-  const runtimeRequire = createRequire(fs.realpathSync(input.playwright_entrypoint));
+  const runtimeRequire = input.playwright_entrypoint ? createRequire(fs.realpathSync(input.playwright_entrypoint)) : serviceRequire;
   const { chromium } = runtimeRequire("playwright-core");
   const elements = input.formulas.map((formula, index) => {
     if (typeof formula.latex !== "string" || !formula.latex.trim() ||

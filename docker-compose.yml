@@ -1,5 +1,8 @@
 services:
   cortex:
+    # The default image is text-only. For rich rendering, use an optional
+    # renderer on the same private network and set renderer_url in config.json,
+    # or supply a custom image with Node/Chromium and run render setup as its user.
     build:
       context: .
       args:

@@ -46,9 +46,10 @@ def send_handoff(plan):
         f"拟迁移 GPU 预约：{bookings}。如列有预约，确认归属迁移后再操作。"
     )
     target = {"platform": "slack", "channel": plan["to_channel"]}
+    selection = [arg for key in ('harness','model') if plan.get(key) for arg in ('--'+key, plan[key])]
     return command_json([
         "cortex-send", "--mode", "c2c", "--destination", "new_thread",
-        "--title", plan["title"], "--harness", plan["harness"], "--model", plan["model"],
+        "--title", plan["title"], *selection,
         "--target-json", json.dumps(target), "--markdown", body, "--max-wait", "60",
     ], timeout=75)
 
@@ -138,8 +139,8 @@ def main(argv=None):
     parser.add_argument("--to-channel", required=True)
     parser.add_argument("--brief-file", type=Path, required=True)
     parser.add_argument("--title", default="阶段接棒")
-    parser.add_argument("--harness", default="codex", choices=("codex", "agy", "dsh"))
-    parser.add_argument("--model", default="gpt-6.2-sol")
+    parser.add_argument("--harness", choices=("codex", "agy", "dsh"))
+    parser.add_argument("--model", help="Override the target channel default")
     parser.add_argument("--transfer-bookings", action="store_true")
     parser.add_argument("--cancel-old-watches", action="store_true")
     parser.add_argument("--dry-run", action="store_true")

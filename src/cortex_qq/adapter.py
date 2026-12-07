@@ -14,5 +14,47 @@ def continuation(path):
     return workspace_continuations(path)
 
 
-ADAPTER = PlatformAdapter('qq', continuation=continuation,
+def normalize_route(*args, **kwargs):
+    from .configuration import normalize_route as normalize
+    return normalize(*args, **kwargs)
+
+
+def check_route(route, root):
+    from .configuration import parse_route
+    return parse_route(route, root)
+
+
+def discover_routes(root):
+    import httpx
+    from .endpoints import gateway_url
+    service = root.get('providers', {}).get('qq', {})
+    url = (service.get('base_url') or gateway_url()).rstrip('/')
+    headers = {}
+    token_file = service.get('credential_file') or (service.get('local_gateway') or {}).get('token_file')
+    if token_file:
+        from pathlib import Path
+        headers['Authorization'] = 'Bearer ' + Path(token_file).read_text().strip()
+    response = httpx.get(url+'/api/groups', headers=headers, timeout=10)
+    if response.status_code != 200:
+        raise ValueError(f'QQ gateway /api/groups returned HTTP {response.status_code}')
+    rows = response.json().get('groups')
+    if not isinstance(rows, dict):
+        raise ValueError('invalid QQ gateway groups response')
+    return rows
+
+
+def mount_task_controls(*args):
+    from .task_controls import mount
+    return mount(*args)
+
+
+def configure_route(*args, **kwargs):
+    from .group_routes import candidate
+    return candidate(*args, **kwargs)
+
+
+ADAPTER = PlatformAdapter('qq', continuation=continuation, normalize_route=normalize_route,
+                         check_route=check_route, discover_routes=discover_routes,
+                         configure_route=configure_route,
+                         mount_task_controls=mount_task_controls,
                          ticks={'recurring.recurrence': ('recurring', recurring)})

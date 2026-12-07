@@ -51,3 +51,19 @@ engineering guidance. The separate `announce_tool_reuse` preference selects
 whether to mention tool reuse, not whether to do it. Public/semipublic guards
 win first; then explicit route/session, channel profile, personal override,
 personal inferred boolean, and default false.
+
+## QQ and self-service help
+
+QQ uses the same confirmation flow: !calibrate or /calibrate (with start,
+status, reset or cancel). Drafts are keyed by group and sender; another
+member's reply cannot change your draft, and replies consumed by the
+questionnaire are not sent to ordinary chat inference. Public groups deny
+all calibration actions by default. Enable allow_member_calibration only
+for groups where members have been told that their messages and cards are
+visible. If the bot receives only mentions, mention it on every answer.
+
+!help integrate in a private workspace shows four ways to personalize:
+preferences, a reusable local script, a connected or scheduled tool, and a
+read-only handoff to an assistant on your own computer. In general chat,
+the assistant can consult the read-only help surface and use your confirmed
+communication style; calibration never changes permissions.
