@@ -55,6 +55,13 @@ def sync(args, plugins):
     generated = links(plugins, args.task_entry, policy=policy, admin_entry=args.admin_entry,
                       controllers={identity for entries in all_routes.values() for identity in entries})
     workspaces = {path: cards(plugins, identities, policy) for path, identities in routes.items()}
+    if getattr(args, 'workspace_cards_only', False):
+        selected = {path: files for path, files in workspaces.items() if 'context-controls.md' in files}
+        if not args.dry_run:
+            for path, files in selected.items():
+                publish(path, files, exchange=exchange)
+        return {'workspace_cards_only': True, 'dry_run': args.dry_run,
+                'workspaces': list(map(str, selected))}
     providers = [provider(p, controller_acl=args.ingress_controller_acl, policy=policy) for p in plugins if p['runtime']['kind'] == 'daemon']
     if len({p['mount'] for p in providers if p['enabled']}) != sum(p['enabled'] for p in providers):
         raise ValueError('Duplicate ingress mount')
@@ -156,6 +163,8 @@ def cli(*, tools, state, ingress_registry, ingress_src, admin_entry):
         i.add_argument('name')
         s = sub.add_parser('sync', help='Compile manifest projections')
         s.add_argument('--dry-run', action='store_true')
+        s.add_argument('--workspace-cards-only', action='store_true',
+                       help='Refresh private Slack workspace Markdown cards without changing launchers or gateway')
         s.add_argument('--ingress-controller-acl', action='store_true',
                        help='emit extended gateway manifests only after ingress is upgraded')
         v = sub.add_parser('verify', help='Verify launcher paths, help latency and gateway health')

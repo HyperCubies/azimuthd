@@ -152,7 +152,7 @@ def _workspace_tools(session):
 _INTEGRATION = (
     '习惯与口径：用 !calibrate（如已开放），或在对话中明确规则和适用条件。',
     '个人脚本／高频流程：发脚本路径、接口说明或口述步骤；经你授权，可封装成当前工作区 bin/ 工具并实测。',
-    '外部工具／定时／事件：可选 Scoped Plugin（.cortex/plugins/）、MCP Server、自定义 Provider、事件订阅或 cortex-watch。'
+    '外部工具／定时／事件：可选 Scoped Plugin（.cortex/plugins/）、MCP Server、自定义 Provider、事件订阅或 azimuthctl watch。'
     'Dreaming 可用 azimuthctl dream init --preset starter --output dreaming.json 建模板，'
     '再用 azimuthctl dream run --config dreaming.json session-digest --dry-run 预览；先验证，再按授权启用。',
     '仅在个人电脑上的文件／软件：这里不能直接读取。可给你一段复制到本机 AI 的任务：'

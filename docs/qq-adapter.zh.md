@@ -13,7 +13,16 @@ Lagrange）。Azimuthd 不安装或操作 QQ 客户端。同一账号和路由�
 
 ## 使用内置 Gateway
 
-1. 运行 `azimuthctl init --data-dir ./qq-state --platform qq --harness dsh`。
+1. 先在 Linux 虚拟环境安装并初始化。示例用已可登录的 Codex CLI；
+   换用其他 Harness 时，先确认服务账号能直接运行它。
+
+   ```sh
+   python3 -m venv .venv
+   . .venv/bin/activate
+   python -m pip install 'azimuthd[qq]'
+   azimuthctl init --data-dir ./qq-state --platform qq --harness codex
+   ```
+
 2. 在生成的 `config.json` 中加入以下配置。HTTP 和 WS 地址换成你自己的桥。
    如桥启用了 Access Token，把它放在配置文件旁的 `onebot.token`，
    使用仅服务账号可读的权限，不放入 Agent 工作区；没有令牌则省略 `onebot_token_file`。
@@ -21,10 +30,6 @@ Lagrange）。Azimuthd 不安装或操作 QQ 客户端。同一账号和路由�
 
 ```json
 {
-  "entrypoints": {
-    "qq-private": "cortex_qq.service:run_private",
-    "qq-public": "cortex_qq.service:run_public"
-  },
   "providers": {
     "qq": {
       "base_url": "http://127.0.0.1:9088",
@@ -36,13 +41,23 @@ Lagrange）。Azimuthd 不安装或操作 QQ 客户端。同一账号和路由�
       "local_gateway": {
         "onebot_http_url": "http://127.0.0.1:3000",
         "onebot_ws_url": "ws://127.0.0.1:3001/",
-        "media_roots": ["/absolute/path/to/bridge-media-cache"],
+        "media_roots": [],
         "media_origins": []
       }
     }
   }
 }
 ```
+
+   NapCat 中确认使用 **OneBot 11 的 WebSocket 服务器（正向 WS）**和
+   **HTTP 服务器**，不是 WebSocket 客户端（反向 WS）。两端推荐在本机绑定，
+   端口以自己的 NapCat 网络配置为准；下表是示例。
+
+   | 配置项 | 连接方向 | 示例 |
+   | --- | --- | --- |
+   | `providers.qq.base_url` | Core／QQ Host → Azimuthd 网关 | `http://127.0.0.1:9088` |
+   | `local_gateway.onebot_http_url` | 网关 → NapCat HTTP 动作（发送／查消息） | `http://127.0.0.1:3000` |
+   | `local_gateway.onebot_ws_url` | 网关 → NapCat 正向 WS（接事件） | `ws://127.0.0.1:3001/` |
 
 3. 在 v3 `routes.json` 的 `platforms.qq.groups` 下添加群。群号是对象的键；
    机器人账号须已在群内。私域工作台：
@@ -70,9 +85,31 @@ Lagrange）。Azimuthd 不安装或操作 QQ 客户端。同一账号和路由�
    私群工作区默认在 `defaults.workspace_root`（缺省 `<data_dir>/workspaces`）下按群分开；
    公开群使用独立的 `<data_dir>/public/<group_id>/{workspace,codex-home,agy-home}`。
 
-4. 启动 Gateway、Core、Worker 和对应访问类型的 QQ Host。用网关
-   `/health` 与 `/api/groups` 核实连接与群。内置网关热读收集名单，
-   不重连 OneBot；接外置网关时仍需确保网关采集对应群。
+4. 在四个终端分别激活同一个虚拟环境，从同一个目录按顺序启动：
+
+   ```sh
+   azimuth-qq-gateway --config ./qq-state/config.json
+   azimuthctl service --config ./qq-state/config.json
+   azimuthctl workers --config ./qq-state/config.json
+   azimuthctl qq-private --config ./qq-state/config.json
+   ```
+
+   网关 `http://127.0.0.1:9088/health` 的 `onebot_ws_connected` 应为
+   `true`，`/api/groups` 有已配置群。Core 的 `http://127.0.0.1:18184/health`
+   应正常，`qq-state/workers-health.json` 应随心跳更新，
+   `http://127.0.0.1:18185/health` 应显示私群。公开群另启动
+   `azimuthctl qq-public --config ./qq-state/config.json`（默认健康端口 18186）。
+   不需要源码目录或预建历史库。若 Unix socket 路径太长，改用较短的数据目录。
+
+5. 从获授权账号在私群发 `!help`（公开群发 `@机器人 !help`），看到回复后，
+   在服务宿主用 SQLite CLI 只读核对实际回执（只选最近几条）：
+
+   ```sh
+   sqlite3 -readonly ./qq-state/core.sqlite3      'SELECT d.target,d.state,p.state,p.receipt FROM deliveries d JOIN delivery_parts p USING (delivery_id) ORDER BY d.created DESC,p.ordinal LIMIT 5;'
+   ```
+
+   对应行的整条交付为 `delivered`，各分段为 `delivered` 且回执为 `confirmed`，回执含消息 ID。
+   再发一条简单任务核对 Harness 也能返回。私域指私有群；内置网关不支持 QQ 好友私聊。
 
 ### 多群分工作台，单群协调并发
 
@@ -104,12 +141,12 @@ Lagrange）。Azimuthd 不安装或操作 QQ 客户端。同一账号和路由�
   这是受信任的适配器 API，不是供 Agent 或多租户直连的服务。
 - 桥返回本地文件路径时，在 `media_roots` 中只列专用媒体缓存目录（不用就删掉示例）；
   网关与桥须能看到相同文件路径。桥返回 URL 时，在 `media_origins` 中列出信任的精确
-  `scheme://host[:port]`。两项默认均为空。拒绝任意来源、越界路径和重定向。
+  `scheme://host[:port]`。两项默认均为空，避免让消息驱动网关任意读本机路径或请求内部服务（SSRF）。只在使用时加入最小范围，例如 `"media_roots": ["/var/lib/onebot/media"]`（目录须已存在），或 `"media_origins": ["http://127.0.0.1:3000"]`（仅当该地址确实托管可信媒体）。任意来源、越界路径和重定向均被拒绝。
   域名须解析为公网地址；如可信桥在私网提供媒体，显式使用其 IP 来源。
 - 图片和语音按消息与媒体序号取回。每次媒体读取上限为 16 MiB、15 秒。网关优先向桥请求
   WAV；如果仅返回 SILK，可在网关环境安装可选的 `pilk`，网关将解码后的 PCM
   封装为 WAV（不需要网关侧 FFmpeg）；没有解码器时返回 `silk_decoder_unavailable`。
-- 内置模式覆盖标准群消息、可靠入站、历史和图片/语音读取。桥特有的贴表情、移动端
+- 内置模式覆盖标准群消息、可靠入站、历史和图片/语音读取。支持 `set_msg_emoji_like` 的桥可用状态贴表情；移动端
   Presence、依赖扩展 API 的语音回传工作流，以及非标准文件/贴纸操作仍使用相应的外接网关。
   标准 OneBot `record` 消息段可通过规范发送 API 转发。
 - SQLite 跨重启保留消息与各消费者确认位置；未收到匹配的 ACK 前，消息保持待交接。

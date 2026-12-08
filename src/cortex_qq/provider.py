@@ -119,8 +119,11 @@ class QQGateway:
             include_verification=True,
         )
 
-    async def message_by_id(self, group, message_id):
-        body = await self._request('GET', '/api/messages/get', params={'chat_id': group, 'message_id': message_id})
+    async def message_by_id(self, group, message_id, *, recover_outbound=False):
+        params = {'chat_id': group, 'message_id': message_id}
+        if recover_outbound:
+            params['recover_outbound'] = 'true'
+        body = await self._request('GET', '/api/messages/get', params=params)
         if body.get('status') == 'not_found':
             return None
         row = body.get('message')
@@ -388,7 +391,8 @@ class QQProvider(ProviderTransform):
         reply_to = receipt.get('reply_to_message_id')
         segments = ([{'type': 'reply', 'message_id': str(reply_to)}] if reply_to else []) + [{'type': 'image_base64', 'data': encoded}]
         posted = await invoke(self.qq.send_canonical_group, target.channel, segments)
-        return {**receipt, 'message_id': str(posted.get('message_id') or ''), 'kind': 'image'}
+        return {**receipt, 'message_id': str(posted.get('message_id') or ''), 'kind': 'image',
+                **({'history_pending': True} if posted.get('history_recorded') is False else {})}
 
     async def history(self, target, *, cursor=None, limit=100):
         try:
@@ -479,6 +483,11 @@ class QQProvider(ProviderTransform):
             raise CortexError('qq_media_not_found', category='media')
         return {'reference': reference, 'message': row, 'source': 'qqbot.messages.get'}
 
+    async def _sent_message(self, target, record):
+        if record.get('history_pending'):
+            return await invoke(self.qq.message_by_id, target.channel, record['message_id'], recover_outbound=True)
+        return await invoke(self.qq.message_by_id, target.channel, record['message_id'])
+
     async def _text_inspect(self, target, part, key, receipt):
         payloads = self.presentation.qq_payloads(part)
         records = {int(r['segment']): dict(r) for r in receipt.get('messages', [])}
@@ -533,11 +542,12 @@ class QQProvider(ProviderTransform):
                     return None
                 record = {'segment': index, 'message_id': str(matches[0]['message_id'])}
                 records[index] = record
-            row = await invoke(self.qq.message_by_id, target.channel, record['message_id'])
+            row = await self._sent_message(target, record)
             if (not row or str(row.get('chat_id') or row.get('group_id')) != target.channel
                     or str(row.get('message_id')) != record['message_id']
                     or not self._content_matches(row, payload, seg_reply)):
                 return None
+            record.pop('history_pending', None)
         return {**receipt, 'messages': list(records.values()), 'status': 'confirmed', 'confirmed': True}
 
     @staticmethod
@@ -619,8 +629,11 @@ class QQProvider(ProviderTransform):
                 from .forward_recovery import inspect_forward_images
                 return await inspect_forward_images(self, target, part_media_paths(part), receipt)
             if part.kind in {'image','audio'} and receipt.get('message_id'):
-                row = await invoke(self.qq.message_by_id, target.channel, receipt['message_id'])
-                return {**receipt, 'confirmed': True, 'status': 'confirmed'} if row and str(row.get('chat_id')) == target.channel else None
+                row = await self._sent_message(target, receipt)
+                if row and str(row.get('chat_id')) == target.channel:
+                    return {**{k: v for k, v in receipt.items() if k != 'history_pending'},
+                            'confirmed': True, 'status': 'confirmed'}
+                return None
             if self.files and receipt.get('target'):
                 # QQ's group file catalogue is positive user-visible evidence.
                 # Reuse the existing provider, but also permit name/size/time
@@ -637,6 +650,11 @@ class QQProvider(ProviderTransform):
         if target.platform != 'qq':
             raise CortexError('wrong_provider', category='configuration')
         try:
+            if receipt.get('history_pending'):
+                confirmed = await self.inspect(target, part, key, receipt)
+                if confirmed:
+                    return confirmed
+                raise ReadbackPending('qq_outbound_history_pending')
             from . import native_forward_delivery
             if quote := native_forward_delivery.body(part):
                 return await native_forward_delivery.send(self, target, quote, receipt, checkpoint)
@@ -712,9 +730,11 @@ class QQProvider(ProviderTransform):
                         records[index] = await send(self, target, payload, seg_reply, records[index], native_checkpoint)
                         continue
                     if index in records:
-                        row = await invoke(self.qq.message_by_id, target.channel, records[index]['message_id'])
+                        row = await self._sent_message(target, records[index])
                         if row and str(row.get('chat_id') or row.get('group_id')) == target.channel and self._content_matches(row, payload, seg_reply):
                             continue
+                        if records[index].get('history_pending'):
+                            raise ReadbackPending('qq_outbound_history_pending')
                         del records[index]
                     receipt = {**receipt, 'stage': 'message', 'sent_at': receipt.get('sent_at', time.time()), 'messages': list(records.values())}
                     checkpoint(receipt)
@@ -738,6 +758,8 @@ class QQProvider(ProviderTransform):
                         # start that segment again on a malformed response.
                         raise ReadbackPending('qq_message_id_missing')
                     records[index] = {'segment': index, 'message_id': str(posted['message_id'])}
+                    if posted.get('history_recorded') is False:
+                        records[index]['history_pending'] = True
                     receipt = {**receipt, 'messages': list(records.values())}
                     checkpoint(receipt)
                 receipt = {**receipt, 'messages': list(records.values())}

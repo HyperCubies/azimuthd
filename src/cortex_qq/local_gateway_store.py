@@ -107,7 +107,7 @@ class Inbox:
             row = db.execute("SELECT chat,channel,filters FROM consumers WHERE id=?", (identity,)).fetchone()
             return tuple(row) == (chat, channel, filters)
 
-    def poll(self, identity):
+    def poll(self, identity, *, groups=None, bot=None):
         with self.db(write=True) as db:
             consumer = db.execute("SELECT * FROM consumers WHERE id=?", (identity,)).fetchone()
             if consumer is None:
@@ -120,13 +120,29 @@ class Inbox:
             for row in db.execute("SELECT * FROM messages WHERE chat=? AND archive=0 AND position>? ORDER BY position",
                                   (consumer["chat"], cursor)):
                 message = json.loads(row["body"])
-                if matches(message, filters):
+                route = (groups or {}).get(consumer["chat"], {})
+                window = route.get("reply_window", 0)
+                if matches(message, filters) or (
+                    bot and window > 0 and "at" in filters[0] and bot in filters[1]
+                    and self._recent_bot_quote(db, message, bot, window)
+                ):
                     db.execute("UPDATE consumers SET cursor=?,pending=? WHERE id=?", (cursor, row["position"], identity))
                     return row["position"], message
                 cursor = row["position"]
             if cursor != consumer["cursor"]:
                 db.execute("UPDATE consumers SET cursor=? WHERE id=?", (cursor, identity))
             return None
+
+    @staticmethod
+    def _recent_bot_quote(db, message, bot, window):
+        mid = message["metadata"].get("reply_to")
+        if not isinstance(mid, str) or not mid:
+            return False
+        quoted = db.execute("SELECT timestamp,body FROM messages WHERE chat=? AND mid=?",
+                            (message["chat_id"], mid)).fetchone()
+        return (quoted is not None
+                and -1 <= message["timestamp"] - quoted["timestamp"] <= window
+                and json.loads(quoted["body"]).get("sender_id") == bot)
 
     def ack(self, identity, position, mid):
         with self.db(write=True) as db:

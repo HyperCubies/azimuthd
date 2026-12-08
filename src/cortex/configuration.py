@@ -8,7 +8,7 @@ from .credentials import credentials
 
 def read_config(path):
     config=json.loads(Path(path).read_text())
-    for field in ('db_path','state_dir','checkout'):
+    for field in ('db_path','state_dir'):
         if field not in config: raise ValueError('config missing '+field)
     return config
 

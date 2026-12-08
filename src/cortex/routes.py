@@ -392,6 +392,7 @@ class RouteTable:
                 settings.update(options)
             policy.update({key: source[key] for key in fields if key in source})
         return {**policy, 'settings': settings, 'disabled': not entry.get('enabled', True),
+                'quota_exempt': settings.get('quota_exempt') is True,
                 'excluded': str(channel) in slack.get('context_rebuild_excluded_channels', [])}
 
     def slack_config(self) -> dict[str, Any]:

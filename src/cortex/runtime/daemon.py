@@ -21,6 +21,10 @@ SERVICES = {
 def load_config(path):
     config = json.loads(Path(path).read_text())
     config['_config_path'] = str(Path(path).absolute())
+    if not config.get('checkout'):
+        from .installed import package_version
+        config['_loaded_generation'] = {'package_version': package_version()}
+        return config
     checkout = Checkout(config['checkout'], config['state_dir'])
     with checkout.locked():
         image = GenerationImage.capture(checkout).install()

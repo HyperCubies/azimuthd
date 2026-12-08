@@ -19,16 +19,21 @@ from ..contracts import session_from_dict
 def main(argv=None):
     parser=argparse.ArgumentParser(
         description=__doc__,
-        epilog=('Read without changing the session: cortex-context status [--session SID]. '
-                'After task delivery: cortex-context reset --mode task_close --completed TEXT '
-                '(takes effect on the next turn).'))
+        epilog=('Read without changing the session: azimuthctl context status [--session SID]. '
+                'After task delivery: azimuthctl context reset --mode task_close --completed TEXT '
+                'or azimuthctl context reset --mode phase_cut --deliverables PATH --next-step TEXT '
+                'to start a clean phase and keep armed watches (takes effect on the next turn).'))
     parser.add_argument('operation',choices=('status','reset','preview','rebuild','history','distill','recover-incident'))
     parser.add_argument('--session',default=os.environ.get('CORTEX_SESSION_ID'))
     parser.add_argument('--db',type=Path,default=CORE_DB_DEFAULT)
     parser.add_argument('--api-url',default=os.environ.get('CORTEX_API_BASE_URL') or 'http://127.0.0.1:18184')
     parser.add_argument('--token',default=os.environ.get('CORTEX_TASK_TOKEN', ''))
     parser.add_argument('--request-key')
-    parser.add_argument('--mode', choices=('task_close','epoch'))
+    parser.add_argument('--mode', choices=('task_close','epoch','phase_cut'))
+    parser.add_argument('--goal')
+    parser.add_argument('--deliverables', action='append')
+    parser.add_argument('--constraints', action='append')
+    parser.add_argument('--next-step')
     parser.add_argument('--reason')
     parser.add_argument('--completed', action='append')
     parser.add_argument('--active', action='append')
@@ -56,7 +61,7 @@ def main(argv=None):
             req=urllib.request.Request(endpoint+'status'+query,headers=headers)
         else:
             payload={**target,'request_key':args.request_key or 'context-'+uuid.uuid4().hex}
-            for key in ('mode','reason','completed','active','keep_recent_turns'):
+            for key in ('mode','reason','completed','active','keep_recent_turns','goal','deliverables','constraints','next_step'):
                 value=getattr(args,key)
                 if value is not None:payload[key]=value
             if args.operation=='reset' or args.force or args.reason is not None:

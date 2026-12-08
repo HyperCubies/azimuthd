@@ -404,10 +404,15 @@ def main(argv=None):
     if raw[:1] == ["task"]:
         from cortex.task_cli import main as task_main
         raise SystemExit(task_main(raw[1:]))
+    if raw[:1] == ["context"]:
+        from .context_rebuild.__main__ import main as context_main
+        return context_main(raw[1:])
     from . import __version__
     parser = argparse.ArgumentParser(prog="azimuthctl" if Path(sys.argv[0]).name == "azimuthctl" else "cortexctl")
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("context", help="Inspect or rebuild session context")
 
     for name in ("service", "workers", "ingress", "qq-private", "qq-public", "activity"):
         cmd = sub.add_parser(name)
@@ -607,7 +612,7 @@ def main(argv=None):
                 raise SystemExit(str(exc)) from exc
         else:
             raise SystemExit(
-                "cortex-watch requires an active turn (CORTEX_TASK_TOKEN / CORTEX_SESSION_ID), --token, or --service"
+                "azimuthctl watch requires an active turn (CORTEX_TASK_TOKEN / CORTEX_SESSION_ID), --token, or --service"
             )
 
         base = args.api_url.rstrip("/")
@@ -738,7 +743,7 @@ def main(argv=None):
 
         chosen_target = args.tier_opt or args.bytes_opt or args.target
         if args.action == "request" and chosen_target is None:
-            raise SystemExit("cortex-memory request requires a tier or size (e.g. light, 512m, default, 1g, medium, 2g, heavy, 4g, max, 6g)")
+            raise SystemExit("azimuthctl memory request requires a tier or size (e.g. light, 512m, default, 1g, medium, 2g, heavy, 4g, max, 6g)")
 
         def _try_http_memory():
             token = resolve_task_token(args.token)
@@ -961,7 +966,8 @@ def main(argv=None):
         if args.command in {'host','slack','qq-private','qq-public','activity'}:
             from .components import load
             name='host:'+args.platform if args.command=='host' else args.command
-            entrypoint=config.get('entrypoints',{}).get(name)
+            from .runtime.daemon import SERVICES
+            entrypoint=config.get('entrypoints',{}).get(name) or SERVICES.get(name)
             if not entrypoint:raise ValueError('configured service entrypoint missing: '+name)
             return asyncio.run(load(entrypoint)(config,host_config=getattr(args,'host_config',None)))
         if args.command == "ingress":

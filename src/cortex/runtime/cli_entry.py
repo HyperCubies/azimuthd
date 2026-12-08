@@ -4,11 +4,12 @@ import json,os,runpy,sys
 from pathlib import Path
 def run(module):
     config=json.loads(paths.resolve_cortex_config_path().read_text())
-    if Path(sys.prefix).resolve()!=Path(config['python']).parent.parent.resolve():
+    if config.get('python') and Path(sys.prefix).resolve()!=Path(config['python']).parent.parent.resolve():
         os.execve(config['python'],[config['python'],'-m','cortex.runtime.cli_entry',module,*sys.argv[1:]],{**os.environ,'PYTHONDONTWRITEBYTECODE':'1'})
     from .generation import Checkout,GenerationImage
-    checkout=Checkout(config['checkout'],config['state_dir'])
-    with checkout.locked():GenerationImage.capture(checkout).install()
+    if config.get('checkout'):
+        checkout=Checkout(config['checkout'],config['state_dir'])
+        with checkout.locked():GenerationImage.capture(checkout).install()
     runpy.run_module(module,run_name='__main__')
     raise SystemExit(0)
 

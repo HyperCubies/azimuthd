@@ -65,7 +65,7 @@ def detect_install_method(raw):
     except (metadata.PackageNotFoundError, ValueError, OSError):
         dist, direct = None, {}
     prefix = Path(sys.prefix)
-    if 'checkout' in raw or dist is None or direct.get('dir_info', {}).get('editable'):
+    if raw.get('checkout') or dist is None or direct.get('dir_info', {}).get('editable'):
         return Installation('git_checkout', __version__)
     # A distribution from a different environment (e.g. PYTHONPATH) is not
     # evidence that the running interpreter owns this package.
@@ -75,8 +75,6 @@ def detect_install_method(raw):
         return Installation('git_checkout', __version__)
     if Path('/.dockerenv').exists() or os.environ.get('AZIMUTHD_CONTAINER') == '1':
         return Installation('docker', dist.version)
-    if (Path(sysconfig.get_path('stdlib')) / 'EXTERNALLY-MANAGED').exists():
-        return Installation('system_managed', dist.version)
     if sys.prefix == sys.base_prefix:
         return Installation('system_managed', dist.version)
     site = Path(sysconfig.get_path('purelib'))

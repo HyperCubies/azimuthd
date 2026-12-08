@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "azimuthd"
-version = "0.3.0"
-description = "Azimuthd: one multi-IM, multi-harness agent execution and delivery system"
+version = "0.3.1"
+description = "Send work from QQ groups or Slack to Codex, Claude Code, or DeepSeek Harness, with a durable queue and delivery receipts."
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 readme = "README.md"
@@ -97,7 +97,7 @@ cortexctl = "cortex.cli:main"
 cortex-task = "cortex.task_cli:main"
 
 [tool.hatch.build]
-exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.pyo"]
+exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.pyo", "src/cortex/site_defaults.py", "scripts/release-private-pattern.txt"]
 
 [tool.hatch.build.targets.wheel]
 # Canonical implementations only; no legacy namespace forwarding.

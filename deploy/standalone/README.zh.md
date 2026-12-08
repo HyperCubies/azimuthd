@@ -4,7 +4,7 @@
 
 安装 Azimuthd 及 Slack 依赖。使用示例 JSON 作为模板，替换工作区、可执行文件和凭据文件路径。将 `cortex-config.example.json`、`slack-config.example.json`、`profile-preferences.v1.json` 分别配置到 `/srv/cortex/config.json`、`/srv/cortex/slack-adapter/config.json`、`/srv/cortex/profile-preferences.json`。创建 Slack 配置中引用的工作区和 Codex home，将 `workspace-template` 复制到工作区。使用其他配置位置时，设置 `CORTEX_CONFIG`。示例只启用选定的频道，不会启用全部已加入频道；确保仅服务用户能读取运行配置和凭据文件。
 
-根据 [Slack 应用清单](slack-app-manifest.yaml)创建应用、启用 Socket Mode，并将安装好的应用邀请到目标频道。在服务用户的 `~/.config/cortex/slack.env` 填写应用令牌和机器人令牌。用 `cortex-setup-slack --help` 查看绑定选项。只授权明确选定的协作者管理共享服务器凭据，分别启动已配置的监听器和工作进程。
+根据 [Slack 应用清单](slack-app-manifest.yaml)创建应用、启用 Socket Mode，并将安装好的应用邀请到目标频道。在服务用户的 `~/.config/cortex/slack.env` 填写应用令牌和机器人令牌。`cortex-setup-slack` 是仓库脚本，不是 wheel 命令。下载 [脚本](https://raw.githubusercontent.com/iceglint/azimuthd/v0.3.1/deploy/standalone/cortex-setup-slack)，在已安装 `azimuthd[slack]` 的虚拟环境运行 `python ./cortex-setup-slack --help`，正式运行时用 `CORTEX_CONFIG` 指向已准备好的 Core 配置。只授权明确选定的协作者管理共享服务器凭据，分别启动已配置的监听器和工作进程。
 
 `workspace-template` 提供状态命令和无界面登录说明。使用已认证的执行后端前，先在选定频道用 `!help` 验证。
 

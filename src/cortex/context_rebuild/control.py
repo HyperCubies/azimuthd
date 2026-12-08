@@ -12,14 +12,18 @@ CONTEXT_GUIDANCE = (
     'GET /cortex/v1/context/status (your context watermarks); after delivering a completed task, '
     'POST /cortex/v1/context/rebuild with {request_key,mode:"task_close",completed:[...],active:[...]} '
     'to schedule a reset for the next turn. Record conclusions and still-running work; do not poll. '
+    'When preparation ends and the next phase only needs artifacts and frozen constraints, cut now: '
+    'private Slack major phase/aging → cortex-handoff lead (POST /cortex/v1/context/lead-handoff); '
+    'QQ or stay in place → reset --mode phase_cut. '
     'Use mode:"epoch" only for an intentional topic reset.'
 )
 WATERMARKS = dict(task_close_tokens=80_000, task_close_delta=35_000,
                   idle_tokens=120_000, busy_tokens=160_000, hint_tokens=100_000)
 SLACK_WATERMARKS = {**WATERMARKS, 'idle_tokens': 160_000, 'busy_tokens': 200_000,
-                   'hint_tokens': 120_000}
-SLACK_TOPIC_GUIDANCE = ('Keep the same Slack thread for task_close; start a new one only '
-                        'for a major phase/topic change or a saturated snapshot.')
+                   'hint_tokens': 120_000, 'lead_handoff_rebuilds': 3, 'lead_handoff_turns': 25,
+                   'codex_hint_tokens': 200_000, 'codex_terminal_hint_min_tokens': 120_000}
+SLACK_TOPIC_GUIDANCE = ('Keep the same Slack thread for task_close; use lead-handoff for a major '
+                        'phase/topic change or a saturated snapshot.')
 
 
 def settings_for(session):
@@ -83,23 +87,29 @@ def qq_controls(session):
     return session.target.platform == 'qq' and managed(session)
 
 
-def slack_controls(session):
-    if session.target.platform != 'slack' or session.harness != 'agy':
+def slack_hint_allowed(session):
+    if session.target.platform != 'slack':
         return False
     cfg = session.config
     route = cfg.get('_context_rebuild_route') or {}
     return (not route.get('excluded')
             and not route.get('disabled')
+            and not route.get('quota_exempt')
             and cfg.get('context_profile') != 'minimal'
             and route.get('context_profile') != 'minimal'
             and not any(cfg.get(key) or route.get(key)
                         for key in ('public', 'semi_public', 'observation', 'ephemeral'))
-            and managed(session)
+            and managed(session))
+
+
+def slack_controls(session):
+    return (session.harness == 'agy' and slack_hint_allowed(session)
             and settings_for(session).get('staircase_enabled', True) is not False)
 
 
 def context_controls(session):
-    return qq_controls(session) or slack_controls(session)
+    return qq_controls(session) or slack_controls(session) or (
+        session.harness == 'codex' and slack_hint_allowed(session))
 
 
 def staircase(session):
@@ -114,7 +124,7 @@ def threshold(session, key):
     settings = settings_for(session)
     families = settings.get('watermarks_by_family') or {}
     family = policy(session)[0]
-    defaults = SLACK_WATERMARKS if slack_controls(session) else WATERMARKS
+    defaults = SLACK_WATERMARKS if session.target.platform == 'slack' else WATERMARKS
     return int(settings.get(key, families.get(family, {}).get(key, defaults[key])))
 
 
@@ -163,6 +173,30 @@ def latest_metrics(decisions):
     return last, peak, compact
 
 
+def aging(store, session, rows):
+    from . import SNAPSHOT_TARGET_BYTES
+    totals = store.db.execute(
+        """SELECT count(*), count(*) FILTER (
+               WHERE json_extract(context_decision,'$.decision')='rebuild'
+               AND json_extract(context_decision,'$.new_native') IS NOT NULL
+               AND json_extract(context_decision,'$.request_key') IS NULL)
+           FROM turns WHERE session_id=? AND finished IS NOT NULL""",
+        (session.session_id,),
+    ).fetchone()
+    snapshot = session.config.get('context_snapshot') or {}
+    size = len((snapshot.get('text') or '').encode())
+    settings = settings_for(session)
+    target = settings.get('snapshot_target_bytes', settings.get('snapshot_max_bytes', SNAPSHOT_TARGET_BYTES))
+    return dict(total_turns=totals[0], episode_turns=sum(r['finished'] is not None for r in rows),
+                rebuild_count=totals[1], snapshot_bytes=size, snapshot_over_target=size > int(target))
+
+
+def aged(session, data):
+    return (data.get('snapshot_over_target')
+            or data.get('rebuild_count', 0) >= threshold(session, 'lead_handoff_rebuilds')
+            or data.get('total_turns', 0) >= threshold(session, 'lead_handoff_turns'))
+
+
 async def status(store, session):
     from .report import native_usage
     rows, decisions = episode(store, session)
@@ -191,21 +225,28 @@ async def status(store, session):
     limited = threshold(metric_session, 'busy_tokens' if count else 'idle_tokens')
     low = below_task_close(metric_session, last, first)
     action = 'none'
-    if managed(session) and ((last is not None and last >= limited) or compact):
-        action = 'reset_recommended'
-    elif managed(session) and last is not None and not low:
-        action = 'consider_task_close_reset'
+    age = aging(store, session, rows)
+    if slack_hint_allowed(session) and (aged(metric_session, age) or
+            (session.harness == 'codex' and last is not None and last >= threshold(metric_session, 'codex_hint_tokens'))):
+        action = 'lead_handoff'
+    elif context_controls(session) and ((last is not None and last >= limited) or compact):
+        action = 'phase_cut'
+    elif context_controls(session) and last is not None and not low:
+        action = 'task_close'
     result = dict(session_id=session.session_id, harness=session.harness, model=model,
                 input_tokens=last, peak_input_tokens=peak,
                 turns_since_reset=sum(r['finished'] is not None for r in rows),
                 active_watches_count=count,
                 pending_rebuild=bool(session.config.get('context_rebuild_request')),
-                recommended_action=action)
+                recommended_action=action, **age,
+                superseded_by=session.config.get('superseded_by'))
     if session.target.platform == 'slack':
         automatic = slack_controls(session)
         result.update(staircase_enabled=automatic,
                       watermark_tokens=limited if automatic else None,
-                      hint_tokens=threshold(metric_session, 'hint_tokens') if automatic else None)
+                      hint_tokens=(threshold(metric_session, 'hint_tokens') if automatic else
+                                   threshold(metric_session, 'codex_hint_tokens')
+                                   if session.harness == 'codex' and slack_hint_allowed(session) else None))
     return result, first
 
 
@@ -229,14 +270,29 @@ def terminal_wakeup(item):
 
 
 def add_hint(session, items, data):
-    if not items or not context_controls(session):
+    codex = session.harness == 'codex' and slack_hint_allowed(session)
+    if not items or not (context_controls(session) or codex):
         return tuple(items)
-    last = (data or {}).get('context_input_tokens')
+    data = data or {}
+    last = data.get('context_input_tokens')
+    if data.get('model') and not session.config.get('model'):
+        from dataclasses import replace
+        session = replace(session, config={**session.config, 'model': data['model']})
     terminal = any(terminal_wakeup(i) for i in items)
-    if not terminal and (last is None or last < threshold(session, 'hint_tokens')):
+    slack = session.target.platform == 'slack'
+    if codex:
+        high = last is not None and last >= threshold(
+            session, 'codex_terminal_hint_min_tokens' if terminal else 'codex_hint_tokens')
+        if not high and not aged(session, data):
+            return tuple(items)
+    elif not terminal and not (slack and aged(session, data)) and (last is None or last < threshold(session, 'hint_tokens')):
         return tuple(items)
     from dataclasses import replace
     size = f'{last // 1000}k' if last is not None else 'unknown'
-    hint = f'[ctx-hint] input={size}; watches={((data or {}).get("active_watches_count") or 0)}; task done → task_close.'
+    snap = f"{data.get('snapshot_bytes', 0) / 1000:g}k" + ('(over)' if data.get('snapshot_over_target') else '')
+    action = 'lead-handoff / phase_cut' if slack else 'phase_cut'
+    hint = (f"[ctx-hint] in={size} ep_turns={data.get('episode_turns', 0)} total_turns={data.get('total_turns', 0)} "
+            f"rebuilds={data.get('rebuild_count', 0)} snap={snap} watches={data.get('active_watches_count', 0)}; "
+            f"phase done → {action}.")
     item = items[-1]
     return (*items[:-1], replace(item, source_context={**item.source_context, '_context_tail_hint': hint}))

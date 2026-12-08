@@ -103,7 +103,8 @@ def initialize(args):
     profiles.validate(snapshot)
     dream = data / 'dreaming.json' if args.enable_dreaming else None
     platforms = list(dict.fromkeys(args.platform or ['mock']))
-    harness = args.harness or ('dsh' if args.dsh_executable else 'mock')
+    harness = args.harness or ('dsh' if args.dsh_executable else
+                               'codex' if set(platforms) <= {'qq', 'slack'} else 'mock')
     dsh = args.dsh_executable or shutil.which(resolve_dsh_executable())
     if dsh and os.sep in dsh:
         dsh = str(_absolute(dsh))
@@ -202,16 +203,30 @@ def initialize(args):
                     write_json(file, content)
                 file.chmod(0o600)
     opt = '--config ' + shlex.quote(str(path))
-    next_steps = [f'cortexctl doctor {opt}', f'Optional: azimuthctl calibrate {opt}']
+    next_steps = [f'azimuthctl doctor {opt}', f'Optional: azimuthctl calibrate {opt}']
     if 'qq' in platforms:
-        next_steps.append(f'Configure the OneBot bridge and QQ routes, then run azimuth-qq-gateway {opt}')
+        next_steps.extend([
+            'Set providers.qq and add a group in routes.json (see docs/qq-adapter.md).',
+            f'azimuth-qq-gateway {opt}',
+            f'azimuthctl service {opt}',
+            f'azimuthctl workers {opt}',
+            f'azimuthctl qq-private {opt} (use qq-public for public groups; run both for mixed routes)',
+        ])
+    if 'slack' in platforms:
+        next_steps.extend([
+            'Configure the Slack app, provider and channel routes (see deploy/standalone/README.md).',
+            f'azimuthctl service {opt}',
+            f'azimuthctl workers {opt}',
+            f'python -m cortex_input.daemon slack {opt}',
+            f'azimuthctl slack {opt} --host-config <slack-config.json>',
+        ])
     if dream and not args.dream_preset:
         example = shlex.quote(str(data / 'dreaming.example.json'))
         next_steps.append(f'azimuthctl dream init --preset starter --output {example}'
                           f' --workspace {shlex.quote(str(workspace))}')
 
     if set(platforms) & {'mock', 'cli'}:
-        command = f'cortexctl chat {opt}'
+        command = f'azimuthctl chat {opt}'
         next_steps.append(command + (' --harness mock' if harness not in ('mock', 'dsh', 'claude') else '') + ' --once ping')
     return {
         'ok': True, 'dry_run': args.dry_run, 'data_dir': str(data), 'config_path': str(path),

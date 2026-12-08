@@ -31,6 +31,7 @@ def derive_session(store, base, target, model=None, *, session_id=None,
             return matched[0]
     cfg = deepcopy(base.config)
     for field in ('native_sessions', 'continuation_context', 'context_rebuild_request', 'context_snapshot',
+                  'context_epoch_at', 'context_phase_checkpoint', 'superseded_by',
                   'legacy_session', 'channel_session_key', 'session_choice', 'model_binding', 'actual_model', 'inbound_control_handler'):
         cfg.pop(field, None)
     cfg['parent_session_id'] = base.session_id

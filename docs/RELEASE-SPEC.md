@@ -74,7 +74,7 @@ CLI: `azimuthctl dream list|plan|run|status|rollback`.
 
 ### 3.2 OneBot v11 Dual-Domain QQ Adapter (`cortex_qq`)
 - Generic OneBot v11 WebSocket/HTTP transport compatible with NapCat, LLOneBot, and Lagrange.
-- Configurable dual-domain isolation: **Private** (owner DM / private work group with full workspace control, live mid-turn steer, voice, merged-forward delivery) vs. **Public** (sandboxed group mode, tool isolation, non-existence confidentiality guard).
+- Configurable dual-domain isolation: **Private** (private QQ work group (not QQ friend DMs) with full workspace control, live mid-turn steer, voice, merged-forward delivery) vs. **Public** (sandboxed group mode, tool isolation, non-existence confidentiality guard).
 - Zero hardcoded personal QQ UIDs, private group IDs, host paths, or private PR/community names; custom behaviors load purely from declarative configuration.
 
 ### 3.3 Local CLI / Mock Adapter (`cortex.adapters.mock_cli`)

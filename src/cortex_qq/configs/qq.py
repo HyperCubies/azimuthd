@@ -10,6 +10,7 @@ from cortex_qq.configs.agents import AgentName, SandboxMode
 from cortex_qq.configs.base import AbsolutePath, FrozenConfigModel
 from cortex_qq.configs.paths import paths_overlap
 from cortex_qq.configs.permissions import ServiceIngressConfig
+from cortex_qq.route_policy import DEFAULT_PUBLIC_REPLY_WINDOW
 
 
 AccessMode = Literal["private", "public", "semi_public"]
@@ -20,7 +21,7 @@ EngineeringMethodologyMode = Literal["off", "prerelease", "enabled"]
 QQContextFormat = Literal["pure-v1", "snapshot-v1", "compact-v1"]
 
 DEFAULT_QQ_CONTEXT_WINDOW_K = 20
-DEFAULT_QQ_PUBLIC_REPLY_REUSE_SECONDS = 300
+DEFAULT_QQ_PUBLIC_REPLY_REUSE_SECONDS = DEFAULT_PUBLIC_REPLY_WINDOW
 DEFAULT_QQ_PUBLIC_UNQUOTED_REUSE_SECONDS = 0
 DEFAULT_QQ_PUBLIC_CANDIDATE_WINDOW_SECONDS = 0
 DEFAULT_QQ_PUBLIC_ROUTER_MAX_CANDIDATES = 3
@@ -72,7 +73,7 @@ class MobilePresenceConfig(FrozenConfigModel):
         return self
 
 
-class ShoppingBrowserProfileConfig(FrozenConfigModel):
+class BrowserProfileConfig(FrozenConfigModel):
     user_data_dir: AbsolutePath
     output_dir: AbsolutePath
 
@@ -131,7 +132,7 @@ class GroupBinding(FrozenConfigModel):
     working_reaction_emoji_id: int | None = None
     completion_reaction_emoji_id: int | None = None
     contextual_social_replies: bool = False
-    cat_sticker_keys: tuple[str, ...] = ()
+    sticker_keys: tuple[str, ...] = ()
     contextual_message_reactions: bool = False
     agent_process_status_reactions: bool = False
     native_mentions_enabled: bool = False
@@ -182,10 +183,29 @@ class GroupBinding(FrozenConfigModel):
     qq_scheduled_image_forward_threshold: int | None = Field(default=None, ge=0)
     qq_text_forward_threshold: int | None = Field(default=None, gt=0)
     active_participation: ActiveParticipationConfig = Field(default_factory=ActiveParticipationConfig)
-    shopping_browser_profiles: dict[str, "ShoppingBrowserProfileConfig"] = Field(
+    browser_profiles: dict[str, "BrowserProfileConfig"] = Field(
         default_factory=dict
     )
     execution_resources: ExecutionResourcesConfig | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_site_keys(cls, value):
+        try:
+            from cortex.site_defaults import LEGACY_QQ_BINDING_KEYS
+        except ModuleNotFoundError as exc:
+            if exc.name != "cortex.site_defaults":
+                raise
+            return value
+        if not isinstance(value, dict):
+            return value
+        result = dict(value)
+        for old, new in LEGACY_QQ_BINDING_KEYS.items():
+            if old in result:
+                if new in result:
+                    raise ValueError(f"configure only {new}")
+                result[new] = result.pop(old)
+        return result
 
     @field_validator("qq_text_forward_threshold", mode="before")
     @classmethod
@@ -302,20 +322,11 @@ class GroupBinding(FrozenConfigModel):
                 f"binding {self.group_id}: Agent process status reactions must not reuse "
                 "Controller lifecycle reaction IDs"
             )
-        if self.shopping_browser_profiles and (
+        if self.browser_profiles and (
             self.agent not in {"codex", "agy"} or self.is_public
         ):
             raise ValueError(
-                f"binding {self.group_id}: shopping browser profiles require private Codex"
-            )
-        unsupported_profiles = set(self.shopping_browser_profiles) - {
-            "taobao_cart",
-            "jd_cart",
-        }
-        if unsupported_profiles:
-            raise ValueError(
-                f"binding {self.group_id}: shopping browser profiles support only "
-                "taobao_cart and jd_cart"
+                f"binding {self.group_id}: browser profiles require private Codex"
             )
         if self.service_ingress is not None and (
             self.agent not in {"codex", "agy", "dsh"} or not (self.is_public or self.is_semi_public)

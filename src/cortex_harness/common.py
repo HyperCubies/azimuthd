@@ -397,8 +397,8 @@ def native_task_api(api_url: str, *, has_input_images: bool = False,
         'For an installed service Skill use {prefix}.plugin(command="cortex-<name>", args=["--help"]) to discover its CLI, then call it with the normal argument list. The host attaches the current task identity and keeps files inside this workspace. Existing published_service callers continue to work. '
         'Session memory budget starts at 1 GiB (default/1g; shared pool 8 GiB): plan quota by workload before high-memory steps to avoid cgroup OOM kills, or downscale for light tasks. '
         'Tiers: light/512m (512 MiB), default/1g (1 GiB), medium/2g (2 GiB), heavy/4g (4 GiB), max/6g (6 GiB). '
-        'Use cortex-memory status [--session <child_session_id>], cortex-memory request <tier_or_size> [--session <child_session_id>] --reason "...", cortex-memory release [--session <child_session_id>] (or {prefix}.request POST /cortex/v1/memory with {"tier":"4g","reason":"...","session_id":"optional"} / {"action":"release"}), and release back to 1g when heavy work completes. '
-        'For detached background units, long GPU jobs, or child threads, arm durable post-turn wakeups via cortex-watch unit/child/timer (or {prefix}.request POST/GET/DELETE /cortex/v1/wakeups; gpu-bg submit arms unit wakeup automatically) and finish the current Turn immediately instead of blocking on long waits inside a Turn. '
+        'Use azimuthctl memory status [--session <child_session_id>], azimuthctl memory request <tier_or_size> [--session <child_session_id>] --reason "...", azimuthctl memory release [--session <child_session_id>] (or {prefix}.request POST /cortex/v1/memory with {"tier":"4g","reason":"...","session_id":"optional"} / {"action":"release"}), and release back to 1g when heavy work completes. '
+        'For detached background units, long GPU jobs, or child threads, arm durable post-turn wakeups via azimuthctl watch unit/child/timer (or {prefix}.request POST/GET/DELETE /cortex/v1/wakeups; gpu-bg submit arms unit wakeup automatically) and finish the current Turn immediately instead of blocking on long waits inside a Turn. '
         'For repeated demand on the same active task, a periodic timer requires an interval of at least 180 seconds, 2–12 fires, and exactly one authorized child or unit binding. It retires at completion; cancel on topic change. Do not poll by default. '
         + image_line +
         'HTTP and tool errors are results to inspect while continuing the user request. '
@@ -465,7 +465,7 @@ def resolve_agy_guidance(session, *, system_prompt_applied: bool, task_mcp: bool
         '这不是取消任务，也不需要为原生命令再设唤醒。交互输入、取消及异常排查时可按需管理任务。'
     )
     if not cfg.get('public'):
-        wait += ' 已托管的长作业或子线程则使用各自已有的结束唤醒（例如 cortex-watch unit/child），不要把它当成原生命令等待。'
+        wait += ' 已托管的长作业或子线程则使用各自已有的结束唤醒（例如 azimuthctl watch unit/child），不要把它当成原生命令等待。'
     return '\n\n'.join(filter(None, (static, turn, context_text, reuse, wait)))
 
 

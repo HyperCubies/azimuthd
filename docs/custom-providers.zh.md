@@ -25,6 +25,7 @@
 
 未设置该环境变量时，Azimuthd 会在标准配置目录查找
 `custom-providers.json`。`config.json` 中的同名注册项优先。
+若需配置池内隔离降级链与独立凭据冷却，参见[自定义端点隔离降级（英文）](cortex/custom-provider-fallback.md)。
 
 ### 中转站传输
 

@@ -5,12 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=cortex
-Group=cortex
-WorkingDirectory=/srv/cortex/checkout
-Environment=PYTHONPATH=/srv/cortex/checkout/src
+User=azimuthd
+Group=azimuthd
+WorkingDirectory=/var/lib/azimuthd
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/opt/cortex/bin/python -m cortex.cli ingress --platform slack --config /srv/cortex/config.json
+ExecStart=/opt/azimuthd/bin/azimuthctl ingress --platform slack --config /var/lib/azimuthd/config.json
 Restart=on-failure
 RestartSec=3
 KillMode=mixed

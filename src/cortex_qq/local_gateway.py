@@ -14,6 +14,7 @@ import logging
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import time
 from urllib.parse import urlsplit
 
@@ -114,9 +115,25 @@ def object_file(path):
     return data
 
 
-def route_groups(routes):
+def route_groups(routes, root_reply_window=None):
+    from .route_policy import DEFAULT_PUBLIC_REPLY_WINDOW, declared_access, declared_reply_window
+
     groups = routes.get("platforms", {}).get("qq", routes.get("qq", {})).get("groups", {})
+
+    def reply_window(gid, route):
+        binding = ((route.get('configuration') or {}).get('bindings') or {}).get(str(gid), {})
+        if route.get("archive_only") is True or declared_access(route, binding) != 'public':
+            return 0
+        window = declared_reply_window(route, binding, az_like=routes.get('schema_version') in (3, '3')
+                                       or route.get('preset') == 'az_like')
+        if window is None:
+            window = binding.get('qq_public_reply_reuse_seconds')
+        if window is None:
+            window = DEFAULT_PUBLIC_REPLY_WINDOW if root_reply_window is None else root_reply_window
+        return int(window)
+
     return {identifier(k): {
+        "reply_window": reply_window(k, v),
         "archive_only": v.get("archive_only") is True,
         **({"archive_expected_self_id": identifier(v.get("archive_expected_self_id"))}
            if v.get("archive_only") is True else {}),
@@ -141,6 +158,7 @@ class Settings:
     media_limit: int = MEDIA_LIMIT
     media_timeout: float = MEDIA_TIMEOUT
     routes_file: Path | None = None
+    root_reply_window: int | None = None
 
     @classmethod
     def load(cls, file):
@@ -154,7 +172,8 @@ class Settings:
         settings = qq.get("local_gateway", {})
         data = path(root.get("data_dir") or root.get("state_dir") or ".")
         routes_file = path(root.get("routes_file") or root.get("routes_path") or data / "routes.json")
-        groups = route_groups(object_file(routes_file)) if routes_file.exists() else {}
+        root_reply_window = root.get("qq_public_reply_reuse_seconds")
+        groups = route_groups(object_file(routes_file), root_reply_window) if routes_file.exists() else {}
 
         def token_at(value):
             if not value:
@@ -201,7 +220,7 @@ class Settings:
             onebot_token=token_at(settings.get("onebot_token_file") or qq.get("onebot_token_file")),
             gateway_token=gateway_token, host=host, port=port, base_url=str(base).rstrip("/"),
             groups=groups, bot_user_id=str(qq.get("bot_user_id") or qq.get("bot_qq_id") or ""),
-            routes_file=routes_file,
+            routes_file=routes_file, root_reply_window=root_reply_window,
             private_users=frozenset(identifier(v) for v in settings.get("private_users", [])),
             media_roots=roots, media_origins=frozenset(origins),
         )
@@ -257,8 +276,8 @@ class Source(OneBotWsIngress):
     """Reuse the listener's parsing, ordered retries and WS reconnect lifecycle."""
     keep_image_file = True
 
-    def __init__(self, settings, client, onebot):
-        self.settings, self.onebot = settings, onebot
+    def __init__(self, settings, client, onebot, inbox):
+        self.settings, self.onebot, self.inbox = settings, onebot, inbox
         super().__init__(
             ws_url=settings.onebot_ws, qqbot_url=settings.base_url, napcat_url=settings.onebot_http,
             access_token=settings.onebot_token, onebot_implementation="onebot",
@@ -281,7 +300,7 @@ class Source(OneBotWsIngress):
             version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
             if version != self._routes_version:
                 self._routes_version = version
-                self._groups = route_groups(object_file(path))
+                self._groups = route_groups(object_file(path), self.settings.root_reply_window)
                 self._set_archive_groups()
         except FileNotFoundError:
             self._routes_version = None
@@ -325,7 +344,39 @@ class Source(OneBotWsIngress):
                 message_id(event.get("message_id"))
             except GatewayError:
                 return
-        await super().handle_event(normalize_message(event))
+        event = normalize_message(event)
+        if (event.get("post_type") == "message_sent" and event.get("message_type") == "group"
+                and int(event["group_id"]) not in self.archive_groups):
+            bot = self.settings.bot_user_id or str(event.get("self_id") or "")
+            sender = str(event.get("user_id") or (event.get("sender") or {}).get("user_id") or bot)
+            if bot and sender == bot:
+                await asyncio.to_thread(self.inbox.record, outgoing_row(
+                    str(event["group_id"]), message_id(event["message_id"]), bot,
+                    event.get("message"), event.get("time") or time.time()), archive=True)
+            return
+        await super().handle_event(event)
+
+
+def outgoing_row(chat, mid, sender, wire, timestamp):
+    # Keep the visible projection, not uploaded base64 data. Media lookup
+    # can obtain the native locator by message ID when it is requested.
+    wire = [seg for seg in wire if isinstance(seg, dict)] if isinstance(wire, list) else []
+    scrubbed = [{"type": seg["type"], "data": {"file": "native-placeholder"}}
+                if seg.get("type") == "image" else
+                {"type": "record", "data": {}} if seg.get("type") == "record" else seg
+                for seg in wire]
+    parts, at_list, fallback = parse_onebot_parts({"message": scrubbed}, keep_image_file=True)
+    for part in parts:
+        if part.get("file_id") == "native-placeholder":
+            part.pop("file_id")
+
+    meta = {"parts": parts, "at_list": at_list, "source": "onebot_outbound"}
+    if reply := next((p["id"] for p in parts if p["type"] == "reply"), None):
+        meta["reply_to"] = reply
+    visible = "".join(str((seg.get("data") or {}).get("text") or "") for seg in wire if seg.get("type") == "text")
+    return row_for({"chat_id": chat, "message_id": mid, "sender_id": sender,
+                    "timestamp": timestamp, "content": visible or fallback, "metadata": meta}, archive=True)
+
 
 
 def public_row(row):
@@ -514,7 +565,7 @@ def create_app(settings: Settings, *, update_config_path=None):
             app.state.onebot = OneBot(upstream, settings)
             app.state.media = Media(downloads, settings.media_roots, settings.media_origins,
                                     settings.media_limit, settings.media_timeout)
-            app.state.source = Source(settings, internal, app.state.onebot)
+            app.state.source = Source(settings, internal, app.state.onebot, app.state.inbox)
             stop = asyncio.Event()
             source_task = asyncio.create_task(app.state.source.run(stop), name="local-onebot-source")
             update_task = None
@@ -645,7 +696,10 @@ def create_app(settings: Settings, *, update_config_path=None):
         deadline = time.monotonic() + timeout
         while True:
             updated = app.state.updated
-            current = await asyncio.to_thread(app.state.inbox.poll, identity)
+            source = getattr(app.state, "source", None)
+            routes = source.groups() if source is not None else settings.groups
+            bot = settings.bot_user_id or getattr(source, "self_id", None)
+            current = await asyncio.to_thread(app.state.inbox.poll, identity, groups=routes, bot=bot)
             if current:
                 position, row = current
                 return {"status": "event", "consumer_id": identity, "position": position,
@@ -683,9 +737,40 @@ def create_app(settings: Settings, *, update_config_path=None):
     async def find(chat, mid):
         return await asyncio.to_thread(app.state.inbox.message, normalize_chat(chat), message_id(mid, archive=True))
 
+    async def recover_group_send(chat, mid):
+        # Called only for the native ID checkpointed from an accepted send.
+        # This action never writes to OneBot. Validate identity before writing
+        # anything into the local archive, even if a bridge answers loosely.
+        source = app.state.source
+        bot = settings.bot_user_id or source.self_id
+        if not bot or chat not in source.groups():
+            return None
+        try:
+            native = await app.state.onebot.call("get_msg", {"message_id": int(mid)})
+        except GatewayError as exc:
+            if exc.code in {"forward_source_not_found", "onebot_rejected"}:
+                return None
+            raise
+        if not isinstance(native, dict) or native.get("message_type") != "group":
+            return None
+        sender = native.get("sender")
+        actor = str(native.get("user_id") or (sender.get("user_id") if isinstance(sender, dict) else "") or "")
+        if (str(native.get("message_id")) != mid or str(native.get("group_id")) != chat
+                or actor != bot):
+            return None
+        native = normalize_message(native)
+        row = outgoing_row(chat, mid, bot, native.get("message"), native.get("time") or time.time())
+        try:
+            await asyncio.to_thread(app.state.inbox.record, row, archive=True)
+        except sqlite3.Error as exc:
+            raise GatewayError(503, "gateway_history_write_failed") from exc
+        return await find(chat, mid)
+
     @app.get("/api/messages/get")
-    async def get_message(chat_id: str, message_id: str):
+    async def get_message(chat_id: str, message_id: str, recover_outbound: bool = False):
         row = await find(chat_id, message_id)
+        if row is None and recover_outbound:
+            row = await recover_group_send(identifier(chat_id), identifier(message_id, signed=True))
         return {"status": "ok", "message": public_row(row)} if row else {"status": "not_found"}
 
     @app.get("/api/messages/query")
@@ -726,8 +811,16 @@ def create_app(settings: Settings, *, update_config_path=None):
             outcome = "failed" if exc.code in {"onebot_rejected", "onebot_auth_failed"} else "unknown"
             return JSONResponse({"status": outcome, "outcome": outcome, "delivery_outcome": outcome,
                                  "error_kind": exc.code}, status_code=exc.status)
+        history_recorded = True
+        try:
+            bot = settings.bot_user_id or app.state.source.self_id or ""
+            await asyncio.to_thread(app.state.inbox.record,
+                                    outgoing_row(str(group), mid, bot, wire, time.time()), archive=True)
+        except sqlite3.Error:
+            log.exception("OneBot accepted group send but local history write failed")
+            history_recorded = False
         return {"status": "ok", "outcome": "confirmed", "target": {"type": "group", "id": group},
-                "message_id": int(mid)}
+                "message_id": int(mid), "history_recorded": history_recorded}
 
     @app.post("/api/outbound/send")
     async def outbound(request: Request):

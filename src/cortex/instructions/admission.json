@@ -29,7 +29,7 @@
           ],
           "situation": "A Cortex task uses automatic text projection and the accepted common HTTP API, including when resumed history names legacy transports.",
           "consumer": "Cortex native Harness for the current task only.",
-          "required_behavior": "Use current task endpoint and lease for messages/files/C2C/history/media, tiered session memory budget planning, and durable post-turn wakeups (cortex-watch / /cortex/v1/wakeups) instead of blocking long waits inside a Turn; automatic text projection replaces legacy final/progress tools; distinguish admission from actual delivery. Use bounded periodic timers only with an authorized lifecycle target and finite fire limit.",
+          "required_behavior": "Use current task endpoint and lease for messages/files/C2C/history/media, tiered session memory budget planning, and durable post-turn wakeups (azimuthctl watch / /cortex/v1/wakeups) instead of blocking long waits inside a Turn; automatic text projection replaces legacy final/progress tools; distinguish admission from actual delivery. Use bounded periodic timers only with an authorized lifecycle target and finite fire limit.",
           "omission_consequence": "A file may be reported delivered after admission while it is still pending or failed.",
           "scope": "Task-bound common HTTP API and private inter-agent input.",
           "authority_effect": "No new action authority; existing task and service permissions remain applicable.",

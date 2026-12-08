@@ -5,14 +5,13 @@ Wants=network-online.target
 
 [Service]
 Type=notify
-User=cortex
-Group=cortex
-WorkingDirectory=/srv/cortex/runtime-checkout
-Environment=HOME=/var/lib/cortex
+User=azimuthd
+Group=azimuthd
+WorkingDirectory=/var/lib/azimuthd
+Environment=HOME=/var/lib/azimuthd
 Environment=PYTHONNOUSERSITE=1
-Environment=PYTHONPATH=/srv/cortex/runtime-checkout/src
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/opt/cortex/bin/python -m cortex_input.daemon qq --config /srv/cortex/config.json
+ExecStart=/opt/azimuthd/bin/python -m cortex_input.daemon qq --config /var/lib/azimuthd/config.json
 Restart=on-failure
 RestartSec=3
 KillMode=mixed

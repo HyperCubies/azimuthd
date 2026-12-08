@@ -321,7 +321,7 @@ MINIMAL_MAINTENANCE = setting('CORTEX_MINIMAL_MAINTENANCE', 'Follow existing tas
 CODEX_EXECUTION_GUIDANCE = (
     "Codex：exec_command、write_stdin、wait 和 // @exec: 禁止显式设 yield_time_ms <= 1000。"
     "短命令省略（默认 10s）或设 30000ms；write_stdin 空轮询省略（原生 5–300s）或设 30000–60000ms。"
-    "预计超 60s 的作业转后台，cortex-watch unit 挂唤醒后结束本轮。"
+    "预计超 60s 的作业转后台，azimuthctl watch unit 挂唤醒后结束本轮。"
     "shell 避免 rm -f / rm -rf；临时清理可用 Python pathlib/shutil。"
 )
 CODEX_PRIVATE_TOOLS = setting('CORTEX_CODEX_PRIVATE_TOOLS', '')
@@ -779,7 +779,7 @@ def make_task_api_block(
     api_url = str(admission.get('api_base_url') or 'http://127.0.0.1:18184')
     token = str(admission.get('task_token') or '')
     if minimal and not context_controls:
-        hint = 'Use cortex-send for authorized delivery and cortex-task status DELIVERY_ID --version 1 to confirm.'
+        hint = 'Use azimuthctl send for authorized delivery and azimuth-task status DELIVERY_ID --version 1 to confirm.'
         shell = f'[Cortex task API]\nBase URL: {api_url}\nX-Cortex-Task: {token}\n{hint}'
         native = f'[Cortex task API]\nBase URL: {api_url}\nUse the current cortex_task tools for authorized delivery and status.'
         return PromptBlock(
@@ -792,7 +792,7 @@ def make_task_api_block(
     template = admitted_text('cortex.instructions', 'task-api.md', generation=generation)
     guidance = CONTEXT_GUIDANCE + (' ' + SLACK_TOPIC_GUIDANCE if slack_topic_guidance else '')
     template = template.replace('{context_controls}\n', (guidance.replace('{','{{').replace('}','}}')
-                                + ' Shell: cortex-context status / reset.\n') if context_controls else '')
+                                + ' Shell: azimuthctl context status / reset.\n') if context_controls else '')
     shell_text = (public_qq_task_api(api_url, shell_token=token, context_controls=context_controls)
                   if public_qq else template.format(**admission))
     native_options = dict(public_qq=public_qq, context_controls=context_controls,

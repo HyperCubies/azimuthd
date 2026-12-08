@@ -17,7 +17,7 @@ body:
     id: version-install
     attributes:
       label: Azimuthd version and install method / 版本及安装方式
-      placeholder: v0.3.0, wheel / Docker / source / other
+      placeholder: v0.3.1, wheel / Docker / source / other
     validations:
       required: true
   - type: input

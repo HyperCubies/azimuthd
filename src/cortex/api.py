@@ -26,12 +26,23 @@ from .rendering import is_markdown_image_part, normalize_qq_forward_meta, qq_pre
 class ContextRebuildBody(BaseModel):
     request_key: str = Field(min_length=1)
     session_id: str | None = None
-    mode: Literal['task_close', 'epoch'] | None = None
-    reason: str = 'task_completed'
+    mode: Literal['task_close', 'epoch', 'phase_cut'] | None = None
+    reason: str | None = None
     completed: list[str] = Field(default_factory=list)
     active: list[str] = Field(default_factory=list)
+    goal: str | None = None
+    deliverables: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    next_step: str | None = None
     keep_recent_turns: int = Field(default=1, ge=0)
     force: bool = False
+
+
+class LeadHandoffBody(BaseModel):
+    request_key: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    brief: str = Field(min_length=1)
+    channel: str | None = None
 
 
 def sse_event(event: dict) -> str:
@@ -113,7 +124,7 @@ class IntegrateSubmitBody(BaseModel):
 
 
 DOCS = '''# Cortex task API v1
-Call with native curl --noproxy '*' and X-Cortex-Task: <current task token>, or use cortex-send (idempotent retry across 18184 restarts).
+Call with native curl --noproxy '*' and X-Cortex-Task: <current task token>, or use azimuthctl send (idempotent retry across 18184 restarts).
 A task token grants no action beyond the task's actual authorization.
 
 POST /cortex/v1/send
@@ -148,13 +159,17 @@ Status includes business_recovery; normal authorization applies to both deliveri
 
 GET /cortex/v1/resources?session_id=optional reports this task's (or a private child session's) actual cgroup memory budget, current usage, and available tiers (light=512m, default=1g, medium=2g, heavy=4g, max=6g).
 GET /cortex/v1/context/preview?session_id=... returns reconstructed historical context and its size; current instructions remain separately loaded.
-GET /cortex/v1/context/status?session_id=optional reports input_tokens, peak_input_tokens, turns_since_reset,
-active_watches_count, pending_rebuild, and recommended_action (none/consider_task_close_reset/reset_recommended).
+GET /cortex/v1/context/status?session_id=optional reports input_tokens, peak_input_tokens, total_turns,
+episode_turns, rebuild_count, snapshot_bytes, snapshot_over_target, superseded_by, active_watches_count,
+pending_rebuild and recommended_action (none/task_close/phase_cut/lead_handoff).
 POST /cortex/v1/context/rebuild {"request_key":"...","session_id":"optional","mode":"task_close","reason":"...","completed":["..."],"active":["..."],"keep_recent_turns":1,"force":false}
 schedules at the next model turn, preserving the running one. task_close can skip at low watermarks;
-epoch clears prior history and returns 409 with active_watches_present unless forced. The old minimal body retains legacy behavior.
+epoch clears prior history and returns 409 with active_watches_present unless forced;
+phase_cut clears the prior phase while preserving watches, carrying only explicit goal/deliverables/constraints/active/next_step.
+POST /cortex/v1/context/lead-handoff {"request_key":"...","title":"...","brief":"...","channel":"optional"}
+opens a clean private Slack lead thread and migrates watches after the root receipt; check the returned delivery status.
 Public/semi-public status and rebuild are self-only; status omits identifying metadata.
-GET /cortex/v1/context/history?session_id=... returns source-linked continuation decisions; cortex-context history --usage joins retained native usage locally.
+GET /cortex/v1/context/history?session_id=... returns source-linked continuation decisions; azimuthctl context history --usage joins retained native usage locally.
 POST /cortex/v1/memory {"tier":"4g","reason":"task purpose","session_id":"optional"} (or {"target_bytes":total_limit,"reason":"..."} / {"action":"release"}) adjusts or releases this session's (or a private child session's) memory limit directly from the host control plane.
 The same shared allocator decides capacity; near-limit workers also request automatically.
 GET /cortex/v1/targets?query=...
@@ -585,6 +600,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     async def submit(body, context):
         from .egress.native_quote import FORWARD_KEY_PREFIX, FORWARD_PART_PREFIX
         if (body.request_key.startswith(FORWARD_KEY_PREFIX)
+                or body.request_key.startswith(('lead-handoff:', 'lead-handoff-guide:', 'lead-handoff-human:'))
                 or any(p.source.startswith(FORWARD_PART_PREFIX) for p in body.parts)):
             raise HTTPException(422, detail={'code': 'internal_output_fields_forbidden'})
         source=store.session(context['session_id'])
@@ -1016,8 +1032,43 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         result, _ = await status(store, session)
         if restricted:
             return {k: result[k] for k in ('input_tokens', 'peak_input_tokens', 'turns_since_reset',
+                     'total_turns', 'episode_turns', 'rebuild_count', 'snapshot_bytes', 'snapshot_over_target',
                      'active_watches_count', 'pending_rebuild', 'recommended_action')}
         return result
+
+    @app.post('/cortex/v1/context/lead-handoff', status_code=202)
+    async def lead_handoff(body: LeadHandoffBody, x_cortex_task: str | None = Header(None)):
+        from .context_rebuild.control import is_context_exempt
+        from .lead_handoff import enqueue
+        from .model_selection import default_choice, resolve_source_model_choice
+        ctx = lease(x_cortex_task)
+        source = store.session(ctx['session_id'])
+        if (source.target.platform != 'slack' or not source.target.thread or is_context_exempt(source)
+                or any(source.config.get(k) for k in ('public', 'semi_public', 'ephemeral', 'observation'))):
+            raise HTTPException(409, detail={'code': 'lead_handoff_unavailable'})
+        target = delivery.normalize_target(Target('slack', body.channel or source.target.channel))
+        await permitted(ctx, target, 'c2c')
+        cross = target.channel != source.target.channel
+        template = session_bindings.template(target) if cross and session_bindings else source if not cross else None
+        route = route_table.slack_context_policy(target.channel) if route_table else {}
+        if (template is None or template.workspace != source.workspace or route.get('disabled')
+                or any(template.config.get(k) or route.get(k)
+                       for k in ('public', 'semi_public', 'ephemeral', 'observation'))):
+            raise HTTPException(409, detail={'code': 'lead_handoff_target_unavailable'})
+        try:
+            did = enqueue(store, source, target, body.request_key, body.title, body.brief,
+                          template=template, choice=(default_choice(store, template, target) if cross else
+                          resolve_source_model_choice(store, source)), channel_binding=cross)
+        except CortexError as exc:
+            detail = {'code': exc.code}
+            if exc.code == 'already_superseded':
+                detail['url'] = exc.to_dict()['detail']
+            raise HTTPException(409, detail=detail) from exc
+        delivery.wake.set()
+        result = store.delivery(did)
+        bound = json.loads(result.get('request') or '{}')
+        return {'delivery_id': did, 'state': result['state'], 'target': result['target'],
+                'new_session_id': bound.get('target_session'), 'status_url': f'/cortex/v1/status/{did}'}
 
     @app.post('/cortex/v1/context/rebuild')
     async def context_rebuild(body: ContextRebuildBody, x_cortex_task: str | None = Header(None)):
@@ -1026,13 +1077,16 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         session, restricted = await context_control_session(body.session_id, x_cortex_task, 'context_rebuild')
         if is_context_exempt(session):
             raise HTTPException(409, detail={'code': 'context_control_unavailable'})
-        legacy = not (body.model_fields_set & {'mode', 'completed', 'active', 'keep_recent_turns'})
+        legacy = not (body.model_fields_set & {'mode', 'completed', 'active', 'keep_recent_turns',
+                                               'goal', 'deliverables', 'constraints', 'next_step'})
         intent = {}
         watermarks = None
         if not legacy:
             if not managed(session):
                 raise HTTPException(409, detail={'code': 'context_control_unavailable'})
             intent = {**body.model_dump(exclude={'request_key', 'session_id'}), 'mode': body.mode or 'task_close'}
+            if intent['mode'] != 'phase_cut' and intent['reason'] is None:
+                intent['reason'] = 'task_completed'
             if intent['mode'] == 'task_close' and not body.force:
                 usage, first = await status(store, session)
                 watermarks = session.native_session_id, usage['input_tokens'], first

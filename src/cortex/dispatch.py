@@ -207,7 +207,7 @@ class Dispatcher:
             f'🚨 [Cortex 子线程异常终止] 子线程 `{session.session_id}` 在轮次 `{turn_id}` 发生 `{error["code"]}` 已中断：'
             f'{error["detail"]}\n'
             f'请核查该子线程状态；若因内存额度不足导致，可先执行 '
-            f'`cortex-memory request 6g --session {session.session_id} --reason "主线程恢复提额"` 再向其重派或接管任务。'
+            f'`azimuthctl memory request 6g --session {session.session_id} --reason "主线程恢复提额"` 再向其重派或接管任务。'
         )
         notify_parent_c2c_event(
             self.store,

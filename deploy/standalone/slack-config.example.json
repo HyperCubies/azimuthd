@@ -30,11 +30,11 @@
       "model": "deepseek-flash"
     },
     "codex": {
-      "model": "gpt-6.1-sol",
+      "model": "gpt-5.4",
       "effort": "high"
     },
     "agy": {
-      "model": "gemini-3.8-flash-medium"
+      "model": "gemini-2.5-flash"
     }
   }
 }

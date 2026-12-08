@@ -10,7 +10,7 @@ from cortex.runtime.environment import current_host_environment, inherited_host_
 from cortex_qq.configs.paths import expand_user_path
 from cortex_qq.configs.permissions import ServiceIngressConfig
 from cortex_qq.configs.process import AgentProcessConfig, OpenCodeProcessConfig, public_workspace_from_environment
-from cortex_qq.configs.qq import AccessMode, ExecutionResourcesConfig, GroupBinding, ShoppingBrowserProfileConfig, MobilePresenceConfig, PositiveQQId, SubscriptionMode
+from cortex_qq.configs.qq import AccessMode, ExecutionResourcesConfig, GroupBinding, BrowserProfileConfig, MobilePresenceConfig, PositiveQQId, SubscriptionMode
 from cortex_qq.configs.runtime import ControllerConfig, PRWorkflowConfig, controller_release_identity
 from cortex_qq.configs.runtime_identity import controller_runtime_identity
 
@@ -36,7 +36,7 @@ __all__ = [
     "FrozenConfigModel",
     "GatewayCredentials",
     "GroupBinding",
-    "ShoppingBrowserProfileConfig",
+    "BrowserProfileConfig",
     "MobilePresenceConfig",
     "OpenCodeConfig",
     "OpenCodeProcessConfig",

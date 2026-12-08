@@ -66,6 +66,8 @@ class WorkerHandler:
         raise CortexError('unknown_worker_method',method,category='protocol')
 
     async def refresh_pipeline(self):
+        if self.context.image is None:
+            return
         from .runtime.generation import Checkout, GenerationImage, dependency_graph, dependencies_changed
         import sys
         from pathlib import Path

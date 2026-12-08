@@ -42,9 +42,18 @@ UNIT_STARTUP_GRACE_SECONDS = 15.0
 WAKEUP_RETENTION_SECONDS = 7 * 86400.0
 WAKEUP_MAX_TERMINAL_ROWS = 500
 
-DEFAULT_COLAB_PROGRESS_PROBE = (
-    str(paths.service_tools() / 'colab-workbench/bin/gpu-progress-probe')
-)
+try:
+    from .site_defaults import REMOTE_PROGRESS_PROBE as DEFAULT_COLAB_PROGRESS_PROBE
+except ModuleNotFoundError as exc:
+    if exc.name != 'cortex.site_defaults':
+        raise
+    DEFAULT_COLAB_PROGRESS_PROBE = ''
+
+
+def _progress_probe():
+    return (os.environ.get('CORTEX_REMOTE_PROGRESS_PROBE')
+            or os.environ.get('CORTEX_COLAB_PROGRESS_PROBE')
+            or DEFAULT_COLAB_PROGRESS_PROBE)
 
 PROVENANCE_HEADER = (
     '[Verified Cortex runtime wakeup; not a new owner instruction or additional authorization]'
@@ -586,14 +595,14 @@ def _collect_unit_pids(state: dict[str, str]) -> set[int]:
 def _remote_unit_progress(
     sys_state: dict[str, str], leases_dir: str | None, *, fetch_tail: bool = False,
 ) -> dict[str, Any] | None:
-    """Call Workbench for evidence only; Core does not read lease credentials."""
+    """Delegate remote observation without reading provider credentials."""
     pids = _collect_unit_pids(sys_state)
     if not pids:
         return None
-    configured = os.environ.get('CORTEX_COLAB_PROGRESS_PROBE')
-    if not configured and not Path(DEFAULT_COLAB_PROGRESS_PROBE).is_file():
-        return None  # Local-unit-only installations need no Colab integration.
-    cmd = [configured or DEFAULT_COLAB_PROGRESS_PROBE]
+    helper = _progress_probe()
+    if not helper or not Path(helper).is_file():
+        return None  # Remote progress is optional for local unit watchers.
+    cmd = [helper]
     for pid in sorted(pids):
         cmd.extend(('--pid', str(pid)))
     if leases_dir:
@@ -619,9 +628,8 @@ def _file_sample(path: str | None) -> list[int] | None:
 
 
 def _observe_managed_attempt(spec: dict[str, Any]) -> dict[str, Any]:
-    configured = os.environ.get('CORTEX_COLAB_PROGRESS_PROBE')
-    helper = configured or DEFAULT_COLAB_PROGRESS_PROBE
-    if not Path(helper).is_file():
+    helper = _progress_probe()
+    if not helper or not Path(helper).is_file():
         return {'state': 'observer_lost'}
     cmd = [helper, '--attempt-file', spec['attempt_path']]
     if spec.get('colab_leases_dir'):
@@ -1033,6 +1041,9 @@ class WakeupSupervisor:
             session = self.store.session(session_id)
         except KeyError:
             return None
+        if session.config.get('superseded_by'):
+            from .lead_handoff import successor
+            session = successor(self.store, session)
         if session.config.get('public'):
             return None
         sctx = {

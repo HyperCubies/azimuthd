@@ -62,7 +62,7 @@ def test_emergency_controls(monkeypatch, tmp_path):
 @pytest.mark.parametrize('kind,expected', [
     ('plain', 'venv'), ('checkout', 'git_checkout'), ('missing', 'git_checkout'),
     ('editable', 'git_checkout'), ('container', 'docker'), ('pipx', 'pipx'),
-    ('uv', 'uv_tool'), ('pep668', 'system_managed'), ('system', 'system_managed'),
+    ('uv', 'uv_tool'), ('pep668_venv', 'venv'), ('pep668_system', 'system_managed'), ('system', 'system_managed'),
     ('unwritable', 'unwritable'), ('missing_manager', 'installer_unavailable')])
 def test_install_matrix(kind, expected, monkeypatch, tmp_path):
     from email.message import Message
@@ -72,7 +72,7 @@ def test_install_matrix(kind, expected, monkeypatch, tmp_path):
     site.mkdir()
     monkeypatch.setattr(cortex, '__file__', str(site / 'cortex/__init__.py'))
     monkeypatch.setattr(sys, 'prefix', str(tmp_path))
-    if kind == 'system':
+    if kind in ('system', 'pep668_system'):
         monkeypatch.setattr(sys, 'base_prefix', str(tmp_path))
     monkeypatch.setattr(install.sysconfig, 'get_path', lambda field: str(site))
     monkeypatch.setattr(install.shutil, 'which', lambda n: None if kind == 'missing_manager' else n)
@@ -95,11 +95,11 @@ def test_install_matrix(kind, expected, monkeypatch, tmp_path):
         (tmp_path / 'uv-receipt.toml').write_text('[tool]\nrequirements=[{name="azimuthd",extras=["slack"]}]\n')
     if kind == 'container':
         monkeypatch.setenv('AZIMUTHD_CONTAINER', '1')
-    if kind == 'pep668':
+    if kind.startswith('pep668_'):
         (site / 'EXTERNALLY-MANAGED').touch()
     if kind == 'unwritable':
         site.chmod(0o555)
-    cfg = {'checkout': '/source'} if kind == 'checkout' else {'platforms': ['slack']} if kind == 'plain' else {}
+    cfg = {'checkout': '/source'} if kind == 'checkout' else {'platforms': ['slack']} if kind in ('plain', 'pep668_venv') else {}
     found = install.detect_install_method(cfg)
     assert found.method == expected
     if expected in ('venv', 'uv_tool', 'pipx'):

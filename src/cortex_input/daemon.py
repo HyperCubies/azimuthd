@@ -17,12 +17,17 @@ def main():
     # Capture version and eagerly load the small, source-only dependency graph
     # under the same checkout lock. Later Core checkout switches do not reload
     # the running source process or read its implementation from disk again.
-    with (Path(root['state_dir']) / 'checkout.lock').open('a+') as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)
-        commit = subprocess.check_output(['git', '-C', root['checkout'], 'rev-parse', 'HEAD'], text=True).strip()
-        dirty = bool(subprocess.check_output(['git', '-C', root['checkout'], 'status', '--porcelain'], text=True).strip())
-        root['_loaded_generation'] = {'git_commit': commit, 'worktree_dirty': dirty}
+    if not root.get('checkout'):
+        from importlib.metadata import version
+        root['_loaded_generation'] = {'package_version': version('azimuthd')}
         module = importlib.import_module('cortex_' + args.platform + '.listener')
+    else:
+        with (Path(root['state_dir']) / 'checkout.lock').open('a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            commit = subprocess.check_output(['git', '-C', root['checkout'], 'rev-parse', 'HEAD'], text=True).strip()
+            dirty = bool(subprocess.check_output(['git', '-C', root['checkout'], 'status', '--porcelain'], text=True).strip())
+            root['_loaded_generation'] = {'git_commit': commit, 'worktree_dirty': dirty}
+            module = importlib.import_module('cortex_' + args.platform + '.listener')
     asyncio.run(module.run(root))
 
 

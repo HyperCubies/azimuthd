@@ -1,14 +1,14 @@
 # Azimuthd
 
-> Self-hosted control plane for coding agents across Slack, QQ / OneBot v11 (including NapCat), and a local CLI; runs DeepSeek Harness (DSH), OpenAI Codex, AGY, and Claude Code and uses a durable SQLite Inbox/Outbox with delivery receipts.
+> Send work from QQ groups or Slack to local Codex, Claude Code, or DeepSeek Harness. Queued inputs and reply receipts survive process restarts once committed to SQLite.
 
-Choose Azimuthd when you need routing across multiple surfaces or harnesses, input custody across restarts, explicit delivery evidence, reusable Policy Packs, or scheduled Dreaming jobs. For relaying one terminal to one chat without durable execution or delivery state, choose a lighter IM bridge (for example a tmux relay or a single-platform plugin). Azimuthd is not a hosted bot or a replacement for the coding harness.
+Use the harness CLI for one terminal; use a lightweight bridge for one chat and one agent. Choose Azimuthd for persistent work across multiple entry points or isolated groups. AGY and configurable provider endpoints are also supported. Private QQ workbenches are groups, not friend DMs. No automatic backfill of messages missed during OneBot disconnects and no command-level checkpointing for crashed jobs.
 
 ## Install and verify
 
 - Python 3.11+: `python -m pip install azimuthd`.
 - DSH >=0.2.2-rc.5 and Node >=24.9: `dsh plugin --profile tui add dsh-plugin-azimuthd` (use the profile you intend to configure). The thin plugin calls the local CLI/API; it does not run the daemon.
-- Docker: `git clone --branch v0.2.2 https://github.com/iceglint/azimuthd.git`, then from the checkout run `docker compose run --build --rm chat`.
+- Docker: `git clone --branch v0.3.1 https://github.com/iceglint/azimuthd.git`, then from the checkout run `docker compose run --build --rm chat`.
 - Alternatives: download the wheel or npm tarball from [GitHub Releases](https://github.com/iceglint/azimuthd/releases), or clone the repository and run `python -m pip install .` from the checkout.
 
 Offline smoke test in a fresh writable directory, no credentials or external messages:
@@ -26,9 +26,14 @@ Headless DSH needs `DEEPSEEK_API_KEY` in the service environment or a private
 On WSL2 keep SQLite and sockets off `/mnt/*`; on supported Windows 11, use
 `[wsl2]` / `networkingMode=mirrored` to reach Windows OneBot via loopback.
 
-## Architecture
+## Architecture and source map
 
-Listeners retain inputs until downstream durable admission. Core routes turns to a harness, then commits the final state and outgoing delivery together. Platform adapters own native delivery and report receipts. Public commands are `azimuthctl` and `azimuth-task`. Internal Python packages under `src/cortex*`, the HTTP `/cortex/v1` contract and existing environment settings keep their names for compatibility.
+- **Inbound custody**: [cortex_input](src/cortex_input/) runs independent listeners; the [QQ Gateway](src/cortex_qq/local_gateway_store.py) retains event positions until acknowledgement; [Slack listener](src/cortex_slack/listener.py) persists Socket Mode inputs before acknowledging Slack. See the [custody contract](docs/cortex/architecture-contract.md).
+- **Transactional Outbox**: [store.py](src/cortex/store.py) commits Core state, [the turn pipeline](src/cortex/turn_pipeline.py) emits deliverable output, and [delivery.py](src/cortex/egress/delivery.py) tracks retries and evidence for individual parts. Queue admission is not delivery.
+- **Execution and generations**: [GenerationImage](src/cortex/runtime/generation.py) pins checkout-mode source and resources for hot deployments; [WorkerPool](src/cortex/runtime/pool.py) preserves the session owner across dispatcher churn. Wheel mode launches the installed package and uses a process restart to activate upgrades.
+- **Post-turn wakeups**: [wakeups.py](src/cortex/wakeups.py) persists timers, monitored units and child sessions, then queues events without keeping the originating turn alive.
+- **Resource isolation**: [budget_domain.py](src/cortex/runtime/budget_domain.py) admits worker launches under an optional Linux cgroup v2 memory pool; [resources.py](src/cortex/resources.py) manages grants and idle reclamation.
+- **Native protocols**: [cortex_harness](src/cortex_harness/) wraps Codex app-server, Claude Code, DeepSeek Harness and AGY without replacing their session identities. Public commands are `azimuthctl` and `azimuth-task`; Python packages and the HTTP `/cortex/v1` contract retain their names.
 
 ## Docs
 

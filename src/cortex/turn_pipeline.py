@@ -541,6 +541,10 @@ async def run(self,payload,emit):
                     {k:v for k,v in previous.items() if k not in ('attempts','preceding_decisions')}]
                 from .context_rebuild import record as record_context
                 record_context(self.store,box.turn_id,rebuild_record)
+            if chosen.config.get('superseded_by'):
+                from .lead_handoff import guidance, successor
+                notice = guidance(successor(self.store, chosen).target)
+                history = '\n\n'.join(filter(None, (history, notice)))
             prepared_routes[key]=rebuild_record
             prepared_inputs[key]=attempt_items
             if history:
@@ -567,7 +571,8 @@ async def run(self,payload,emit):
             if context_controls(chosen):
                 chosen = replace(chosen, config={**chosen.config, '_context_tail_metrics': {
                     name: rebuild_record.get(name)
-                    for name in ('context_input_tokens', 'active_watches_count')
+                    for name in ('context_input_tokens', 'active_watches_count', 'model', 'total_turns',
+                                 'episode_turns', 'rebuild_count', 'snapshot_bytes', 'snapshot_over_target')
                 }})
             prepared_sessions[key] = chosen
             return chosen

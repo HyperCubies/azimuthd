@@ -17,7 +17,17 @@ QQ client. Choose one gateway for the bridge account:
 
 ## Built-in setup
 
-1. Run `azimuthctl init --data-dir ./qq-state --platform qq --harness dsh`.
+1. Install in a Linux virtualenv and initialize. This example uses an
+   authenticated Codex CLI; for another harness first check that it runs
+   under the same service account.
+
+   ```sh
+   python3 -m venv .venv
+   . .venv/bin/activate
+   python -m pip install 'azimuthd[qq]'
+   azimuthctl init --data-dir ./qq-state --platform qq --harness codex
+   ```
+
 2. Add the following `providers.qq` entry in the generated `config.json`.
    Set the two endpoints to your bridge's HTTP and forward WS addresses.
    Put the bridge's access token in `onebot.token` beside the config, outside
@@ -26,10 +36,6 @@ QQ client. Choose one gateway for the bridge account:
 
 ```json
 {
-  "entrypoints": {
-    "qq-private": "cortex_qq.service:run_private",
-    "qq-public": "cortex_qq.service:run_public"
-  },
   "providers": {
     "qq": {
       "base_url": "http://127.0.0.1:9088",
@@ -41,13 +47,23 @@ QQ client. Choose one gateway for the bridge account:
       "local_gateway": {
         "onebot_http_url": "http://127.0.0.1:3000",
         "onebot_ws_url": "ws://127.0.0.1:3001/",
-        "media_roots": ["/absolute/path/to/bridge-media-cache"],
+        "media_roots": [],
         "media_origins": []
       }
     }
   }
 }
 ```
+
+   In NapCat, enable a OneBot 11 **WebSocket server (forward WS)** and an
+   **HTTP server**, not a WebSocket client (reverse WS). Prefer loopback binds
+   when both programs run on the same machine. Use your configured ports.
+
+   | Setting | Connection | Example |
+   | --- | --- | --- |
+   | `providers.qq.base_url` | Core and QQ host → Azimuthd Gateway | `http://127.0.0.1:9088` |
+   | `local_gateway.onebot_http_url` | Gateway → NapCat HTTP actions (send and lookup) | `http://127.0.0.1:3000` |
+   | `local_gateway.onebot_ws_url` | Gateway → NapCat forward WS (events) | `ws://127.0.0.1:3001/` |
 
 3. In schema v3 `routes.json`, add a group under `platforms.qq.groups`. The
    group ID is the object key; the bot must already be a member of the group.
@@ -77,10 +93,37 @@ QQ client. Choose one gateway for the bridge account:
    (or `<data_dir>/workspaces`), and each public group has its own
    `<data_dir>/public/<group_id>/{workspace,codex-home,agy-home}`.
 
-4. Run the gateway, Core, worker and the QQ host for the chosen access tier.
-   Check gateway `/health` and `/api/groups`. The built-in gateway reads group
-   collection changes from `routes.json` without reconnecting to OneBot.
-   An external gateway still needs to collect the configured group.
+4. In separate terminals, activate the same virtualenv and start these
+   commands in order from the same directory:
+
+   ```sh
+   azimuth-qq-gateway --config ./qq-state/config.json
+   azimuthctl service --config ./qq-state/config.json
+   azimuthctl workers --config ./qq-state/config.json
+   azimuthctl qq-private --config ./qq-state/config.json
+   ```
+
+   Check `http://127.0.0.1:9088/health` for `onebot_ws_connected: true`
+   and `/api/groups` for your group. Check Core at
+   `http://127.0.0.1:18184/health`, a fresh heartbeat in
+   `qq-state/workers-health.json`, and the private group at
+   `http://127.0.0.1:18185/health`. For public groups start
+   `azimuthctl qq-public --config ./qq-state/config.json` (health port 18186).
+   No checkout or existing history database is required. If the Unix socket
+   path is too long, choose a shorter data-directory path.
+
+5. From the authorized QQ account, send `!help` in the private group
+   (or `@bot !help` in a public group). After the reply appears, check
+   the latest records with the SQLite CLI on the service host:
+
+   ```sh
+   sqlite3 -readonly ./qq-state/core.sqlite3      'SELECT d.target,d.state,p.state,p.receipt FROM deliveries d JOIN delivery_parts p USING (delivery_id) ORDER BY d.created DESC,p.ordinal LIMIT 5;'
+   ```
+
+   The delivery is `delivered`, its parts are `delivered` with a `confirmed` receipt, and the receipt
+   contains the native QQ message ID. Send a simple task next to check that
+   your selected harness replies too. A private workbench is a private group;
+   the built-in gateway does not handle QQ friend DMs.
 
 ### Multiple groups, separate workbenches; one group, parallel work
 
@@ -127,7 +170,11 @@ a bridge without those extensions cannot deliver a native process card.
   `media_roots` (remove the example if not used); the gateway must see the
   same paths as the bridge. For a bridge returning media URLs, list the
   exact approved `scheme://host[:port]` origins in `media_origins`. Both
-  lists default to empty. Redirects and arbitrary URLs/paths are rejected.
+  lists default to empty to prevent untrusted messages from reading local files
+  or requesting internal services (SSRF). Enable only the needed source, e.g.
+  `"media_roots": ["/var/lib/onebot/media"]` (an existing dedicated directory)
+  or `"media_origins": ["http://127.0.0.1:3000"]` only if that endpoint
+  actually serves trusted media. Redirects and arbitrary URLs/paths are rejected.
   DNS origins must resolve to public addresses; use an explicit address
   origin if your trusted bridge serves media on a private address.
 - Image and voice can be fetched by message and media index. Each media read
@@ -136,7 +183,7 @@ a bridge without those extensions cannot deliver a native process card.
   decodes it and the gateway wraps the PCM as WAV (no gateway-side FFmpeg
   required). A missing decoder reports `silk_decoder_unavailable`.
 - Built-in mode covers standard group messaging, reliable intake, history
-  and image/voice retrieval. Provider-specific reactions, mobile presence,
+  and image/voice retrieval. Bridges offering `set_msg_emoji_like` support reactions; mobile presence,
   voice send-back workflows that require bridge-specific endpoints, and
   nonstandard file/sticker actions need the corresponding external gateway.
   Standard OneBot `record` segments are supported on the canonical send API.

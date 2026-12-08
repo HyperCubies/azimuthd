@@ -47,7 +47,7 @@ class AutoUpdateScheduler:
                 self.ctx = Context.load(self.path)
                 self.mtime = mtime
                 self.eligible = False
-                if self.ctx.policy.enabled and 'checkout' not in self.ctx.raw:
+                if self.ctx.policy.enabled and not self.ctx.raw.get('checkout'):
                     from .install import detect_install_method, SUPPORTED
                     self.eligible = detect_install_method(self.ctx.raw).method in SUPPORTED
                 self.retry_at = 0

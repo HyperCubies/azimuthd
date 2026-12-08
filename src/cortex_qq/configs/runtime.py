@@ -443,26 +443,26 @@ class ControllerConfig(FrozenConfigModel):
                 and self.codex.playwright is None
             ):
                 raise ValueError("tool_trace_projection requires codex.playwright")
-            profiles = binding.shopping_browser_profiles
+            profiles = binding.browser_profiles
             if not profiles:
                 continue
             if self.codex.playwright is None:
-                raise ValueError("shopping_browser_profiles requires codex.playwright")
+                raise ValueError("browser_profiles requires codex.playwright")
             locations: list[tuple[str, Path]] = []
             for name, profile in profiles.items():
                 if not strict_descendant(profile.user_data_dir, binding.workspace):
                     raise ValueError(
-                        f"binding {binding.group_id}: shopping profile {name} "
+                        f"binding {binding.group_id}: browser profile {name} "
                         "user_data_dir must be inside its workspace"
                     )
                 if not strict_descendant(profile.output_dir, binding.workspace):
                     raise ValueError(
-                        f"binding {binding.group_id}: shopping profile {name} "
+                        f"binding {binding.group_id}: browser profile {name} "
                         "output_dir must be inside its workspace"
                     )
                 if paths_overlap(profile.user_data_dir, profile.output_dir):
                     raise ValueError(
-                        f"binding {binding.group_id}: shopping profile {name} paths must not overlap"
+                        f"binding {binding.group_id}: browser profile {name} paths must not overlap"
                     )
                 locations.extend(
                     [

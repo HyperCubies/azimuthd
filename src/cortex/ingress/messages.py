@@ -106,6 +106,10 @@ class MessageIntake:
             else:
                 if existing.target != session.target or existing.workspace != session.workspace:
                     raise CortexError('session_binding_changed', session.session_id, category='routing')
+                if platform == 'slack' and kind == 'user' and existing.config.get('superseded_by'):
+                    from ..lead_handoff import redirect_input
+                    redirect_input(self.store, existing, source_key)
+                    return None
                 if existing.config.get('compacted'):
                     prior = self.store.db.execute(
                         'SELECT item_id FROM inbox WHERE session_id=? AND kind=? AND source_key=?',

@@ -28,6 +28,7 @@ PUBLIC_TESTS = (
     'test_onboarding_and_mock.py',
     'test_update.py',
     'test_qq_local_gateway.py',
+    'test_installed_service.py',
     'test_calibration.py',
     'test_self_help.py',
     'test_task_mcp_startup.py',
@@ -61,6 +62,8 @@ PUBLIC_FILES = (
     'scripts/release_audit.py',
     'scripts/verify_publish_artifacts.py',
     'scripts/smoke_update.py',
+    'scripts/smoke_qq_wheel.py',
+    'tests/cortex/fixtures/scope_app_server.py',
     'bin/cortex-task-mcp.py',
     'scripts/export_public_snapshot.py',
     'tests/cortex/conftest.py',
@@ -77,6 +80,8 @@ PRIVATE = re.compile("|".join(filter(None, (_generic, _PLACEHOLDER_AUTHOR, _site
 
 
 def public_path(path):
+    if path.as_posix() == 'src/cortex/site_defaults.py':
+        return False
     return (path.as_posix() in PUBLIC_FILES or
             (len(path.parts) > 1 and path.parts[0] in PUBLIC_TREES
              and not set(path.parts) & {'.git', '__pycache__', '.pytest_cache', 'node_modules'}))

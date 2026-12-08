@@ -1,5 +1,6 @@
 # Standalone Slack configuration
-\n[简体中文](README.zh.md)
+
+[简体中文](README.zh.md)
 
 Install Azimuthd and its Slack dependencies. Use the example JSON files as templates;
 replace workspace paths, executable locations and credential-file paths before use.
@@ -13,8 +14,11 @@ and credential files readable only by the service account.
 
 Create a Slack app from slack-app-manifest.yaml, enable Socket Mode, install the
 app and invite it to the intended channels. Configure the app and bot tokens in
-the service user's ~/.config/cortex/slack.env. Run cortex-setup-slack --help
-for binding options. Only explicitly selected collaborators should administer
+the service user's ~/.config/cortex/slack.env. The setup helper is a repository script, not a wheel entry point. Download
+[cortex-setup-slack](https://raw.githubusercontent.com/iceglint/azimuthd/v0.3.1/deploy/standalone/cortex-setup-slack)
+and run `python ./cortex-setup-slack --help` in the virtualenv where
+`azimuthd[slack]` is installed; set `CORTEX_CONFIG` to the prepared Core config
+when running the helper. Only explicitly selected collaborators should administer
 shared server credentials. Start the configured listeners and workers separately.
 
 The workspace-template directory provides a status command and headless login

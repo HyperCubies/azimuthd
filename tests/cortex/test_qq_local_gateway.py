@@ -501,3 +501,117 @@ async def test_silk_normalizes_both_fetched_and_cached_history_bytes(tmp_path, m
     mislabeled.write_bytes(b"\x02#!SILK_V3")
     with pytest.raises(AttachmentUnavailable, match="silk_decode_failed"):
         await service._voice_content({}, **identity, cached_silk=mislabeled)
+
+
+def test_public_at_consumer_only_admits_recent_same_group_bot_quotes(tmp_path):
+    inbox = Inbox(tmp_path / 'gateway')
+    chat, bot = str(GROUP), str(BOT)
+    assert inbox.subscribe('consumer', chat, chat, json.dumps([['at'], [bot], []]))
+
+    def add(mid, when, *, archive=False, sender='234', reply=None, group=chat):
+        inbox.record({'chat_id': group, 'message_id': str(mid), 'sender_id': sender,
+                      'timestamp': when, 'metadata': {'reply_to': reply}}, archive=archive)
+
+    # An ordinary message, a quote of a human, a cross-chat quote and an old
+    # quote all stay outside the Inbox subscription.
+    add(1, 1000, archive=True, sender=bot)
+    add(2, 1000, archive=True)
+    add(3, 1000, archive=True, sender=bot, group=str(OTHER))
+    add(4, 1001)
+    add(5, 1002, reply='2')
+    add(6, 1003, reply='3')
+    add(7, 1901, reply='1')
+    assert inbox.poll('consumer', groups={chat: {'reply_window': 900}}, bot=bot) is None
+    add(8, 1901, archive=True, sender=bot)
+    add(9, 2801, reply='8')
+    position, message = inbox.poll('consumer', groups={chat: {'reply_window': 900}}, bot=bot)
+    assert message['message_id'] == '9'
+    assert inbox.ack('consumer', position, '9')
+    assert inbox.poll('consumer', groups={chat: {'reply_window': 900}}, bot=bot) is None
+
+
+def test_gateway_infers_public_preset_and_honors_explicit_reply_window():
+    from cortex_qq.local_gateway import route_groups
+    groups = route_groups({'schema_version': 3, 'platforms': {'qq': {'groups': {
+        '1': {'preset': 'az_like'},
+        '2': {'access': 'public', 'reply_reuse_seconds': 0},
+        '3': {'access': 'public', 'qq_public_reply_reuse_seconds': None},
+        '4': {'access': 'private', 'reply_reuse_seconds': 900},
+    }}}}, root_reply_window=120)
+    assert {group: spec['reply_window'] for group, spec in groups.items()} == {
+        '1': 900, '2': 0, '3': 120, '4': 0,
+    }
+
+
+async def test_accepted_group_send_recovers_archive_by_native_id_without_resend(tmp_path, monkeypatch):
+    import sqlite3
+    from cortex.contracts import ReadbackPending
+    from cortex_qq.provider import QQProvider
+
+    mock = FastAPI()
+    sent, lookups = [], []
+    readable = False
+
+    @mock.websocket("/ws")
+    async def ws(conn: WebSocket):
+        await conn.accept()
+        await conn.receive()  # No message_sent echo.
+
+    @mock.post("/send_group_msg")
+    async def send(request: Request):
+        sent.append(await request.json())
+        return {"status": "ok", "retcode": 0, "data": {"message_id": -321}}
+
+    @mock.post("/get_msg")
+    async def get_msg(request: Request):
+        lookups.append((await request.json())["message_id"])
+        if not readable:
+            # Return the accepted ID, but for the wrong group. This is not
+            # sufficient proof and must not populate the original group's archive.
+            group = OTHER
+        else:
+            group = GROUP
+        return {"status": "ok", "retcode": 0, "data": {
+            "message_id": -321, "message_type": "group", "group_id": group,
+            "sender": {"user_id": BOT}, "message": sent[0]["message"]}}
+
+    record = Inbox.record
+    failed = False
+
+    def fail_initial_archive(self, row, *, archive):
+        nonlocal failed
+        if archive and row["message_id"] == "-321" and not failed:
+            failed = True
+            raise sqlite3.OperationalError("injected history write failure")
+        return record(self, row, archive=archive)
+
+    monkeypatch.setattr(Inbox, "record", fail_initial_archive)
+    async with serve(lambda _: mock) as upstream:
+        def gateway(url):
+            return create_app(Settings(tmp_path / "gateway", upstream,
+                 upstream.replace("http:", "ws:") + "/ws", base_url=url,
+                 bot_user_id=str(BOT), groups={str(GROUP): {}}))
+
+        async with serve(gateway) as url, httpx.AsyncClient(trust_env=False) as client:
+            qq = QQGateway(url, client=client)
+            provider = QQProvider(qq, bot_user_id=str(BOT))
+            target, part = Target("qq", str(GROUP)), Part("text", text="archive retry")
+            checkpoints = []
+            with pytest.raises(ReadbackPending):
+                await provider.send(target, part, "stable", {}, checkpoints.append)
+            assert failed and len(sent) == 1
+            assert checkpoints[-1]["messages"] == [
+                {"segment": 0, "message_id": "-321", "history_pending": True}]
+            assert await qq.message_by_id(GROUP, "-321") is None
+            with pytest.raises(ReadbackPending):
+                await provider.send(target, part, "stable", checkpoints[-1], checkpoints.append)
+            assert len(sent) == 1
+            readable = True
+            result = await provider.inspect(target, part, "stable", checkpoints[-1])
+            assert result["confirmed"] is True and result["messages"] == [
+                {"segment": 0, "message_id": "-321"}]
+            assert (await qq.message_by_id(GROUP, "-321"))["content"] == "archive retry"
+            assert lookups == [-321, -321, -321]
+            with Inbox(tmp_path / "gateway").db() as db:
+                assert [tuple(r) for r in db.execute("SELECT chat,mid,archive FROM messages")] == [
+                    (str(GROUP), "-321", 1)]

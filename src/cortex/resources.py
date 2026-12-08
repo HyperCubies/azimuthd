@@ -680,9 +680,9 @@ class PoolMemorySupervisor:
                 '已达共享执行池上限，请通知该子线程改用远端 GPU 或拆分负载。',
             )
         return (
-            f'如需更高本机内存可执行 `cortex-memory request {tier} --reason "..."` 或改用远端 GPU。',
+            f'如需更高本机内存可执行 `azimuthctl memory request {tier} --reason "..."` 或改用远端 GPU。',
             f'你可检查该子线程负载合理性；若确需在本机放行更高内存，可执行：\n'
-            f'`cortex-memory request {tier} --session {{sid}} --reason "主线程审批提额"`（或通知子线程改用远端 GPU）。',
+            f'`azimuthctl memory request {tier} --session {{sid}} --reason "主线程审批提额"`（或通知子线程改用远端 GPU）。',
         )
 
     def _notify_ceiling_or_oom(self, session, turn_id: str | None, *, kind: str, limit: int, used: int | None, peak: int | None, reason_note: str, grown_limit: int | None = None, execution_wave: str | None = None, wave_counts: tuple[int, int] | None = None):

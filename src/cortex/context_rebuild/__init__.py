@@ -164,13 +164,17 @@ def acknowledge(store, session_id, request_key, *, epoch=None, new_native=None):
     with store.tx():
         session = store.session(session_id)
         cfg = dict(session.config)
-        matches = (cfg.get('context_rebuild_request') or {}).get('request_key') == request_key
+        pending = cfg.get('context_rebuild_request') or {}
+        matches = pending.get('request_key') == request_key
         if matches or epoch is not None:
             if matches:
                 cfg.pop('context_rebuild_request', None)
             if epoch is not None:
                 cfg['context_epoch_at'] = epoch
                 cfg.pop('context_snapshot', None)
+                cfg.pop('context_phase_checkpoint', None)
+                if matches and pending.get('mode') == 'phase_cut':
+                    cfg['context_phase_checkpoint'] = checkpoint_text(pending)
                 # Other backend/account bindings point into the old epoch.
                 cfg['native_sessions'] = {k: v for k, v in (cfg.get('native_sessions') or {}).items()
                                           if v == new_native}
@@ -360,7 +364,10 @@ def _clean_input_shell(text):
 
 
 def checkpoint_text(pending):
-    checkpoint = {key: pending[key] for key in ('reason', 'completed', 'active') if pending.get(key)}
+    fields = ('reason', 'completed', 'active')
+    if pending.get('mode') == 'phase_cut':
+        fields += ('goal', 'deliverables', 'constraints', 'next_step')
+    checkpoint = {key: pending[key] for key in fields if pending.get(key)}
     return ('[TASK-RESET-CHECKPOINT]\n'
             + json.dumps(checkpoint, ensure_ascii=False, separators=(',', ':'))
             + '\n[/TASK-RESET-CHECKPOINT]')
@@ -814,6 +821,9 @@ def _render_session(cards, session, *, until=None, **overrides):
                          turn_count=snap['covered_turns'] + sizes.get('turn_count', 0) if newer else snap['covered_turns'],
                          projected_bytes=len(body.encode()), projected_chars=len(body))
     if not body:
+        if not archive.get('cold_read_failures') and session.config.get('context_phase_checkpoint'):
+            body = session.config['context_phase_checkpoint']
+            return body, dict(projection_mode='checkpoint_only', projected_bytes=len(body.encode()), projected_chars=len(body))
         if archive.get('cold_read_failures'):
             from ..contracts import CortexError
             raise CortexError('context_archive_unavailable', 'Archived conversation could not be recovered. No new model turn was submitted.',
@@ -821,6 +831,9 @@ def _render_session(cards, session, *, until=None, **overrides):
         raise ValueError('No readable conversation events or usable context snapshot')
     if archive.get('cold_read_failures'):
         body = body.replace(START, START + '\n\nSome archived history could not be read. Do not assume omitted history was empty.', 1)
+        sizes.update(projected_bytes=len(body.encode()), projected_chars=len(body))
+    if checkpoint := session.config.get('context_phase_checkpoint'):
+        body = checkpoint + '\n\n' + body
         sizes.update(projected_bytes=len(body.encode()), projected_chars=len(body))
     return body, {**sizes, **archive}
 
@@ -1084,7 +1097,7 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         counts = control.active_watches(store, session.session_id)
         rows, decisions = control.episode(store, session, before_turn=turn_id)
         last_input, _, compact = control.latest_metrics(decisions)
-        if control.context_controls(session) or automatic_watermark:
+        if control.qq_controls(session) or automatic_watermark:
             human_idle = control.human_idle(store, session, rows, now)
             if human_idle is not None and items:
                 idle, idle_basis = human_idle, 'last_human_input_or_episode_start'
@@ -1106,6 +1119,8 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         requested=bool(pending),
         evaluated_at=now,
     )
+    if control.managed(session):
+        data.update(control.aging(store, session, rows))
     watermark = (control.threshold(routed, 'busy_tokens' if counts else 'idle_tokens')
                  if automatic_watermark else None)
     if session.target.platform == 'slack':
@@ -1127,6 +1142,7 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
     reset_mode = pending.get('mode')
     if reset_mode and not control.managed(session):
         pending, reset_mode = {}, None
+    cuts_history = reset_mode in {'epoch', 'phase_cut'}
     if reset_mode == 'epoch' and counts and not pending.get('force'):
         data['reason'] = 'epoch_waiting_for_watches'
         record(store, turn_id, data)
@@ -1160,9 +1176,9 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
     begin = time.monotonic()
     cards = None
     try:
-        if reset_mode == 'epoch':
+        if cuts_history:
             body = checkpoint_text(pending)
-            sizes = dict(projection_mode='epoch', projected_chars=len(body), projected_bytes=len(body.encode()))
+            sizes = dict(projection_mode=reset_mode, projected_chars=len(body), projected_bytes=len(body.encode()))
         elif projector is projection:
             cards = await fetch_cards(session, store.path, until=now)
             if reset_mode == 'task_close':
@@ -1195,7 +1211,7 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
             incident_key,
             {'code': 'context_projection_failed', 'category': 'context', 'detail': str(exc)},
         )
-        if reset_mode == 'epoch':
+        if cuts_history:
             from ..contracts import CortexError
             raise CortexError('context_epoch_not_prepared',
                               'Context reset remains pending; no model request was submitted.',
@@ -1214,7 +1230,7 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         # than adding an over-budget reconstructed history or truncating input.
         data.update(sizes, reason='history_budget_exhausted', preparation_seconds=time.monotonic() - begin)
         record(store, turn_id, data)
-        if reset_mode == 'epoch':
+        if cuts_history:
             from ..contracts import CortexError
             raise CortexError('context_epoch_checkpoint_budget',
                               'The current input and reset checkpoint do not fit together. Reset remains pending; no model request was submitted.',
@@ -1261,14 +1277,15 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         reason=reason,
         preparation_seconds=time.monotonic() - begin,
         request_key=pending.get('request_key'),
-        **({'epoch_at': now} if reset_mode == 'epoch' else {}),
+        **({'epoch_at': now} if cuts_history else {}),
     )
     record(store, turn_id, data)
     cfg = dict(session.config)
-    if reset_mode == 'epoch':
+    if cuts_history:
         # Fallback recovery during this attempt may only inspect this epoch.
         cfg.update(context_epoch_at=now, native_sessions={})
         cfg.pop('context_snapshot', None)
+        cfg.pop('context_phase_checkpoint', None)
     # Local attempt only. The durable original remains available until started.
     return replace(session, native_session_id=None, config=cfg), body, data
 

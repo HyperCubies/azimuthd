@@ -109,6 +109,13 @@ class SlackIngress:
         root = None if slash else event.get('thread_ts') or str(ts)
         target=Target('slack',str(channel),root)
         source_context={**(source_context or {}),'scope':'thread','scope_thread':root,'is_top_level':not bool(event.get('thread_ts'))}
+        if event.get('thread_ts') and event.get('user'):
+            from cortex.lead_handoff import redirect_input, retired_session
+            with self.store.tx():
+                retired = retired_session(self.store, target)
+                if retired is not None:
+                    redirect_input(self.store, retired, 'slack:'+str(channel)+':'+str(ts))
+                    return None
         if command and command.name in ('m','model','interrupt','stop','goal','h','help','login','calibrate','update'):
             item=await receive(self,command,target=target,ts=str(ts),actor=event.get('user'),parts=parts,references=references,mode=mode,source_context=source_context)
         elif event.get('thread_ts') and text and not parts and not references and not command:

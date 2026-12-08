@@ -4,11 +4,11 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-User=cortex
+User=azimuthd
 Environment=HOME=/var/lib/cortex
-Environment=PYTHONPATH=/srv/cortex/runtime-checkout/src
+Environment=PYTHONPATH=/var/lib/azimuthd/runtime-checkout/src
 Environment=PYTHONDONTWRITEBYTECODE=1
-WorkingDirectory=/srv/cortex/workspace
-ExecStart=/opt/cortex/bin/python -m cortex_slack.models.model_catalog_watch --group-id 100000001
+WorkingDirectory=/var/lib/azimuthd/workspace
+ExecStart=/opt/azimuthd/bin/python -m cortex_slack.models.model_catalog_watch --group-id 100000001
 TimeoutStartSec=75
 UMask=0077

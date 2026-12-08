@@ -46,6 +46,8 @@ must match the existing provider if you want to retain native route bindings.
 If the environment variable is unset, Azimuthd looks for
 `custom-providers.json` in its standard configuration directory. Entries
 in `config.json` override entries of the same name in the registry.
+For opt-in pool-only fallback chains and isolated credential cooldowns, see
+[isolated fallback for custom providers](cortex/custom-provider-fallback.md).
 
 ### Relay transport
 

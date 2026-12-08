@@ -381,7 +381,9 @@ def parse_input_envelope(text, owner_ids=None):
     if markers:
         # Turn-local watermarks are appended after the last admitted item.
         # Do not carry them into history/snapshots as part of that item's text.
-        clean = re.sub(r'(?:^|\n)\[ctx-hint\] input=(?:\d+k|unknown); watches=\d+; task done → task_close\.$',
+        clean = re.sub(r'(?:^|\n)\[ctx-hint\] (?:input=(?:\d+k|unknown); watches=\d+; task done → task_close'
+                       r'|in=(?:\d+k|unknown) ep_turns=\d+ total_turns=\d+ rebuilds=\d+ '
+                       r'snap=\d+(?:\.\d+)?k(?:\(over\))? watches=\d+; phase done → (?:lead-handoff / )?phase_cut)\.$',
                        '', clean).rstrip()
     if clean.startswith('这是一条普通任务，来源：此前确认的计划任务书') and chosen_source in ('', 'user'):
         chosen_source = 'provider'

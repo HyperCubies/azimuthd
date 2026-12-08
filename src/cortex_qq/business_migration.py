@@ -37,6 +37,12 @@ class BusinessMigration:
     async def source_on_host(self, path, group_id, *, pr_workflow=False):
         # Wait only for SQLite writer contention, inside the existing Store
         # budget. The source read and destination transaction are replayable.
+        # A new route has no legacy state to migrate. The shared destination
+        # schema is already installed by __init__. Keep explicit migration
+        # commands strict so a misspelled legacy source does not look successful.
+        path = Path(path)
+        if not path.exists() and not path.is_symlink():
+            return {'source': str(path.resolve()), 'group_id': str(group_id), 'tables': {}}
         return await retry_sqlite_write(self.core, self.source, path, group_id, pr_workflow=pr_workflow)
 
     def insert(self,source,table,row,result):

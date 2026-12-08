@@ -4,24 +4,31 @@
 
 [English](README.md) · [快速开始](docs/quickstart.zh.md) · [架构](docs/architecture.zh.md) · [中文文档目录](docs/README.zh.md) · [Agent 指南（英文）](llms.txt)
 
-[v0.2.0 更新内容](docs/release-notes-v0.2.0.md)
+[v0.3.1 更新内容](https://github.com/iceglint/azimuthd/releases/tag/v0.3.1)
 
-[官方插件示例](examples/plugins/) · [插件开发指南](docs/writing-plugins.zh.md)
+在 QQ 群或 Slack 里给电脑上的 Codex、Claude Code 或 DeepSeek Harness 派活：任务持久化排队，结果带回执回到原对话。
 
-Azimuthd 是可自托管的编码 Agent 控制面：从 **Slack**、**QQ（OneBot v11 / NapCat）**
-或**本地 CLI** 接入，把任务路由给 **DeepSeek Harness（DSH）**、**OpenAI Codex**、**AGY** 或 **Claude Code**。
-它用 SQLite 持久化 Inbox/Outbox 并记录交付回执，用 Policy Packs 配置执行策略，
-用 Dreaming 跑定时任务。DSH 薄插件负责检查和配置，不运行守护进程，也不持有会话状态。
+- 只用一个终端：直接跑原来的 CLI。
+- 只想把一个聊天窗口接到一个 Agent：用轻量桥接工具。
+- 需要常驻、多入口、多群隔离，或不想重启后丢掉已接收的任务：用 Azimuthd。
 
-```mermaid
-flowchart LR
-    IM["本地 CLI / Slack / OneBot"] --> I["持久输入队列"]
-    I --> C["Azimuthd 路由和提示组装"]
-    C --> H["Mock / DSH / Codex / AGY / Claude Code"]
-    H --> O["SQLite 交付队列和回执"]
-    O --> IM
-    D["DSH 终端薄插件"] -->|"azimuthctl 与 Task API"| C
-```
+| 入口 | 前置条件 | 第一步 |
+| --- | --- | --- |
+| 离线 Mock | Python 3.11+，无需账号或密钥 | `azimuthctl init --data-dir ./demo` |
+| QQ 群 | `azimuthd[qq]`、自备 OneBot v11 桥、已登录的 Harness | [配置并启动 QQ 托管](docs/qq-adapter.zh.md#使用内置-gateway) |
+| Slack | `azimuthd[slack]`、Slack Socket Mode 应用、已登录的 Harness | [配置 Slack](deploy/standalone/README.zh.md) |
+| DSH 插件 | 已安装 DSH、Node 24.9+；插件不运行服务 | `dsh plugin --profile tui add dsh-plugin-azimuthd` |
+
+**当前可用：** QQ 私群用协调器接活、分派后台任务；公开 `az_like` 群按请求隔离会话。
+QQ 和 Slack 提供 `!help`、`!calibrate`，可用内置 Markdown／公式渲染。
+[官方示例插件](examples/plugins/)可按需安装，自动更新默认关闭。
+
+**边界：** QQ 私域是私有群工作台，内置网关不支持 QQ 好友私聊。
+任务和分段回执写入 SQLite 后可以跨进程重启保留；OneBot 断线时未收到的消息不会自动补收，
+已崩溃的在途命令也不会从中断位置继续。
+
+想看实现？[架构与源码地图](docs/architecture.zh.md) ·
+[输入保管与进程边界](docs/cortex/architecture-contract.md) · [Agent 阅读入口](llms.txt)
 
 ## 30 秒入门
 
@@ -38,13 +45,6 @@ azimuthctl chat --config ./demo/config.json --once ping
 回执；不加 `--once` 则从标准输入逐行读入。也可以用
 `docker compose run --build --rm chat` 体验。
 也可以从 [GitHub Releases](https://github.com/iceglint/azimuthd/releases) 下载 wheel，或克隆仓库后在源码目录运行 `python -m pip install .`。
-
-## 选 Azimuthd，还是轻量 IM 桥？
-
-| 如果你需要… | 建议 |
-| --- | --- |
-| 把一个终端连到一个聊天窗口，不需要持久状态 | 轻量桥接工具 |
-| 在多个 IM 或执行后端间路由，重启后继续处理队列，且能查交付回执 | Azimuthd |
 
 ## 让 coding agent 安装并验收
 

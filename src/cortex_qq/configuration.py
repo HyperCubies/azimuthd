@@ -232,9 +232,8 @@ def normalize_route(gid, entry, defaults, root, *, strict):
     preset = entry.get('preset')
     if preset is not None and preset != 'az_like':
         raise ValueError(f'unknown QQ preset: {preset}')
-    access = entry.get('access')
-    if access is None:
-        access = 'public' if preset or entry.get('scope') == 'public' else binding.get('access', entry.get('scope'))
+    from .route_policy import declared_access, declared_reply_window
+    access = declared_access(entry, binding)
     if access not in ('private', 'public', 'semi_public'):
         raise ValueError(f'QQ group {gid} requires access private|semi_public|public')
     if preset and access != 'public':
@@ -260,7 +259,7 @@ def normalize_route(gid, entry, defaults, root, *, strict):
         entry['preset'] = 'az_like'
         az_defaults = {
             'subscription_modes': ['at'],
-            'qq_public_reply_reuse_seconds': 900,
+            'qq_public_reply_reuse_seconds': declared_reply_window(entry, binding, az_like=True),
             'qq_public_unquoted_reuse_seconds': 180,
             'qq_public_reuse_max_turns': 6,
             'qq_text_forward_threshold': 450,

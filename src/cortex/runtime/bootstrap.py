@@ -23,11 +23,15 @@ from .generation import Checkout, GenerationImage
 class WorkerContext:
     generation: str
     session: dict
-    image: GenerationImage
+    image: GenerationImage | None
     state_dir: Path
 
     def read_resource(self, relative):
-        return self.image.read_bytes(relative)
+        if self.image is not None:
+            return self.image.read_bytes(relative)
+        from importlib.resources import files
+        package, _, resource = relative.partition('/')
+        return files(package).joinpath(resource).read_bytes()
 
 
 class WorkerBusy(RuntimeError):
@@ -192,7 +196,7 @@ async def _serve(factory, config, context, socket_path, ready_wire, registry_db=
     owner_state('idle')
     if ready_wire is not None:
         ready_wire.write(json.dumps({'ready': True, 'generation': context.generation, 'pid': os.getpid(),
-                          'birth': _birth(), 'source_bytes': context.image.memory_bytes}) + '\n')
+                          'birth': _birth(), 'source_bytes': context.image.memory_bytes if context.image else 0}) + '\n')
         ready_wire.flush()
     # The initial pipe is only a startup handshake. Redirect its descriptors so
     # an ingress process exit cannot break a model run's output/logging path.
@@ -220,11 +224,19 @@ async def _serve(factory, config, context, socket_path, ready_wire, registry_db=
 def main(checkout_root, state_dir, expected_generation, factory_name, lock_handle, bootstrap_file=None):
     error_path = Path(bootstrap_file + '.error') if bootstrap_file else None
     try:
-        checkout = Checkout(checkout_root, state_dir)
-        image = GenerationImage.capture(checkout, expected=expected_generation).install()
+        if checkout_root:
+            checkout = Checkout(checkout_root, state_dir)
+            image = GenerationImage.capture(checkout, expected=expected_generation).install()
+            generation = image.generation
+        else:
+            from .installed import installed_generation
+            generation, image = installed_generation(), None
+            if generation != expected_generation:
+                raise RuntimeError(f'Installed version changed from {expected_generation} to {generation}; restart workers')
         factory = _factory(factory_name)
     except BaseException:
-        lock_handle.close()
+        if lock_handle is not None:
+            lock_handle.close()
         if bootstrap_file:
             Path(bootstrap_file).unlink(missing_ok=True)
         if error_path is not None:
@@ -232,7 +244,8 @@ def main(checkout_root, state_dir, expected_generation, factory_name, lock_handl
             with os.fdopen(fd, 'w', encoding='utf-8') as err:
                 err.write(traceback.format_exc()[-16384:])
         raise
-    lock_handle.close()
+    if lock_handle is not None:
+        lock_handle.close()
     if bootstrap_file:
         import stat
         fd = os.open(bootstrap_file, os.O_RDONLY | os.O_NOFOLLOW)
@@ -249,7 +262,7 @@ def main(checkout_root, state_dir, expected_generation, factory_name, lock_handl
         wire = sys.stdout
         sys.stdout = sys.stderr
         initial = json.loads(sys.stdin.buffer.readline())
-    context = WorkerContext(image.generation, initial['session'], image, Path(state_dir))
+    context = WorkerContext(generation, initial['session'], image, Path(state_dir))
     try:
         asyncio.run(_serve(factory, initial.get('config', {}), context, initial['socket_path'], wire, initial.get('registry_db'), initial.get('token')))
     except Exception:
@@ -260,4 +273,9 @@ def main(checkout_root, state_dir, expected_generation, factory_name, lock_handl
         traceback.print_exc(file=sys.stderr)
         raise
     finally:
-        image.uninstall()
+        if image is not None:
+            image.uninstall()
+
+
+if __name__ == '__main__':
+    main(None, *sys.argv[1:4], None, *sys.argv[4:])

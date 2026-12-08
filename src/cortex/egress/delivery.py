@@ -86,7 +86,7 @@ class Delivery:
         fresh=(factory(base,target,model_choice) if model_choice is not None else factory(base,target)) if factory else derive_session(self.store,base,target,model_choice,reuse_target=True)
         source_sid = str(delivery.get('source_session') or '').strip()
         extra_cfg: dict = {}
-        if (delivery.get('mode') == 'c2c' and source_sid and source_sid != fresh.session_id
+        if (not request.get('lead_handoff') and delivery.get('mode') == 'c2c' and source_sid and source_sid != fresh.session_id
                 and not source_sid.startswith('companion:') and not fresh.config.get('c2c_parent_session_id')):
             extra_cfg['c2c_parent_session_id'] = source_sid
         if delivery.get('mode') == 'c2c' and target.platform == 'slack' and source_sid and not source_sid.startswith('companion:'):
@@ -123,6 +123,11 @@ class Delivery:
         if extra_cfg:
             fresh = replace(fresh, config={**fresh.config, **extra_cfg})
         with self.store.tx():
+            if 'c2c_parent_session_id' in extra_cfg:
+                from ..lead_handoff import successor
+                parent = successor(self.store, self.store.session(source_sid))
+                extra_cfg['c2c_parent_session_id'] = parent.session_id
+                fresh = replace(fresh, config={**fresh.config, 'c2c_parent_session_id': parent.session_id})
             # Use one transaction for recipient identity and outbound route.
             # `spawn_session` may already have materialized the row; patch newly attached
             # C2C parent/hidden/title metadata without clobbering any existing native state.
@@ -200,6 +205,7 @@ class Delivery:
         return bool(await checker(target, target_session)) if checker else False
 
     async def once(self):
+        from ..lead_handoff import LeadRouteBusy
         delivery = self.store.claim_delivery()
         if delivery is None:
             return False
@@ -209,6 +215,14 @@ class Delivery:
         planned=();original=();plan_committed=False;session=None;writing=False
         ordinal=None;operation='prepare'
         try:
+            request=json.loads(delivery['request']) if delivery.get('request') else None
+            if (delivery['mode'] == 'c2c' and target.platform == 'slack' and
+                    not (isinstance(request, dict) and request.get('destination') == 'new_thread') and
+                    not delivery['target_item']):
+                from ..lead_handoff import pin_delivery
+                with self.store.tx():
+                    delivery = pin_delivery(self.store, delivery, target, self._c2c_target_session(delivery, target))
+                    target = Target(**delivery['target'])
             if provider is None:
                 raise CortexError('provider_unavailable', target.platform, category='configuration')
             canonical = self.normalize_target(target)
@@ -263,6 +277,8 @@ class Delivery:
                 visible = (_slack_work_thread_parts(original)
                            if target.platform == 'slack' and new_thread_req and delivery['mode'] == 'c2c'
                            else original)
+                if isinstance(request, dict) and request.get('lead_forwarded_from'):
+                    visible = (Part('markdown', text=f"接棒转发：[原主导帖]({request['lead_forwarded_from']})"), *visible)
                 forced=isinstance(request,dict) and request.get('legacy_reconstruction')=='markdown_images_full'
                 transform=getattr(provider,'prepare_parts',None)
                 planned=original if hide_c2c_push else (await transform(target,visible,session=session,force_markdown_images=forced) if transform and not (isinstance(request,dict) and request.get('replace_message_id')) else visible)
@@ -375,11 +391,17 @@ class Delivery:
                         sctx['system_notice'] = original['system_notice']
                     if payload:
                         with self.store.tx():
+                            if isinstance(original, dict) and original.get('lead_forwarded_from'):
+                                payload = [asdict(Part('markdown', text=f"接棒转发：[原主导帖]({original['lead_forwarded_from']})")), *payload]
                             item=admit(self.store,target_session.session_id,'delivery:'+delivery_id,
                                 tuple(Part(**p) for p in payload),source='cortex.c2c',event_id=delivery_id,
                                 event_type='c2c.delivered',scope=target,
                                 payload={'delivery_id':delivery_id},target=target,mode='steer',
                                 kind='c2c',source_context=sctx)
+                            if isinstance(original, dict) and original.get('lead_handoff'):
+                                from ..lead_handoff import commit
+                                commit(self.store, delivery['source_session'], target_session.session_id,
+                                       target, delivery['request_key'])
                             self.store.db.execute('UPDATE deliveries SET target_item=? WHERE delivery_id=?',(item,delivery_id))
             recovery={'functional_check':'target_inbox_delivery' if hide_c2c_push else 'platform_parts_readback','result':'passed','delivery_id':delivery_id,
                       'receipts':[p['receipt'] for p in self.store.delivery(delivery_id)['receipts']]}
@@ -388,6 +410,8 @@ class Delivery:
             release_transport(self.store,delivery_id)
             # Error notices confirm only notification delivery. The incident
             # bridge reconciles the failed task's own business result separately.
+        except LeadRouteBusy as exc:
+            self.store.set_delivery(delivery_id, 'retrying', error=exc.to_dict(), delay=2)
         except asyncio.CancelledError:
             self.store.set_delivery(delivery_id, 'delivery_unknown',
                                     error=delivery.get('error') or {'code': 'delivery_owner_stopped'})

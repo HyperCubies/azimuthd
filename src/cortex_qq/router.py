@@ -19,7 +19,6 @@ import httpx
 from cortex.contracts import Session
 from cortex_qq.bindings import (
     DEFAULT_QQ_CONTEXT_WINDOW_K,
-    DEFAULT_QQ_PUBLIC_CANDIDATE_WINDOW_SECONDS,
     DEFAULT_QQ_PUBLIC_REPLY_REUSE_SECONDS,
     DEFAULT_QQ_PUBLIC_ROUTER_MAX_CANDIDATES,
     DEFAULT_QQ_PUBLIC_UNQUOTED_SHORT_BURST_SECONDS,
@@ -798,55 +797,25 @@ def _router_state_path(root: dict[str, Any] | None) -> Path | None:
     return None
 
 
-def _proto_varint(blob: bytes, pos: int = 0) -> tuple[int, int]:
-    value = shift = 0
-    while pos < len(blob) and shift < 70:
-        byte = blob[pos]
-        pos += 1
-        value |= (byte & 127) << shift
-        if byte < 128:
-            return value, pos
-        shift += 7
-    raise ValueError('invalid varint')
-
-
-def _proto_wire(blob: bytes) -> dict[int, list[Any]]:
-    fields: dict[int, list[Any]] = {}
-    pos = 0
-    while pos < len(blob):
-        tag, pos = _proto_varint(blob, pos)
-        field, kind = tag >> 3, tag & 7
-        if field == 0:
-            raise ValueError('invalid field')
-        if kind == 0:
-            value, pos = _proto_varint(blob, pos)
-        elif kind == 2:
-            size, pos = _proto_varint(blob, pos)
-            value = blob[pos : pos + size]
-            pos += size
-        elif kind in (1, 5):
-            size = 8 if kind == 1 else 4
-            value = blob[pos : pos + size]
-            pos += size
-        else:
-            raise ValueError('unsupported wire type')
-        if pos > len(blob):
-            raise ValueError('truncated message')
-        fields.setdefault(field, []).append(value)
-    return fields
-
-
 def _agy_step_input_tokens(metadata_blob: bytes) -> int | None:
-    outer = _proto_wire(metadata_blob)
-    usage_blobs = outer.get(9)
-    if not usage_blobs or not isinstance(usage_blobs[-1], (bytes, bytearray)):
+    from cortex_harness.agy_background import fields
+
+    usage_blob: bytes | None = None
+    for num, wire, val in fields(metadata_blob):
+        if num == 9:
+            usage_blob = val if wire == 2 else None
+    if not usage_blob:
         return None
-    usage = _proto_wire(bytes(usage_blobs[-1]))
-    if not usage:
-        return None
-    fresh = int(usage.get(2, [0])[-1] or 0)
-    write = int(usage.get(4, [0])[-1] or 0)
-    cached = int(usage.get(5, [0])[-1] or 0)
+    fresh = write = cached = 0
+    for num, wire, val in fields(usage_blob):
+        if wire != 0:
+            continue
+        if num == 2:
+            fresh = int(val or 0)
+        elif num == 4:
+            write = int(val or 0)
+        elif num == 5:
+            cached = int(val or 0)
     total_inp = fresh + cached + write
     return total_inp if total_inp > 0 else None
 

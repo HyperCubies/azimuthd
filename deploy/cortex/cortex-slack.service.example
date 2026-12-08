@@ -5,20 +5,19 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=cortex
-Group=cortex
-WorkingDirectory=/srv/cortex/workspace
-Environment=HOME=/var/lib/cortex
-Environment=USER=cortex
-Environment=LOGNAME=cortex
-Environment=PATH=/opt/cortex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin
+User=azimuthd
+Group=azimuthd
+WorkingDirectory=/var/lib/azimuthd
+Environment=HOME=/var/lib/azimuthd
+Environment=USER=azimuthd
+Environment=LOGNAME=azimuthd
+Environment=PATH=/opt/azimuthd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin
 Environment=PYTHONNOUSERSITE=1
-Environment=PYTHONPATH=/srv/cortex/runtime-checkout/src
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 Environment=NO_PROXY=localhost,127.0.0.1,::1
 Environment=no_proxy=localhost,127.0.0.1,::1
-ExecStart=/opt/cortex/bin/python -m cortex.runtime.daemon slack --config /srv/cortex/config.json --host-config /srv/cortex/slack-adapter/config.json
+ExecStart=/opt/azimuthd/bin/azimuthctl slack --config /var/lib/azimuthd/config.json --host-config /var/lib/azimuthd/slack-adapter/config.json
 Restart=on-failure
 RestartSec=3
 KillMode=mixed

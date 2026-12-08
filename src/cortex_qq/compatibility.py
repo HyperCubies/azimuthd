@@ -228,9 +228,9 @@ async def final(host,runtime,task,payload,*,request_key=None,explicit=True):
     options={}
     if cat_image:
         from cortex_qq.protocol.social_replies import choose_cat_sticker
-        if not binding.cat_sticker_keys:
+        if not binding.sticker_keys:
             raise HTTPException(422, detail='no sticker keys configured for this binding')
-        options['sticker']=choose_cat_sticker(binding.cat_sticker_keys)
+        options['sticker']=choose_cat_sticker(binding.sticker_keys)
         parts.append(Part('text',text='[动态猫图]',source='qq:presentation:'+json.dumps(options)))
     if forward_part_objs:
         parts.append(pack_forward_bundle(forward_part_objs,reason='explicit',meta=forward_meta,source_part_count=1))

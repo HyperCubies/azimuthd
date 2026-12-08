@@ -5,26 +5,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=cortex
-Group=cortex
-WorkingDirectory=/srv/cortex/runtime-checkout
-Environment=HOME=/var/lib/cortex
-Environment=USER=cortex
-Environment=LOGNAME=cortex
-Environment=PATH=/opt/cortex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin
+User=azimuthd
+Group=azimuthd
+WorkingDirectory=/var/lib/azimuthd
+Environment=HOME=/var/lib/azimuthd
+Environment=USER=azimuthd
+Environment=LOGNAME=azimuthd
+Environment=PATH=/opt/azimuthd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin
 Environment=PYTHONNOUSERSITE=1
-Environment=PYTHONPATH=/srv/cortex/runtime-checkout/src
 Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=CONTROLLER_EXECUTION_BUDGET_REQUIRED=1
-Environment=HTTP_PROXY=http://127.0.0.1:18081
-Environment=HTTPS_PROXY=http://127.0.0.1:18081
-Environment=ALL_PROXY=http://127.0.0.1:18081
-Environment=http_proxy=http://127.0.0.1:18081
-Environment=https_proxy=http://127.0.0.1:18081
-Environment=all_proxy=http://127.0.0.1:18081
 Environment=NO_PROXY=localhost,127.0.0.1,::1
 Environment=no_proxy=localhost,127.0.0.1,::1
-ExecStart=/opt/cortex/bin/python -m cortex.runtime.daemon qq-public --config /srv/cortex/config.json
+ExecStart=/opt/azimuthd/bin/azimuthctl qq-public --config /var/lib/azimuthd/config.json
 Restart=on-failure
 RestartSec=3
 KillMode=mixed

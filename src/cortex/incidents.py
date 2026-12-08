@@ -6,6 +6,7 @@ import asyncio
 from contextlib import closing
 from itertools import islice
 import json
+import logging
 from pathlib import Path
 import sys
 import time
@@ -30,11 +31,19 @@ class IncidentBridge:
 
     @classmethod
     def from_config(cls,store,config):
-        if str(CENTER) not in sys.path:sys.path.insert(0,str(CENTER))
-        from infra_incidents_sdk import Client
-        from engine.store import Store as CenterStore
-        database=config.get('incident_database')
-        return cls(store,Client(database),workspace=config['checkout'],center_store=lambda:CenterStore(database))
+        database = config.get('incident_database')
+        if not config.get('incident_reporting', bool(database)):
+            return None
+        if CENTER.is_dir() and str(CENTER) not in sys.path:
+            sys.path.insert(0, str(CENTER))
+        try:
+            from infra_incidents_sdk import Client
+            from engine.store import Store as CenterStore
+        except ImportError:
+            logging.getLogger(__name__).warning('Incident reporting disabled: optional incident SDK unavailable')
+            return None
+        return cls(store, Client(database), workspace=config.get('checkout') or config['state_dir'],
+                   center_store=lambda: CenterStore(database))
 
     def recovery(self,row):
         evidence=json.loads(row['recovery']) if row['recovery'] else None

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import fcntl
 import inspect
 import json
@@ -276,8 +276,10 @@ class WorkerClient:
 
 class WorkerPool:
     def __init__(self, checkout, state_dir, python=None, *, store=None, budget=None, startup_timeout=30,idle_seconds=600):
-        self.checkout = checkout if isinstance(checkout, Checkout) else Checkout(checkout, state_dir)
+        self.checkout = checkout if isinstance(checkout, Checkout) else Checkout(checkout, state_dir) if checkout else None
         self.state_dir, self.python = Path(state_dir).resolve(), str(python or sys.executable)
+        from .installed import installed_generation
+        self.package_generation = installed_generation() if self.checkout is None else None
         self.store, self.budget = store, budget if budget is not None else SharedBudget()
         self.startup_timeout = startup_timeout
         self.idle_seconds=idle_seconds
@@ -294,7 +296,24 @@ class WorkerPool:
                 if column not in {r[1] for r in store.db.execute('PRAGMA table_info(runtime_owners)')}:
                     store.db.execute('ALTER TABLE runtime_owners ADD COLUMN ' + column + ' TEXT')
 
+    def generation(self):
+        if self.checkout:
+            return self.checkout.generation()
+        return self.package_generation
+
+    def launch_argv(self, generation, factory, boot_file):
+        if self.checkout:
+            args = ['-c', BOOTSTRAP, str(self.checkout.root)]
+        else:
+            args = ['-m', 'cortex.runtime.bootstrap']
+        return [self.python, '-u', *args, str(self.state_dir), generation, factory,
+                *([str(boot_file)] if boot_file else [])]
+
     def host_changed(self, old, target, factory='cortex.runner:WorkerHandler'):
+        if not self.checkout:
+            return old != target
+        if old.startswith('package:'):
+            return True
         return dependencies_changed(str(self.checkout.root), str(self.checkout.state_dir), old, target,
                                     entries=(factory.partition(':')[0],), worker=True)
 
@@ -439,8 +458,8 @@ class WorkerPool:
                       attach_only=False):
         async with self._session_lock(session.session_id,execute=True):
             binding = self._binding(session)
-            async with self.checkout.async_locked():
-                generation = self.checkout.generation()
+            async with self.checkout.async_locked() if self.checkout else nullcontext():
+                generation = self.generation()
                 current = self.clients.get(session.session_id)
                 if current and not current.connected and current.process.returncode is None:
                     current = await WorkerClient.connect(current.socket_path, current.process, current.generation,
@@ -493,9 +512,7 @@ class WorkerPool:
                     with os.fdopen(fd, 'w', encoding='utf-8') as out:
                         json.dump({'session': asdict(session), 'config': config or {}, 'socket_path': str(socket_path),
                                    'registry_db': self.store.path if self.store else None, 'token': token}, out, ensure_ascii=False)
-                    argv = [self.python, '-u', '-c', BOOTSTRAP, str(self.checkout.root), str(self.state_dir), generation, factory, str(boot_file)]
-                else:
-                    argv = [self.python, '-u', '-c', BOOTSTRAP, str(self.checkout.root), str(self.state_dir), generation, factory]
+                argv = self.launch_argv(generation, factory, boot_file)
                 process = None; client = None
                 try:
                     # Admission can fail before any child exists. It still owns
@@ -739,7 +756,7 @@ class WorkerPool:
                 log.warning('Could not refresh worker registry after run failure for %s: %s', session.session_id, exc)
 
     async def retire_idle(self):
-        generation = self.checkout.generation()
+        generation = self.generation()
         for session_id, client in list(self.clients.items()):
             ephemeral = False
             if self.store:

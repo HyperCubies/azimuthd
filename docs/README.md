@@ -5,7 +5,8 @@
 - [Architecture](architecture.md), [architecture contract](cortex/architecture-contract.md),
   [development workflow](development-workflow.md), and [release contract](RELEASE-SPEC.md).
 - [Policy Packs](policy-packs.md), [Dreaming](dreaming.md), [events](events.md),
-  [plugin registry](plugins.md), [model catalog ranking](cortex/model-order-catalog.md),
+  [plugin registry](plugins.md), [bundled local tools](bundled-tools.md),
+  [model catalog ranking](cortex/model-order-catalog.md),
   [execution status and phase handoffs](cortex/codex-efficiency-w1.md),
   and the [subsystems reference](cortex/unified-subsystems.md).
 - [Official plugin examples](../examples/plugins/) and [writing plugins](writing-plugins.md).
@@ -13,7 +14,7 @@
 
 - [Audience calibration](audience-calibration.md): opt-in personal communication preferences.
 
-Managed IM supports DSH, OpenAI Codex, AGY and Claude Code. See [custom endpoints](custom-providers.md) and [voice transcription](voice.md).
+Managed IM supports DSH, OpenAI Codex, AGY and Claude Code. See [custom endpoints](custom-providers.md) ([isolated fallback](cortex/custom-provider-fallback.md)) and [voice transcription](voice.md).
 
 - [Operational security and configurable resource limits](operational-security.md)
 - [Claude Code harness](claude-code-harness.md)

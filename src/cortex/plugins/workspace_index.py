@@ -12,12 +12,14 @@ from .host_registry import controller_ids, effective_plugins, tier_from_config, 
 
 def workspace_routes(path, only=None):
     routes = json.loads(Path(path).read_bytes())
+    platforms = routes.get('platforms') or routes
     workspaces = {}
 
     def add(platform, channel, row, defaults):
         if not row.get('enabled', True):
             return
-        raw = row.get('workspace') or defaults.get('workspace')
+        binding = ((row.get('configuration') or {}).get('bindings') or {}).get(channel, {})
+        raw = row.get('workspace') or binding.get('workspace') or defaults.get('workspace')
         if not raw:
             raise ValueError(f'{platform} controller without a workspace')
         workspace = Path(raw).resolve()
@@ -25,7 +27,6 @@ def workspace_routes(path, only=None):
             return
         controller = controller_ids([f'{platform}:{channel}'])[0] if channel else None
         cfg = {**defaults, **row}
-        binding = ((row.get('configuration') or {}).get('bindings') or {}).get(channel, {})
         tier = cfg.get('access') or binding.get('access') or (
             'public' if cfg.get('scope') == 'public' else tier_from_config(cfg)
         )
@@ -35,9 +36,9 @@ def workspace_routes(path, only=None):
 
     for platform, table in [('qq', 'groups'), ('slack', 'channels')]:
         defaults = routes.get('defaults', {}).get(platform, {})
-        for channel, row in routes[platform][table].items():
+        for channel, row in (platforms.get(platform, {}).get(table) or {}).items():
             add(platform, channel, row, defaults)
-    fallback = routes['slack'].get('default_workspace')
+    fallback = platforms.get('slack', {}).get('default_workspace')
     if isinstance(fallback, dict):
         add('slack', None, fallback, routes.get('defaults', {}).get('slack', {}))
     return workspaces
@@ -103,6 +104,23 @@ def cards(plugins, identities, policy):
     index = ['# 可用工具插件', '', '| 命令 | 别名 | 插件 | 分类 | 关键词 | 摘要 | 详卡 |',
              '|---|---|---|---|---|---|---|']
     docs = {}
+    if (any((identity or '').startswith('slack:') for identity, _ in identities)
+            and all(tier == 'private' for _, tier in identities)):
+        # These are existing native Task API clients, not new plugin grants.
+        index.append('| azimuthctl context、cortex-handoff | | 原生任务命令 | 会话协作 | '
+                     'lead-handoff、phase_cut、主导帖、接棒、上下文水位、阶段清零 | '
+                     'Slack 透明接棒在途任务；原帖跨阶段清零可保留 watch | [context-controls.md](context-controls.md) |')
+        docs['context-controls.md'] = (
+            '# 主导帖接棒与阶段清零\n\n'
+            '- `azimuthctl context status`：查看输入水位、同帖老化、快照与在途 watch。\n'
+            '- 私域 Slack 跨大阶段：`cortex-handoff lead --title "下一阶段" --brief-file phase.md '
+            '--request-key phase-2`。简报只放目标、产物路径、冻结约束与在途项；'
+            '用返回的 delivery ID 查实际送达。旧地址的 C2C 自动接棒，旧帖的人类回复收到跳转链接。\n'
+            '- QQ 或确需留原帖：`azimuthctl context reset --mode phase_cut --deliverables /path/to/artifact '
+            '--next-step "启动下一阶段"`。下一模型轮清除旧阶段历史，保留在途 watch。\n'
+            '- 同阶段小收口继续用 `azimuthctl context reset --mode task_close`。'
+            '原有 worker `cortex-handoff --from ...` 命令不变。\n'
+        )
     for plugin in visible:
         name = plugin['name']
         commands = plugin['commands']

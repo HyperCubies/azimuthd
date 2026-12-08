@@ -39,8 +39,8 @@ RESOURCE_GUIDANCE = (
     '扩容声明（claim）将内核硬上限设为目标档位以防瞬时分配触发 OOM，同时池准入账本按实际有效占用加弹性余量（默认 1 GiB，封顶于 claim）动态折算；工具子进程运行在独立 tools/ 子 cgroup，超限时仅终止该子进程（exit 137）而不连坐杀死会话宿主。'
     '请根据任务负载自主规划内存额度：轻量任务可保持 1g 或主动调小至 light（512m）；'
     '超过 4 GiB 的重负载任务应在分配高内存前通过 '
-    '`cortex-memory request <512m|1g|2g|4g|6g> [--session <子会话ID>] --reason "用途"`（或 `POST /cortex/v1/memory`）申请对应档位，'
-    '或改用远端 GPU；重阶段结束后主动执行 `cortex-memory release`（或调回 1g）并释放不再需要的子进程与缓存。'
+    '`azimuthctl memory request <512m|1g|2g|4g|6g> [--session <子会话ID>] --reason "用途"`（或 `POST /cortex/v1/memory`）申请对应档位，'
+    '或改用远端 GPU；重阶段结束后主动执行 `azimuthctl memory release`（或调回 1g）并释放不再需要的子进程与缓存。'
     '资源提示沿用当前任务权限，不增加对其他资源的操作权限。'
 )
 MIN_SESSION_MEMORY_BYTES = 256 * 1024**2
@@ -1574,9 +1574,9 @@ def memory_budget_status(cfg, group=None, *, public=False):
               'tools_oom_kills': (tools_own.get('memory.events') or {}).get('oom_kill', 0) if tools_own else 0,
               'tiers': memory_tiers_catalog(cfg),
               'grant': {k: v for k, v in grant.items() if k not in ('generation', 'limit_transitions')} if grant else None,
-              'commands': {'status': [paths.executable("cortex-memory"), 'status'],
-                           'request': [paths.executable("cortex-memory"), 'request', 'TIER_OR_BYTES', '--reason', 'TASK_PURPOSE'],
-                           'release': [paths.executable("cortex-memory"), 'release']},
+              'commands': {'status': [paths.executable("azimuthctl memory"), 'status'],
+                           'request': [paths.executable("azimuthctl memory"), 'request', 'TIER_OR_BYTES', '--reason', 'TASK_PURPOSE'],
+                           'release': [paths.executable("azimuthctl memory"), 'release']},
               'request_semantics': 'elastic_claim_tier_or_bytes; kernel_max_at_claim; host_and_tools_subgroups; auto_expand_up_to_4g; auto_shrink_in_turn; release_or_downscale_when_done',
               'release_condition': 'immediate_when_usage_permits_else_exit'}
     if not public:

@@ -134,7 +134,11 @@ def format_result(result):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ['lead']:
+        return lead_main(argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__, epilog=
+        'For an atomic lead handoff that preserves watches: cortex-handoff lead --help')
     parser.add_argument("--from", dest="old", required=True, metavar="SESSION_ID")
     parser.add_argument("--to-channel", required=True)
     parser.add_argument("--brief-file", type=Path, required=True)
@@ -154,6 +158,47 @@ def main(argv=None):
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else format_result(result))
     return int(result["state"] not in {"completed", "dry-run"})
+
+
+def lead_main(argv):
+    import os
+    import urllib.error
+    import urllib.request
+    import uuid
+    from .cli import resolve_task_token
+
+    parser = argparse.ArgumentParser(prog='cortex-handoff lead', description=
+        'Open a clean Slack lead thread and transparently move watches and callbacks.')
+    parser.add_argument('--brief-file', type=Path, required=True, help='New phase goal, artifacts, constraints, and in-flight items')
+    parser.add_argument('--title', default='阶段接棒')
+    parser.add_argument('--to-channel', help='Defaults to the current Slack channel')
+    parser.add_argument('--request-key', default='lead-' + uuid.uuid4().hex)
+    args = parser.parse_args(argv)
+    token = resolve_task_token(os.environ.get('CORTEX_TASK_TOKEN', ''))
+    if not token:
+        parser.error('active task token required')
+    url = os.environ.get('CORTEX_API_BASE_URL') or 'http://127.0.0.1:18184'
+    try:
+        payload = dict(request_key=args.request_key, title=args.title, channel=args.to_channel,
+                       brief=args.brief_file.read_text(encoding='utf-8'))
+        req = urllib.request.Request(url.rstrip('/') + '/cortex/v1/context/lead-handoff',
+            data=json.dumps(payload).encode(), headers={'X-Cortex-Task': token, 'Content-Type': 'application/json'})
+        if os.environ.get('CORTEX_TASK_HTTP_PROXY') == 'managed':
+            from urllib.parse import urlsplit
+            proxy = urlsplit(os.environ.get('http_proxy') or os.environ.get('HTTP_PROXY') or '')
+            if not proxy.netloc:
+                parser.error('managed sandbox proxy unavailable')
+            req.set_proxy(proxy.netloc, proxy.scheme)
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=15) as stream:
+            result = json.load(stream)
+    except urllib.error.HTTPError as exc:
+        print(exc.read().decode(errors='replace'), file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f'cortex-handoff lead: {exc}', file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
 
 
 if __name__ == "__main__":

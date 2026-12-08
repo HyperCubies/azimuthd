@@ -4,26 +4,35 @@
 
 [简体中文](README.zh.md) · [Quickstart](docs/quickstart.md) · [Architecture](docs/architecture.md) · [Documentation](docs/README.md) · [Agent guide](llms.txt)
 
-[What’s new in v0.2.0](docs/release-notes-v0.2.0.md)
+[What’s new in v0.3.1](https://github.com/iceglint/azimuthd/releases/tag/v0.3.1)
 
-[Official plugin examples](examples/plugins/) · [Writing plugins](docs/writing-plugins.md)
+Send work from QQ groups or Slack to the Codex, Claude Code, or DeepSeek Harness
+already on your computer. Work goes into a durable queue, and replies return to
+the original conversation with delivery receipts.
 
-Azimuthd is a self-hosted control plane for coding agents across **Slack**,
-**QQ (OneBot v11 / NapCat)**, and a **local CLI**. It routes work to
-**DeepSeek Harness (DSH)**, **OpenAI Codex**, **AGY**, or **Claude Code**, with a durable SQLite
-Inbox/Outbox and delivery receipts. Policy Packs shape execution; Dreaming
-handles scheduled jobs. The thin DSH plugin inspects and configures the
-standalone daemon without owning execution or state.
+- Working in one terminal? Run your harness CLI directly.
+- Connecting one chat to one agent? Use a lightweight bridge.
+- Need an always-on service, multiple entry points, group isolation, or a queue that survives restarts? Use Azimuthd.
 
-```mermaid
-flowchart LR
-    IM["Local CLI / Slack / OneBot"] --> I["Durable Inbox"]
-    I --> C["Azimuthd routing and prompt assembly"]
-    C --> H["Mock / DSH / Codex / AGY / Claude Code"]
-    H --> O["SQLite Outbox and receipts"]
-    O --> IM
-    D["DSH terminal plugin"] -->|"azimuthctl and Task API"| C
-```
+| Entry point | You need | Start here |
+| --- | --- | --- |
+| Offline Mock | Python 3.11+; no account or API key | `azimuthctl init --data-dir ./demo` |
+| QQ groups | `azimuthd[qq]`, your own OneBot v11 bridge, and a configured harness | [Set up managed QQ](docs/qq-adapter.md#built-in-setup) |
+| Slack | `azimuthd[slack]`, a Slack Socket Mode app, and a configured harness | [Set up Slack](deploy/standalone/README.md) |
+| DSH plugin | DSH and Node 24.9+; the plugin does not run the service | `dsh plugin --profile tui add dsh-plugin-azimuthd` |
+
+**Available now:** private QQ groups get a coordinator that can dispatch background
+work; public `az_like` groups isolate sessions by request. QQ and Slack support
+`!help`, `!calibrate`, and built-in Markdown and equation rendering.
+[Official example plugins](examples/plugins/) are opt-in. Automatic updates are off by default.
+
+**Boundaries:** a private QQ workbench is a private group, not a friend DM.
+Once committed to SQLite, queued work and per-part receipts survive process
+restarts. This does not recover QQ messages that arrived while OneBot was
+disconnected or resume a crashed shell command from its last instruction.
+
+For developers: [architecture and source map](docs/architecture.md) ·
+[input custody and service boundaries](docs/cortex/architecture-contract.md) · [agent guide](llms.txt)
 
 ## 30-second quickstart
 
@@ -41,13 +50,6 @@ turn ID, delivery ID and receipt, or omit `--once` to read lines from stdin.
 Container alternative: `docker compose run --build --rm chat`.
 Alternative installs: download the wheel from [GitHub Releases](https://github.com/iceglint/azimuthd/releases), or clone the repository and run `python -m pip install .` from the checkout.
 
-
-## Azimuthd or a simple IM bridge?
-
-| If you need… | Choose… |
-| --- | --- |
-| One chat connected to one terminal, with little setup and no durable state | A lightweight bridge |
-| Multiple IM surfaces or harnesses, queued work across restarts, and delivery receipts | Azimuthd |
 
 ## Ask your coding agent to install and verify
 

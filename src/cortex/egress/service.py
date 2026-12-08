@@ -123,7 +123,7 @@ class Egress:
         structured=isinstance(request,dict) and ('original_parts' in request or request.get('destination')=='new_thread')
         if structured:
             new_thread=isinstance(saved,dict) and saved.get('destination')=='new_thread'
-            saved_target=(saved.get('requested_target') or json.loads(existing['target'])) if new_thread else json.loads(existing['target'])
+            saved_target=(saved.get('requested_target') or json.loads(existing['target'])) if isinstance(saved,dict) else json.loads(existing['target'])
             saved_parts=saved.get('original_parts') if isinstance(saved,dict) else saved
             if saved_parts is None or existing['released']:
                 saved_parts=json.loads(existing['parts'])
@@ -142,8 +142,11 @@ class Egress:
                   ((existing['released'] and not json.loads(existing['parts'])) or
                    self.store.semantic_equal(saved_parts,original)))
         else:
-            saved_target=json.loads(existing['target'])
-            same=existing['released'] or self.store.semantic_equal(saved,request if request is not None else original)
+            pinned = isinstance(saved,dict) and saved.get('lead_route_pinned')
+            saved_target=saved['requested_target'] if pinned else json.loads(existing['target'])
+            same=existing['released'] or self.store.semantic_equal(
+                saved.get('original_parts') if pinned and saved.get('lead_unstructured_input') else saved,
+                request if request is not None else original)
         if normalize_target:
             saved_target=asdict(normalize_target(Target(**saved_target)))
             target=normalize_target(target) if target is not None else None
