@@ -227,7 +227,7 @@ class Ingress:
                 request.model_name and request.model_name.lower() not in SUPPORTED_HARNESSES
                 and not direct(request.model_name)))))
         if needs_catalog and not filtered_list:
-            catalog=await read_catalog(session,self.catalog)
+            catalog=await read_catalog(session,self.catalog,store=self.store)
             executor.catalog=lambda _:catalog
         if atomic:
             with self.store.tx():

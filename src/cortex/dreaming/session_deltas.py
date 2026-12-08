@@ -74,7 +74,7 @@ def _private(row: sqlite3.Row, visibility: dict[str, bool] | None) -> bool:
 
 def _owner(row: sqlite3.Row) -> str:
     if row["platform"] == "slack":
-        return OWNER_SLACK
+        return row["owner"] or OWNER_SLACK
     owner = str(row["owner"] or "")
     return owner if owner.isdigit() else OWNER_QQ
 

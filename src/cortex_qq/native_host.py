@@ -14,7 +14,6 @@ import time
 
 from fastapi import FastAPI,HTTPException,Request
 from cortex.contracts import Part,Target
-from cortex.paths import deployment_workspace
 from cortex.runtime.host import BaseNativeHost
 from cortex.store import ACTIVE_TURN_STATES, LIVE_INBOX_STATES, Store
 from cortex.ingress.messages import media_recovery
@@ -146,6 +145,10 @@ class NativeHost(BaseNativeHost):
                  for gid, route in self.routes.qq_groups(scope=self.scope).items()}
         # Validate the complete new table before touching an active receiver.
         configs={gid:parse_route(route,self.root) for gid,route in entries.items()}
+        from .configuration import ensure_route_dirs
+        for gid, route in entries.items():
+            if route.get('_schema_v3') and (gid not in self.runtimes or self.runtimes[gid].route != route):
+                ensure_route_dirs(route)
         source_configs={}
         for gid,cfg in configs.items():
             origin=entries[gid]['archive_source']
@@ -179,13 +182,12 @@ class NativeHost(BaseNativeHost):
         for gid,route in entries.items():
             if gid in self.runtimes:continue
             cfg=configs[gid];binding=cfg.bindings[gid]
-            if route.get('_schema_v3'):
-                from .configuration import ensure_route_dirs
-                ensure_route_dirs(route)
             origin=route['archive_source']
             if origin not in self.domains:
-                await self.migration.source_on_host(origin,gid,pr_workflow=source_configs[origin].pr_workflow is not None)
-                self.domains[origin]=SourceDomain(self,origin,source_configs[origin])
+                domain = SourceDomain(self, origin, source_configs[origin])
+                await self.migration.source_on_host(origin, gid,
+                    migrate_extension=getattr(domain.source_work, 'migrate', None))
+                self.domains[origin] = domain
             media=MediaAdapter.from_config(cfg.model_dump(mode='json'),artifact_dir=str(Path(self.root['state_dir'])/'inbound-media'))
             ingress=QQIngress(self.core,None,prepare_media=media.prepare,prepare_immediately=False,bot_user_id=cfg.bot_qq_id,route=route,config=cfg,root=self.root)
             admission=ingress
@@ -238,6 +240,7 @@ class NativeHost(BaseNativeHost):
         from cortex.egress.activity_client import consume
         self.tasks.extend([self.spawn(self.indicators.run(),name='qq-indicators'),
             self.spawn(consume(self.root.get('api_base_url','http://127.0.0.1:18184'),self.indicators,self._stop_event,
+                credential_config=self.root,
                 reconnect_grace_seconds=self.root.get('activity_reconnect_grace_seconds'),
                 on_error=lambda error:self.core.incident('qq-activity:'+self.scope,{'code':type(error).__name__,'detail':str(error)}),
                 on_recovered=lambda:self.core.resolved('qq-activity:'+self.scope,{'functional_check':'activity_snapshot_received_and_applied','result':'passed'})),name='qq-activity-stream')])
@@ -287,16 +290,15 @@ class NativeHost(BaseNativeHost):
                 runtime.receiver=receiver
                 runtime.tasks.append(self.spawn(receiver.run(self._stop_event),name='qq-intake:'+gid,drain=True))
             runtime.tasks.append(self.recovery_task(runtime.ingress,self._stop_event,name='qq-media:'+gid,drain=True))
-            repost_defaults = deployment_workspace('qq_social_cache_workspaces', binding.workspace)
-            repost_enabled = route.get('repost_image_enabled')
-            if repost_enabled is None:
-                repost_enabled = (
-                    repost_defaults.get('group_id') == gid
-                    and bool(repost_defaults.get('gateway_db'))
-                )
-            if self.scope == 'public' and cfg.napcat_base_url and repost_enabled:
-                from .repost_image import run as run_repost_image
-                runtime.tasks.append(self.spawn(run_repost_image(self,runtime),name='qq-repost-image:'+gid))
+            from cortex.extensions import ExtensionError, hook, require_component
+            runtime.extension_error = None
+            try:
+                module = require_component(getattr(self, 'root', {}), 'qq.runtime', required=bool(route.get('repost_image_enabled')))
+                if module:
+                    hook(module, 'qq.runtime', 'start_tasks')(self, runtime)
+            except ExtensionError as exc:
+                runtime.extension_error = str(exc)
+                log.error('%s', exc)
             if binding.archives_history_images:
                 from cortex_qq.protocol.history_images import HistoryImageArchive
                 from .ancillary import archive_live,archive_backfill
@@ -325,7 +327,7 @@ class NativeHost(BaseNativeHost):
     def begin_drain(self):
         self.stopping=True
         for domain in self.domains.values():
-            if domain.pr:domain.pr.stopping.set()
+            if domain.source_work: domain.source_work.drain()
 
     async def drain(self):
         self.begin_drain()
@@ -372,7 +374,13 @@ class NativeHost(BaseNativeHost):
             if group_id not in self.runtimes:raise HTTPException(404,detail='group_not_mounted')
             failed=self.failed_loops(group_id)
             intake=self.intake_health().get(group_id)
-            return {'status':'degraded' if failed or intake and intake['state']=='degraded' else 'ok',
+            runtime = self.runtimes[group_id]
+            route = runtime.route
+            domain = self.domains.get(route['archive_source'])
+            errors = [error for error in (getattr(runtime, 'extension_error', None),
+                      getattr(runtime.capabilities, 'component_error', None), getattr(domain, 'source_error', None)) if error]
+            return {'extension_errors': errors, 'session_mode': route.get('session_mode'), 'qq_thread_mode': route.get('qq_thread_mode'),
+                'intake_registered': bool(getattr(getattr(runtime, 'receiver', None), 'registered', False)), 'status':'degraded' if failed or intake and intake['state']=='degraded' else 'ok',
                 'failed_loops':failed,'intake':intake,'scope':self.scope,'group_id':group_id,'loaded_generation':self.root.get('_loaded_generation')}
         @app.get('/api/status')
         async def status(group_id:str|None=None):
@@ -510,8 +518,7 @@ class NativeHost(BaseNativeHost):
             from .native_forward import operation
             return await operation(self,task_token,name,payload)
         gid=str(task['group_id']);binding=runtime.config.bindings[gid]
-        from .capabilities import PATHS
-        if name in PATHS:return await runtime.capabilities.operation(task,name,payload)
+        if name in runtime.capabilities.paths:return await runtime.capabilities.operation(task,name,payload)
         if name in {'native.send','members.search'}:
             from .native_messages import operation
             return await operation(self,runtime,domain,task,name,payload)
@@ -534,9 +541,9 @@ class NativeHost(BaseNativeHost):
         if name=='pr':
             if binding.is_public or not runtime.config.pr_workflow or runtime.config.pr_workflow.group_id != gid:
                 raise HTTPException(404,detail='unknown QQ operation')
-            if domain.pr is None:raise HTTPException(503,detail='PR workflow unavailable')
-            from .operation_models import PROperationRequest
-            return await domain.pr.operate(task,PROperationRequest.model_validate({**payload,'task_id':task['task_id']}))
+            if domain.source_work is None:
+                raise HTTPException(503, detail=domain.source_error or 'QQ source extension unavailable')
+            return await domain.source_work.operate(task, payload)
         if name.startswith('schedules.'):
             return await self.schedule_operation(runtime,domain,task,name.split('.',1)[1],payload)
         if name=='personal_preferences':

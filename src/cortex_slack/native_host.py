@@ -22,6 +22,7 @@ from .bootstrap import prepare
 from .provider import create_provider
 from .state import SourceLedger
 from .listener import ListenerConnection
+from .settings import config_path
 
 log=logging.getLogger('cortex_slack')
 # The SDK pings every 5 seconds and declares a connection stale after four
@@ -238,6 +239,7 @@ class NativeHost(BaseNativeHost):
         await self.start_source_input(forms)
         self.tasks.extend([asyncio.create_task(self.indicators.run(),name='slack-indicators'),
             asyncio.create_task(consume(self.root.get('api_base_url','http://127.0.0.1:18184'),self.indicators,self.stop,
+                credential_config=self.root,
                 reconnect_grace_seconds=self.root.get('activity_reconnect_grace_seconds'),
                 on_error=lambda error:self.core.incident('slack-activity',{'code':type(error).__name__,'detail':str(error)}),
                 on_recovered=lambda:self.core.resolved('slack-activity',{'functional_check':'activity_snapshot_received_and_applied','result':'passed'})),name='slack-activity'),
@@ -264,7 +266,7 @@ class NativeHost(BaseNativeHost):
 
 
 async def run(root,*,host_config=None,**kwargs):
-    host=NativeHost(root,host_config or root['providers']['slack']['legacy_config'])
+    host=NativeHost(root,host_config or config_path(root.get('providers', {}).get('slack', {})))
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGUSR1):loop.add_signal_handler(sig,host.stop.set)
     try:await host.start();await host.stop.wait()

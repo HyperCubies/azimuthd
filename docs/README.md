@@ -10,6 +10,7 @@
   [execution status and phase handoffs](cortex/codex-efficiency-w1.md),
   and the [subsystems reference](cortex/unified-subsystems.md).
 - [Official plugin examples](../examples/plugins/) and [writing plugins](writing-plugins.md).
+- [Writing IM adapters](writing-im-adapters.md): inbound custody, managed actions, archive, observation and commentary.
 - [DSH terminal plugin](dsh-plugin.md) and [OneBot v11: private coordinator, az-like public group, and natural-language operations](qq-adapter.md).
 
 - [Audience calibration](audience-calibration.md): opt-in personal communication preferences.

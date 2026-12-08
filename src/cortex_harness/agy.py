@@ -347,7 +347,7 @@ class AgyHarness(Consumption):
                 session.config.get('base_instructions'),
                 session.config.get('developer_instructions'),
                 session.config.get('sandbox', 'danger-full-access'),
-                session.config.get('provider'), session.config.get('model'),
+                session.config.get('provider'), session.config.get('model'), session.config.get('native_project_dir'),
             ):
                 # Configuration reuse does not prove the subprocess survived.
                 # The protocol core's idempotent start retains native identity,
@@ -399,6 +399,7 @@ class AgyHarness(Consumption):
                 allowed = scoped_agy_permission(dict(params),cwd=resolved_cwd,
                     additional_directories=additional_dirs,
                     readable_directories=[*(cur_cfg.get('agy_readable_directories') or []),*private_read_roots,*agy_meta_roots,*self.readable_media,*extra_turn_media],
+                    readonly_overlays=cur_cfg.get('agy_readonly_overlays'),
                     allowed_mcp_servers=allowed_mcp,
                     allowed_url_hosts=cur_cfg.get('agy_allowed_url_hosts') or [],
                     allow_public_urls=bool(cur_cfg.get('agy_allow_public_urls')),
@@ -435,7 +436,8 @@ class AgyHarness(Consumption):
             if cfg.get('outer_transient_retry'):
                 self.core.retry_mcp_preload = False
             self.native_session_id = await self.core.start(startup_timeout=cfg.get('startup_timeout', 60))
-            self._loaded_base = (cfg.get('base_instructions'), cfg.get('developer_instructions'), sandbox_mode, cfg.get('provider'), cfg.get('model'))
+            self._loaded_base = (cfg.get('base_instructions'), cfg.get('developer_instructions'), sandbox_mode,
+                                 cfg.get('provider'), cfg.get('model'), cfg.get('native_project_dir'))
             if cfg.get('ephemeral') and cfg.get('core_db') and self.native_session_id:
                 core_db_path = Path(str(cfg['core_db']))
                 if core_db_path.is_file():

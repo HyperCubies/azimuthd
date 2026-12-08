@@ -250,6 +250,8 @@ def main():
     access_change = access.add_mutually_exclusive_group()
     access_change.add_argument('--enable', action='store_true')
     access_change.add_argument('--disable', action='store_true')
+    access.add_argument('--include-private', action='store_true',
+                        help='With --enable, admit verified members of joined private channels too (DM unchanged).')
     provision = sub.add_parser('provision')
     provision.add_argument('--name', required=True)
     provision.add_argument('--workspace-name', required=True)
@@ -297,7 +299,10 @@ def main():
             return 0
         if args.command == 'public-access':
             from cortex_slack.ops.channel_access import configure
-            result = configure(ROOT, True if args.enable else False if args.disable else None)
+            if args.include_private and not args.enable:
+                parser.error('--include-private requires --enable')
+            result = configure(ROOT, True if args.enable else False if args.disable else None,
+                               include_private=args.include_private)
             with closing(source_connect(ROOT/'state.sqlite3')) as db:
                 row = db.execute("select payload from audit where kind='service.connected' order by id desc limit 1").fetchone()
             result['receiver_supports_public_members'] = bool(row and json.loads(row[0]).get('public_channel_members'))

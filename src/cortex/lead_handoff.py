@@ -36,7 +36,8 @@ def successor(store, session):
     return current
 
 
-def enqueue(store, source, target, request_key, title, brief, *, template, choice, channel_binding=False):
+def enqueue(store, source, target, request_key, title, brief, *, template, choice,
+            channel_binding=False, source_turn_id=None, caller_service=None):
     from .egress.service import Egress
     key = 'lead-handoff:' + request_key
     with store.tx():
@@ -65,6 +66,7 @@ def enqueue(store, source, target, request_key, title, brief, *, template, choic
         return Egress(store).send(source.session_id, key, target,
                                   (Part('markdown', text=brief),), mode='c2c',
                                   request={'destination': 'new_thread', 'title': title, 'lead_handoff': True,
+                                           'source_turn_id': source_turn_id, 'caller_service': caller_service,
                                            **binding, 'model_choice': choice})
 
 

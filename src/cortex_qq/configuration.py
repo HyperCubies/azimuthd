@@ -89,6 +89,10 @@ def parse_route(route,root):
     from cortex.paths import resolve_codex_executable, resolve_agy_executable, resolve_python_executable
     raw=deepcopy(route.get('configuration') or {});gid=str(route['group_id'])
     binding=deepcopy((raw.get('bindings') or {}).get(gid) or {})
+    from cortex.extensions import component, hook
+    extension = component(root, 'qq.binding')
+    if extension:
+        binding = hook(extension, 'qq.binding', 'normalize_binding')(binding)
     raw['bindings'] = {gid: binding}
     if route.get('_schema_v3'):
         providers = (root.get('providers') or {}).get('qq') or {}
@@ -151,6 +155,8 @@ def parse_route(route,root):
             and not any(key in selected for key in ('agent_process_status_reactions',
                         'working_reaction_emoji_id', 'completion_reaction_emoji_id'))):
         selected['agent_process_status_reactions'] = True
+    if route.get('_schema_v3') and selected.get('agent_process_status_reactions'):
+        selected.setdefault('completion_reaction_emoji_id', 9989)
     access = str(route.get('access') or selected.get('access') or route['scope']).strip().lower()
     selected['access'] = access
     if route['scope'] == 'public' and access == 'semi_public':
@@ -296,6 +302,15 @@ def normalize_route(gid, entry, defaults, root, *, strict):
     if entry.get('legacy_config_path') or entry.get('configuration_source'):
         raise ValueError('external QQ configuration requires route migrate-legacy')
     data = Path(root.get('data_dir') or root.get('state_dir') or resolve_state_dir(root)).resolve()
+    from .group_layout import canonical_path, execution_layout, resolve_resources
+    resolve_resources(entry, qq_defaults, data)
+    if 'project_dir' in entry:
+        if access != 'private':
+            raise ValueError('project_dir is for private QQ groups')
+        project = canonical_path(entry['project_dir'])
+        if not project.is_dir():
+            raise ValueError('QQ project_dir must be an existing project directory')
+        entry['project_dir'] = str(project)
     if scope == 'public':
         base = data / 'public' / gid
         if base.resolve() != base:
@@ -308,6 +323,7 @@ def normalize_route(gid, entry, defaults, root, *, strict):
             if path.is_relative_to(data) and not path.is_relative_to(base):
                 raise ValueError(f'public group {gid} {key} outside its isolation directory')
         entry['model_list_enabled'] = False
+        execution_layout(entry, entry['workspace'])
     else:
         work_base = Path(defaults.get('workspace_root') or data / 'workspaces').resolve()
         if 'workspace_slug' in entry:
@@ -332,6 +348,14 @@ def normalize_route(gid, entry, defaults, root, *, strict):
             entry.setdefault(key, value)
     entry.setdefault('reliable_consumer_id', (embedded.get('reliable_consumer_ids') or {}).get(gid) or f'qq:{gid}')
     entry.setdefault('reliable_consumer_channel', (embedded.get('reliable_consumer_channels') or {}).get(gid) or gid)
+    if scope == 'public':
+        # History roots are group-owned even for a shared-service fleet.
+        # Legacy explicitly located archives are validated by the existing
+        # route topology; new shared-service routes cannot share one DB.
+        if entry['public_kind'] == 'shared_service':
+            for field in ('db_path', 'archive_source', 'media_root'):
+                if not canonical_path(entry[field]).is_relative_to(state):
+                    raise ValueError('shared-service group history must stay in its runtime root')
     entry['_schema_v3'] = True
     return entry
 
@@ -347,3 +371,26 @@ def ensure_route_dirs(route):
                 if dest.resolve() != dest:
                     raise ValueError('isolated runtime path traverses a symlink')
             dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    if route.get('access') == 'public':
+        from .group_layout import execution_layout
+        from cortex_harness.cold_home import (codex_credentials, initialize_mcp, link_credential,
+                                              require_private_native_paths)
+        ws = Path(route['workspace'])
+        projection = ws / '.cortex'
+        if projection.is_symlink():
+            raise ValueError('public projection must not be a symlink')
+        projection.mkdir(exist_ok=True)
+        execution_layout(route, ws).bwrap_mounts()
+        # Config is separate from identity/auth. Publish a nonempty valid
+        # file atomically before either backend starts its first turn.
+        if route.get('codex_home'):
+            require_private_native_paths(route['codex_home'], 'sessions', 'archived_sessions', 'history.jsonl')
+            codex_credentials(route['_credential_home'], route['codex_home'])
+        if route.get('agy_home'):
+            require_private_native_paths(route['agy_home'], '.gemini/config', '.gemini/antigravity-cli/brain')
+            link_credential(route['_credential_home'], route['agy_home'],
+                            '.gemini/antigravity-cli/antigravity-oauth-token')
+        initialize_mcp(ws / '.agents' / 'mcp_config.json')
+        if route.get('agy_home'):
+            initialize_mcp(Path(route['agy_home']) / '.gemini/config/mcp_config.json')

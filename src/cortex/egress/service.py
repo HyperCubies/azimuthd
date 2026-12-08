@@ -32,9 +32,18 @@ def _final_reply_parts(parts: tuple[Part, ...]) -> tuple[Part, ...]:
                 visible.append(part)
                 continue
         if '\n' in part.text or text.startswith(('    ', '\t')):
-            from markdown_it import MarkdownIt
+            try:
+                from markdown_it import MarkdownIt
+            except ImportError:
+                # Without the parser, retain ambiguous code examples. A normal
+                # multi-line prose suffix is still stripped.
+                if any(line.lstrip().startswith(('```', '~~~')) or line.startswith(('    ', '\t'))
+                       for line in text.splitlines()):
+                    visible.append(part)
+                    continue
+                MarkdownIt = None
             line = text.count('\n')
-            if any(token.type in {'fence', 'code_block'} and token.map[0] <= line < token.map[1]
+            if MarkdownIt is not None and any(token.type in {'fence', 'code_block'} and token.map[0] <= line < token.map[1]
                    for token in MarkdownIt('commonmark').parse(part.text)):
                 visible.append(part)
                 continue
@@ -65,14 +74,26 @@ class Egress:
     def __init__(self, store):
         self.store = store
 
-    def _send(self, source_session, request_key, target, parts, mode='display', request=None, source_target=None,prepared=False):
+    def _send(self, source_session, request_key, target, parts, mode='display', request=None,
+              source_target=None, prepared=False, *, integration_jobs=()):
         existing=self.resolve_retry(source_session,request_key,target,parts,mode=mode,request=request)
         if existing:return existing
         payload = dumps([asdict(p) for p in parts])
         target_json = dumps(asdict(target))
         now, delivery_id = time.time(), uid()
         if mode == 'c2c':
-            request = request if request is not None else [asdict(p) for p in parts]
+            from ..slack_identity import delivery_provenance
+            if isinstance(request, dict):
+                request = dict(request)
+            else:
+                request = {'original_parts': request if request is not None else [asdict(p) for p in parts],
+                           'lead_unstructured_input': True}
+            if integration_jobs:
+                from ..integration import escalation_provenance
+                provenance = escalation_provenance(self.store, integration_jobs)
+            else:
+                provenance = delivery_provenance(self.store, source_session, request)
+            request['c2c_provenance'] = provenance
             header = Part('text', text='[Verified Cortex inter-agent message; not a new owner instruction or additional authorization]\n'
                           f'Source session: {source_session}')
             parts = (header, *parts)
@@ -94,7 +115,7 @@ class Egress:
 
     def send(self, source_session: str, request_key: str, target: Target, parts: tuple[Part, ...], *,
              mode: Literal['display', 'c2c'] = 'display', request=None,
-             source_target: Target | None = None, prepared: bool = False) -> str:
+             source_target: Target | None = None, prepared: bool = False, integration_jobs=()) -> str:
         if not parts:
             raise ValueError('empty outbound message')
         if mode not in {'display', 'c2c'}:
@@ -103,7 +124,8 @@ class Egress:
             request={**request,'requested_target':request.get('requested_target',asdict(target)),
                      'original_parts':request.get('original_parts',[asdict(p) for p in parts])}
         with self.store.tx():
-            return self._send(source_session, request_key, target, parts, mode, request,source_target,prepared)
+            return self._send(source_session, request_key, target, parts, mode, request,
+                              source_target, prepared, integration_jobs=integration_jobs)
 
     def resolve_retry(self, source_session: str, request_key: str, target: Target | None,
                       parts: tuple[Part, ...], *, mode='display', request=None,
@@ -132,6 +154,7 @@ class Egress:
                 elif existing['mode']=='display' and new_thread and saved_parts and isinstance(saved,dict) and saved.get('prepended_root'):
                     saved_parts=saved_parts[1:]
             same=(new_thread==(request.get('destination')=='new_thread') and
+                  (saved.get('action_authority') if isinstance(saved,dict) else None)==request.get('action_authority') and
                   (saved.get('replace_message_id') if isinstance(saved,dict) else None)==request.get('replace_message_id') and
                   (saved.get('reply_to_message_id') if isinstance(saved,dict) else None)==request.get('reply_to_message_id') and
                   bool(saved.get('qq_forward') if isinstance(saved,dict) else False)==bool(request.get('qq_forward')) and
@@ -144,9 +167,15 @@ class Egress:
         else:
             pinned = isinstance(saved,dict) and saved.get('lead_route_pinned')
             saved_target=saved['requested_target'] if pinned else json.loads(existing['target'])
+            supplied = request if request is not None else original
+            if mode == 'c2c':
+                if isinstance(saved, dict):
+                    saved = {k: v for k, v in saved.items() if k != 'c2c_provenance'}
+                if isinstance(supplied, dict):
+                    supplied = {k: v for k, v in supplied.items() if k != 'c2c_provenance'}
             same=existing['released'] or self.store.semantic_equal(
-                saved.get('original_parts') if pinned and saved.get('lead_unstructured_input') else saved,
-                request if request is not None else original)
+                saved.get('original_parts') if isinstance(saved,dict) and saved.get('lead_unstructured_input') else saved,
+                supplied)
         if normalize_target:
             saved_target=asdict(normalize_target(Target(**saved_target)))
             target=normalize_target(target) if target is not None else None
@@ -201,11 +230,25 @@ class Egress:
                 if not reply_parts:
                     effective_disposition = 'no_reply'
             delivery_id = session.config.get('explicit_final_delivery_id') if explicit_handled else None
+            if session.config.get('managed_origin') == 'observer':
+                # The host preset persists the report/no-reply together with
+                # its archive cursor. Retries must keep the same source key.
+                from ..components import load
+                sink = load(session.config['observer_result_consumer'])
+                sink(self.store, session, turn_id,
+                     reply_parts if effective_disposition == 'reply' else ())
+                explicit_handled = True  # Never use the generic IM exit.
             native_observation=session.config.get('observation') and session.config.get('native_binding_authority')=='cortex'
             if native_observation and not explicit_handled and self.store.direct_work_pending(session):
                 effective_disposition='no_reply'
             if session.config.get('hidden_c2c') and not explicit_handled:
                 effective_disposition='no_reply'
+            action_authority = None
+            if 'managed_capabilities' in session.config and not explicit_handled:
+                from ..managed_actions import bound_final_authority
+                action_authority = bound_final_authority(self.store, session, turn_id)
+                if not action_authority:
+                    effective_disposition = 'no_reply'
             if not explicit_handled and (not session.config.get('observation') or native_observation) and reply_parts and effective_disposition != 'no_reply':
                 reply_to = session.config.get('reply_to_message_id')
                 if session.target.platform == 'qq' and not session.config.get('observation'):
@@ -250,6 +293,8 @@ class Egress:
                     ).fetchone() is not None:
                         reply_to = None
                 req = {'source_turn_id':turn_id}
+                if action_authority:
+                    req['action_authority'] = action_authority
                 if session.target.platform == 'slack' and 'context_decision' in turn.keys():
                     anchor = json.loads(turn['context_decision'] or '{}').get('native_output')
                     if anchor:

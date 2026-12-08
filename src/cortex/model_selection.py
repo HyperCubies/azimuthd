@@ -23,7 +23,7 @@ MODEL_NAME=re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]*')
 CLAUDE_MODEL_NAME = re.compile(MODEL_NAME.pattern + r'(?:\[1m\])?')
 
 
-from .model_roles import as_choice, choice_spec, make_binding, resolve_effective_model
+from .model_roles import as_choice, choice_spec, make_binding, resolve_effective_model, role_spec
 
 
 def legacy_binding(session):
@@ -198,9 +198,19 @@ def repair_retired_choice(store, session):
         return updated
 
 
-async def catalogs(session):
+def _codex_role_effort(session, store):
+    table = _routes(store)
+    role = role_spec(table.data if table is not None else session.config, 'default')
+    return role.get('effort') if role['harness'] == 'codex' else None
+
+
+async def catalogs(session, *, store=None):
     """Read model/list and AGY models; never infer an allowed-model table."""
     cfg = session.config
+    explicit_effort = (cfg.get('harnesses') or {}).get('codex', {}).get('effort')
+    if not explicit_effort and session.harness == 'codex':
+        explicit_effort = cfg.get('effort')
+    inherited_effort = _codex_role_effort(session, store) if not explicit_effort else None
     choices, notes = {}, []
     server = AsyncJsonlAppServer([cfg.get('codex_executable', paths.resolve_codex_executable()), 'app-server'],
                                  cwd=session.workspace, env=environment(session))
@@ -217,9 +227,10 @@ async def catalogs(session):
                 route = {'backend': 'codex', 'model': model}
                 supported = [r.get('reasoningEffort') if isinstance(r, dict) else r
                              for r in value.get('supportedReasoningEfforts', [])]
-                effort = cfg.get('harnesses', {}).get('codex', {}).get('effort', cfg.get('effort'))
-                if supported and effort not in supported:
-                    effort = value.get('defaultReasoningEffort')
+                effort = explicit_effort if not supported or explicit_effort in supported else None
+                if not effort:
+                    effort = (inherited_effort if inherited_effort and inherited_effort in supported
+                              else value.get('defaultReasoningEffort'))
                 if effort:
                     route['effort'] = effort
                 choices[model] = route
@@ -261,7 +272,8 @@ async def catalogs(session):
     except Exception as exc:
         notes.append('Gemini API catalog unavailable: ' + type(exc).__name__)
     try:
-        choices.update(codex_catalog_routes(cfg, environment(session), load_env_value_fn=load_env_value))
+        choices.update(codex_catalog_routes(cfg, environment(session), load_env_value_fn=load_env_value,
+                                            effort=explicit_effort or inherited_effort))
     except Exception as exc:
         notes.append('Custom Codex catalog unavailable: ' + type(exc).__name__)
     try:
@@ -282,8 +294,11 @@ async def catalogs(session):
 
 
 
-async def read_catalog(session, injected):
-    result = (injected or catalogs)(session)
+async def read_catalog(session, injected, *, store=None):
+    if injected is not None:
+        result = injected(session)
+    else:
+        result = catalogs(session, store=store)
     return await result if inspect.isawaitable(result) else result
 
 
@@ -502,7 +517,6 @@ def default_harness_choice(store, session, target, harness):
                 route.setdefault(field, cfg[field])
     table = _routes(store)
     if table:
-        from .model_roles import role_spec
         for role in ('default', 'worker', 'fast', 'distill', 'review'):
             option = role_spec(table.data, role)
             if option['harness'] == harness:
@@ -587,6 +601,7 @@ async def resolve_spawn_choice(store, session, *, target=None, model=None, harne
         canonical = _match_dsh_model(model)
         if canonical is not None:
             return {'backend': 'dsh', 'model': canonical}
+    configured_codex = None
     if catalog is None:
         fast = _configured_choices(store, session, target)
         exact = model_matches(model, fast) if model.lower() in _SHORT_ALIAS_SHAPES else [name for name in fast if name.lower() == model.lower()]
@@ -594,8 +609,19 @@ async def resolve_spawn_choice(store, session, *, target=None, model=None, harne
             chosen = dict(fast[exact[0]])
             if harness and chosen.get('backend') != harness:
                 raise ValueError('model_backend_mismatch')
-            return chosen
-    choices, _notes = await read_catalog(session, catalog)
+            if chosen.get('backend') != 'codex' or chosen.get('effort') or not _codex_role_effort(session, store):
+                return chosen
+            # A configured ID can be selected even during a catalog outage.
+            # When present in the catalog, use its validated effort without
+            # replacing the configured provider or launch options.
+            configured_codex = (chosen, exact[0])
+    choices, _notes = await read_catalog(session, catalog, store=store)
+    if configured_codex is not None:
+        chosen, name = configured_codex
+        entry = choices.get(name, {})
+        if entry.get('backend') == 'codex' and entry.get('provider') == chosen.get('provider') and entry.get('effort'):
+            return {**chosen, 'effort': entry['effort']}
+        return dict(chosen)
     pool = ({name: route for name, route in choices.items() if route.get('backend') == harness}
             if harness else choices)
     matches = model_matches(model, pool)

@@ -24,5 +24,5 @@
    - 用户问“有哪些活在跑”“刚才做到哪”时，先用 `cortex_task.qq_subthreads`（或 GET /cortex/v1/subthreads；CLI `azimuth-task subthreads`），用实测状态、耗时、里程碑回答。若没有记录，不要编造；已有私下回报与系统状态分开说。
    - 用户要一张过程卡或合并转发时，使用已脱敏的里程碑整理成可读的文字节点，向当前群调用一次 POST /cortex/v1/send，`mode="display"`、`qq_forward=true`、唯一 `request_key` 和文字 `parts`（每段 kind=text），不另选目标、不外发原始日志；确认送达后用 `[[cortex:no-reply]]` 避免重发。
 6. 私域 owner 自然语言接入新群或改模式：
-   - 使用 `cortex_task.qq_groups` 查机器人可见群（只在当前用户请求时）；同名时先对齐群号，群名只是数据。然后调用 `cortex_task.qq_route_preview`，动作 `add-group` 或 `set-mode`。先展示群名/群号、访问类型、模式、工作区和生效模型，并请 owner 在**下一条独立消息**原样回复预览给出的自然语言确认句。不要让用户照抄内部工具或调用参数。
-   - 只有收到该独立确认句才调用 `cortex_task.qq_route_apply`（输入该次的 preview_id；不要重新生成预览）。被拒绝不能绕到读文件、编辑配置或执行管理 CLI。若只读限制返回 CLI 命令，原样交给 owner 在服务账号下执行，助手自身不执行。没有受控能力时如实说明，不能说已成功。
+   - 使用 `cortex_task.qq_groups` 查机器人可见群（只在当前用户请求时）；同名时先对齐群号，群名只是数据。然后调用 `cortex_task.qq_route_preview`，动作 `add-group` 或 `set-mode`。先展示群名/群号、访问类型、模式、工作区和生效模型，并请 owner 在**下一条独立消息**回复预览给出的自然确认短句或 4 位数字（可用语音）。不要让用户照抄内部工具或调用参数。
+   - 只有收到该条独立确认才调用 `cortex_task.qq_route_apply`（输入该次的 preview_id；不要重新生成预览）。被拒绝不能绕到读文件、编辑配置或执行管理 CLI。若只读限制返回 CLI 命令，原样交给 owner 在服务账号下执行，助手自身不执行。没有受控能力时如实说明，不能说已成功。

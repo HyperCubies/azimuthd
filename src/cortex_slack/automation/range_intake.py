@@ -377,8 +377,10 @@ class Intake:
     def flush_reports(self):
         if not self.store:
             return
-        from cortex_slack.incidents.infra_incidents import report_service
-        report = self.report or report_service
+        from cortex_slack.incident_hooks import callback
+        report = self.report or callback(self.cfg, 'report')
+        if not report:
+            return
         for row in self.store.db.execute(REPORT_QUERY).fetchall():
             stage = row['error'].split(':',1)[0]
             report('range-intake',row['owner_source'],row['id'],'operation_failed',time.time(),

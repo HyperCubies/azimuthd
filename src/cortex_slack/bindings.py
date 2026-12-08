@@ -10,6 +10,7 @@ from cortex.model_selection import refresh_model
 from cortex.native_bindings import assemble_session
 from cortex_harness.availability import default_agy_model, reconcile_fallback_harnesses
 from .bootstrap import prepare
+from .settings import config_path
 
 class SlackBindings:
     def __init__(self,core,config_path,*,routes=None,root=None):
@@ -91,6 +92,8 @@ class SlackBindings:
         for key in ('model_capacity_recovery', 'transient_retry'):
             if key in runtime:
                 cfg[key] = runtime[key]
+        cfg['extensions'] = {name: spec for name, spec in self.root.get('extensions', {}).items()
+                             if name == 'task.published-service'}
         for key in ('profile_preferences_file', 'team_id'):
             if key in runtime or key in self.root:
                 cfg[key] = runtime.get(key, self.root.get(key))
@@ -205,12 +208,20 @@ class SlackBindings:
             rows=self._read('SELECT native_id FROM harness_sessions WHERE conversation=? AND harness=?',(conv,backend));native=rows[0]['native_id'] if rows else None
         from cortex_slack.base_instructions import configured_base
         options={k:runtime[k] for k in ('codex_home','codex_executable','team_id','owner_user_id','owner_user_ids','profile_preferences_file','voice_model','voice_timeout','file_fetching','model_capacity_recovery','transient_retry') if runtime.get(k) is not None}
+        options['extensions'] = {name: spec for name, spec in self.root.get('extensions', {}).items()
+                                 if name == 'task.published-service'}
+        for key in ('managed_capabilities', 'audience_context'):
+            if key in runtime:
+                options[key] = runtime[key]
         for key in ('profile_preferences_file', 'team_id', 'owner_user_id', 'owner_user_ids', 'custom_providers', 'mcp_image_max_bytes', 'service_ingress_url', 'service_ingress_available', 'voice', 'data_dir', 'state_dir', 'voice_local_model', 'dreaming_config',
                     'voice_model', 'voice_timeout', 'deepseek_api_key_file', 'dsh_api_key_file'):
             if key in self.root:
                 options.setdefault(key, self.root[key])
             if key in runtime:
                 options[key] = runtime[key]
+        # The Slack adapter owns authenticated identity, not the workspace route.
+        if 'owner_user_id' in cfg:
+            options['owner_user_id'] = cfg['owner_user_id']
         if workspace_generation:
             options['workspace_generation']=workspace_generation
         self._policy(options, target, cfg)
@@ -259,7 +270,7 @@ class SlackBindings:
 
 
 def create_bindings(core,routes,cfg,root):
-    return SlackBindings(core,cfg.get('config_file') or cfg['legacy_config'],routes=routes,root=root)
+    return SlackBindings(core,config_path(cfg),routes=routes,root=root)
 
 
 def spawn_session(store,base,target,model=None):

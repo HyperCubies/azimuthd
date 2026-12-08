@@ -1,4 +1,4 @@
-"""Public-channel configuration commands and durable failure intake."""
+"""Verified Slack channel-member configuration and durable failure intake."""
 import asyncio
 import hashlib
 import json
@@ -12,10 +12,10 @@ from cortex_slack.ops.reply_modes import DEFAULT_PATH, load_modes, set_mode
 from cortex_slack.runtime_paths import RUNTIME_ROOT
 import cortex_slack.commands as slack_commands
 
-VERSION = '2026-10-19-public-channel-members-v1'
+VERSION = '2026-12-08-channel-members-v2'
 
 
-def configure(root=RUNTIME_ROOT, enabled=None):
+def configure(root=RUNTIME_ROOT, enabled=None, *, include_private=False):
     path = Path(root) / 'config.json'
     if enabled is not None:
         if type(enabled) is not bool:
@@ -23,20 +23,31 @@ def configure(root=RUNTIME_ROOT, enabled=None):
         with config_lock(path):
             cfg = json.loads(path.read_text())
             configuration_health(cfg, root)
+            if enabled and include_private and not cfg.get('owner_user_id'):
+                raise ValueError('channel member access requires a configured Slack owner')
             cfg['public_channel_members_enabled'] = enabled
+            if include_private or not enabled:
+                cfg['channel_members_enabled'] = enabled
             write_json(path, cfg)
     cfg = json.loads(path.read_text())
     if enabled is not None and cfg.get('public_channel_members_enabled') is not enabled:
         raise RuntimeError('public access readback mismatch')
-    return {'ok': True, 'public_channel_members_enabled': cfg.get('public_channel_members_enabled') is True,
-            'private_channels': 'existing_allowed_user_ids', 'reply_mode_scope': 'channel',
+    members = cfg.get('channel_members_enabled') is True
+    if enabled is not None and (include_private or not enabled) and members != enabled:
+        raise RuntimeError('channel member access readback mismatch')
+    return {'ok': True, 'public_channel_members_enabled': members or cfg.get('public_channel_members_enabled') is True,
+            'channel_members_enabled': members, 'private_channels': 'verified_members' if members else 'owner_only',
+            'reply_mode_scope': 'channel',
             'saved': enabled is not None, 'version': VERSION}
 
 
-def flush_reports(root=RUNTIME_ROOT, audit=None):
+def flush_reports(root=RUNTIME_ROOT, audit=None, *, config=None):
     from cortex_slack.ops.incident_config_guard import flush_pending_service_incidents
+    path = Path(root) / 'config.json'
+    if config is None:
+        config = json.loads(path.read_text()) if path.is_file() else {}
     return flush_pending_service_incidents(
-        Path(root) / 'public-access-pending',
+        Path(root) / 'public-access-pending', config=config,
         on_error=(
             (lambda path, exc: audit('public_access.incident_intake_failed', {'error': type(exc).__name__, 'pending': path.name}))
             if audit else None
@@ -54,7 +65,8 @@ def report_failure(ledger, cfg, event, event_id, stage):
             'outcome': 'failed', 'impact': 'unavailable'}
     emit_durable_service_incident(
         ledger, RUNTIME_ROOT / 'public-access-pending', key + '.json', data,
-        runtime_root=RUNTIME_ROOT, write_fn=write_json, flush_fn=lambda: flush_reports(audit=ledger.audit),
+        runtime_root=RUNTIME_ROOT, write_fn=write_json, config=cfg,
+        flush_fn=lambda: flush_reports(audit=ledger.audit, config=cfg),
     )
 
 

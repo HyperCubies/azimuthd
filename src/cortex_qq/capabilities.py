@@ -21,10 +21,7 @@ PATHS={
  'history_voice.transcribe':'/internal/mcp/history-voice/transcribe',
  'public_pdf.download':'/internal/mcp/public-pdf/download',
  'reaction':'/internal/mcp/reaction',
- **{'workspace_tuning.'+operation:'/internal/mcp/workspace-tuning/'+path for operation,path in
-    [('state','state'),('candidate','candidates'),('confirm','candidates/confirm'),('publish','publish'),('publication_result','publication-result')]},
- **{'group.'+operation:'/internal/mcp/group/'+path for operation,path in
-    [('state','state'),('candidate','candidates'),('confirm','candidates/confirm'),('publish','publish'),('publication_result','publication-result'),('memory','memory')]},
+
 }
 
 
@@ -38,7 +35,22 @@ class Capabilities:
         self.store=MediaStore(domain.store)
         self.attachments=AttachmentService(cfg,self.store,qq=runtime.protocol)
         self.pdf=PublicPdfService(cfg,self.store)
-        spec=domain.behavior
+        from cortex.extensions import ExtensionError, hook, require_component
+        self.component_error, registration = None, None
+        try:
+            module = require_component(getattr(host, 'root', {}), 'qq.capabilities',
+                                       required=bool(cfg.group_behavior or cfg.workspace_tuning))
+            if module:
+                registration = hook(module, 'qq.capabilities', 'register')(runtime)
+                if registration:
+                    _, operations, endpoints = registration
+                    if (PATHS.keys() & operations.keys()
+                            or set(PATHS.values()) & (set(operations.values()) | set(endpoints))):
+                        registration = None
+                        raise ExtensionError('qq.capabilities: duplicate built-in operation or path')
+        except ExtensionError as exc:
+            self.component_error = str(exc)
+        mount, extra_paths, endpoints = registration or (None, {}, ())
         app=create_internal_app(self.store,runtime.protocol,bot_qq_id=cfg.bot_qq_id,
             attachments=self.attachments,public_pdfs=self.pdf,
             public_group_ids=frozenset([gid]) if binding.is_public else frozenset(),
@@ -49,16 +61,9 @@ class Capabilities:
             controller_owned_workspaces={gid:binding.workspace} if binding.controller_owned_final else {},
             is_native_task_active=self.active,is_delivery_owner=self.active,
             transcribe_history_voice=self.transcribe,
-            group_backstage_group_id=cfg.group_behavior.group_id if cfg.group_behavior and cfg.group_behavior.role=='backstage' else '',
-            workspace_tuning_group_id=cfg.workspace_tuning.group_id if cfg.workspace_tuning else '',
-            **spec)
-        backstage = (not binding.is_public and cfg.group_behavior and
-                     cfg.group_behavior.role == 'backstage' and cfg.group_behavior.group_id == gid)
-        tuning = (cfg.workspace_tuning and cfg.workspace_tuning.group_id == gid)
-        self.paths = {name: path for name, path in PATHS.items()
-                      if (not name.startswith('group.') or backstage)
-                      and (not name.startswith('workspace_tuning.') or tuning)}
-        selected=set(self.paths.values())|{'/internal/group/behavior','/internal/group/behavior/publish','/internal/group/behavior/publications/{publication_id}'}
+            mount_extension=mount)
+        self.paths = {**PATHS, **extra_paths}
+        selected = set(self.paths.values()) | set(endpoints)
         app.router.routes[:]=[r for r in app.router.routes if getattr(r,'path',None) in selected]
         self.app=app
 
@@ -76,7 +81,7 @@ class Capabilities:
         if self.runtime.route['group_id'] in SOURCES:
             result.update({name: {'payload_schema': model.model_json_schema()} for name, model in FORWARD_OPERATIONS.items()})
             result['forward.search']['response_schema'] = SearchResult.model_json_schema()
-        return {'operations':result}
+        return {'operations':result, **({'component_error': self.component_error} if self.component_error else {})}
 
     def active(self,task):
         return self.host.current_task(str(task['task_id']),str(task['group_id']),required=False) is not None

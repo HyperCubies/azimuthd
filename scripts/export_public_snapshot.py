@@ -14,18 +14,13 @@ import tempfile
 import tomllib
 
 from release_audit import (
-    PUBLIC_FILES,
-    PUBLIC_TESTS,
-    PUBLIC_TREES,
     ROOT,
     audit,
+    declared_members,
+    members_for,
     privacy_findings,
-    public_path,
 )
 
-TREES = set(PUBLIC_TREES)
-TESTS = set(PUBLIC_TESTS)
-FILES = set(PUBLIC_FILES)
 REQUIRED = {'pyproject.toml', 'LICENSE', 'README.md', 'llms.txt', 'src/cortex/cli.py',
             'packages/dsh-plugin-azimuthd/package.json', 'scripts/release_audit.py'}
 
@@ -48,6 +43,8 @@ def git(root, *args, **identity):
 
 def export(root, dest, *, ref='HEAD', allow_dirty=False):
     commit = git(root, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}').strip().decode()
+    permitted = (members_for(root) if allow_dirty else
+                 declared_members(tomllib.loads(git(root, 'show', f'{commit}:pyproject.toml').decode()), 'sdist'))
     if allow_dirty:
         if commit != git(root, 'rev-parse', 'HEAD').strip().decode():
             raise ValueError('--allow-dirty can only be used with the checked out commit')
@@ -58,13 +55,13 @@ def export(root, dest, *, ref='HEAD', allow_dirty=False):
                 if entry:
                     info, name = entry.split('\t', 1)
                     mode, kind, oid = info.split()
-                    if public_path(Path(name)) and (kind != 'blob' or mode not in {'100644', '100755'}):
+                    if name in permitted and (kind != 'blob' or mode not in {'100644', '100755'}):
                         raise ValueError(f'public sources must be regular files: {name}')
                     yield name, mode, oid
         entries = tree()
     for name, mode, oid in entries:
         path = Path(name)
-        if not public_path(path):
+        if name not in permitted:
             continue
         target = dest / path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -83,6 +80,7 @@ def export(root, dest, *, ref='HEAD', allow_dirty=False):
 
 def verify(root, *, parent=None):
     findings, files = [], set()
+    permitted = members_for(root)
     for file in sorted(root.rglob('*')):
         rel = file.relative_to(root)
         if file.is_symlink():
@@ -96,10 +94,10 @@ def verify(root, *, parent=None):
             findings.append(dict(kind='non_regular', file=rel.as_posix()))
             continue
         files.add(rel.as_posix())
-        if not public_path(rel):
+        if rel.as_posix() not in permitted:
             findings.append(dict(kind='not_allowlisted', file=rel.as_posix()))
         findings.extend(privacy_findings(rel, file.read_bytes()))
-    findings.extend(dict(kind='missing', file=p) for p in sorted(REQUIRED - files))
+    findings.extend(dict(kind='missing', file=p) for p in sorted((REQUIRED | permitted) - files))
     if (root / '.git').exists():
         head, *parents = git(root, 'rev-list', '--parents', '-n', '1', 'HEAD').split()
         expected = [] if parent is None else [parent]

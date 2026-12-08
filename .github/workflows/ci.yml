@@ -37,6 +37,14 @@ jobs:
           azimuthctl init --data-dir ./demo --enable-dreaming --json
           azimuthctl doctor --config ./demo/config.json --api-url http://127.0.0.1:1 --json
           azimuthctl chat --config ./demo/config.json --once ping --json | python -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["text"]=="Mock (policy packs active): ping" and r["receipts"][0]["confirmed"]'
+      - name: Run installed Slack and QQ loopback checks
+        run: |
+          source "$RUNNER_TEMP/wheel-env/bin/activate"
+          cd "$RUNNER_TEMP"
+          wheels=(public/dist/*.whl)
+          pip install "${wheels[0]}[slack,qq]" 'pytest>=8,<9' 'pytest-asyncio>=0.24,<1'
+          pytest -o pythonpath= public/tests/cortex/test_slack_listener_boundary.py -k generated_slack
+          python public/scripts/smoke_qq_wheel.py "$RUNNER_TEMP/qq" public/tests/cortex/fixtures/scope_app_server.py
   dsh:
     runs-on: ubuntu-latest
     defaults:

@@ -11,6 +11,11 @@ Lagrange）。Azimuthd 不安装或操作 QQ 客户端。同一账号和路由�
 - **已有外接 Gateway**：保持 `providers.qq.base_url`（或 `CORTEX_QQ_GATEWAY_URL`）、
   独立 QQ 监听进程及现有凭据不变，不启动内置 Gateway。不要为同一账号、路由同时运行两套监听。
 
+全新安装优先走[托管上手路径](quickstart.md#3-add-a-real-im-adapter)：把 QQ 账号、群号和
+OneBot 地址传给 `azimuthctl init`，再运行 `doctor` 与 `up`，无需手写路由 JSON。
+下文保留分进程管理方式供已有部署使用；不要对同一实例同时运行手工命令和 `up`。
+
+
 ## 使用内置 Gateway
 
 1. 先在 Linux 虚拟环境安装并初始化。示例用已可登录的 Codex CLI；

@@ -8,7 +8,7 @@
 dsh plugin --profile tui add dsh-plugin-azimuthd
 ```
 
-若 npm 不可用，可从 [GitHub Releases](https://github.com/iceglint/azimuthd/releases) 下载插件 tarball，把绝对路径传给 `dsh plugin --profile tui add`。
+若 npm 不可用，可从 v0.4.0 起的稳定版 [GitHub Releases](https://github.com/iceglint/azimuthd/releases) 下载插件 tarball，把绝对路径传给 `dsh plugin --profile tui add`。
 
 应用配置前，在运行 DSH 的主机上执行 `python -m pip install azimuthd`；插件从 PATH 调用 `azimuthctl`。在选定的 profile 中，请 DSH 先预览配置。要应用时，明确提供数据目录的绝对路径并请求写入。将 `CORTEX_CONFIG` 指向生成的配置，再重新打开 DSH。使用 `CORTEX_API_URL` 或插件的 `apiUrl` 选择可信的 API 地址。离线配置不会启动 Core，也不会调用模型。
 

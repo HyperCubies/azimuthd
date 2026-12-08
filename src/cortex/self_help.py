@@ -154,7 +154,10 @@ _INTEGRATION = (
     '个人脚本／高频流程：发脚本路径、接口说明或口述步骤；经你授权，可封装成当前工作区 bin/ 工具并实测。',
     '外部工具／定时／事件：可选 Scoped Plugin（.cortex/plugins/）、MCP Server、自定义 Provider、事件订阅或 azimuthctl watch。'
     'Dreaming 可用 azimuthctl dream init --preset starter --output dreaming.json 建模板，'
-    '再用 azimuthctl dream run --config dreaming.json session-digest --dry-run 预览；先验证，再按授权启用。',
+    '再用 azimuthctl dream run --config dreaming.json session-digest --dry-run 预览；先验证，再按授权启用。'
+    '自部署：按使用对象选择个人工作台、协作轻聊、记忆社群、同类服务或前后台双层模板。'
+    '用 azimuthctl doctor 和 azimuthctl up 查看进程、平台、交付三个状态；群里收到 !help 回执后再试普通任务。'
+    'Azimuthd 管理多 IM 的持久工作流；只需调用模型 API 时，优先使用 OpenCode、Claude Code、Codex CLI 或 DSH。',
     '仅在个人电脑上的文件／软件：这里不能直接读取。可给你一段复制到本机 AI 的任务：'
     '「仅以只读方式检查我指定的文件或软件，不修改、不上传、不读取凭据；输出可共享的摘要，交还我确认。」',
 )
@@ -214,7 +217,7 @@ async def snapshot(store, session, *, actor=None, topic='overview', catalog_read
             data.update(catalog='disabled', models=[])
             return data
         try:
-            pool, notes = await read_catalog(session, catalog_reader)
+            pool, notes = await read_catalog(session, catalog_reader, store=store)
         except Exception:
             data.update(catalog='unavailable', models=[])
             return data

@@ -356,6 +356,10 @@ def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBl
             reason='configured developer instructions' if dev_inst else 'not configured on session',
         )
     )
+    if session.target.platform == 'slack' and cfg.get('owner_user_id'):
+        from cortex.slack_identity import ROLE_GUIDANCE
+        blocks.append(PromptBlock('slack_actor_policy', 'developer', 'cortex.slack_identity:ROLE_GUIDANCE',
+                                  ROLE_GUIDANCE, reason='per-turn authenticated Slack actor policy'))
 
     pref_file = cfg.get('profile_preferences_file')
     isolated_profile = bool(cfg.get('isolated_context'))
@@ -778,6 +782,14 @@ def make_task_api_block(
         )
     api_url = str(admission.get('api_base_url') or 'http://127.0.0.1:18184')
     token = str(admission.get('task_token') or '')
+    if admission.get('turn_origin'):
+        text = ('[Managed Cortex task API] Use cortex_task.request with POST /cortex/v1/operation '
+                'and {"operation":"catalog","payload":{}} to discover current adapter operations. '
+                'The host attaches this turn’s authority.')
+        return PromptBlock(id='task_api', role='user', source='cortex.managed_actions',
+                           text=text, variant=default_variant, metadata={'receipt_versions': {
+                               'shell': _text_version(text), 'native-tools': _text_version(text)}},
+                           variants={'continuation': '[Managed Cortex task API unchanged.]'})
     if minimal and not context_controls:
         hint = 'Use azimuthctl send for authorized delivery and azimuth-task status DELIVERY_ID --version 1 to confirm.'
         shell = f'[Cortex task API]\nBase URL: {api_url}\nX-Cortex-Task: {token}\n{hint}'
@@ -897,6 +909,19 @@ async def build_plan_async(
         if inspect.isawaitable(sections):
             sections = await sections
         blocks.extend(_section_block(section, idx, str(spec)) for idx, section in enumerate(sections))
+    memory = session.config.get('audience_context')
+    if memory:
+        from .memory_domain import PreferenceTransaction
+
+        # The deployment binds a store and fixed audience scopes. Input cannot
+        # select another scope. The resulting text never becomes startup args.
+        common = memory.get('common_scope')
+        scopes = (common, memory['scope']) if common else (memory['scope'],)
+        domain = await asyncio.to_thread(PreferenceTransaction, memory['path'], scopes=scopes)
+        section = await asyncio.to_thread(
+            domain.section, memory['scope'], key='audience_context', common_scope=common,
+            render=lambda hot: str(hot.get(memory['key']) or ''))
+        blocks.append(_section_block(section, 0, 'bound audience context'))
     if session.config.get('context'):
         ctx_text = str(session.config['context'])
         blocks.append(
@@ -913,7 +938,9 @@ async def build_plan_async(
         b.id == 'profile_preferences' and b.metadata.get('isolated_context')
         for b in blocks
     )
-    if not _minimal_context(session.config) and not session.config.get('public') and not session.config.get('ephemeral') and not is_isolated and box is not None:
+    from cortex.slack_identity import collaborator_input
+    collaborator = box is not None and any(collaborator_input(session, item) for item in box.items)
+    if not _minimal_context(session.config) and not session.config.get('public') and not session.config.get('ephemeral') and not is_isolated and box is not None and not collaborator:
         from .continuity import for_turn as continuity_for_turn
 
         continuity = await asyncio.to_thread(continuity_for_turn, session, box)
@@ -927,7 +954,7 @@ async def build_plan_async(
                 reason='cross-session continuity card' if continuity else 'no cross-session continuity needed',
             )
         )
-    elif is_isolated and box is not None:
+    elif (is_isolated or collaborator) and box is not None:
         blocks.append(
             PromptBlock(
                 id='cross_session_continuity',
@@ -935,7 +962,7 @@ async def build_plan_async(
                 source='cortex.continuity:for_turn',
                 text='',
                 included=False,
-                reason='omitted for isolated_context profile',
+                reason='omitted for Slack collaborator input' if collaborator else 'omitted for isolated_context profile',
             )
         )
     from cortex_harness.common import should_include_c2c_no_reply

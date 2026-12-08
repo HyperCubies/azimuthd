@@ -6,227 +6,13 @@ from pathlib import Path
 import tomllib
 
 
-from cortex.paths import resolve_state_dir
+from .mcp_config import read_mcp_config
 
 
-def _safe_resolve(candidate):
-    try:
-        return Path(candidate).resolve()
-    except OSError:
-        return Path(candidate)
-
-
-def _is_same_or_under(path, parent):
-    return path == parent or path.is_relative_to(parent)
-
-
-def _public_filesystem_permissions(config, binding, root, home):
-    """Deny cross-group workspaces, raw SQLite stores, and gateway DBs while preserving ws/codex_home/runtime-checkout."""
-    ws = _safe_resolve(binding.workspace)
-    home_resolved = _safe_resolve(home)
-    group_id = str(getattr(binding, 'group_id', '') or '')
-    denied = set()
-    traversal_only = set()
-    write_roots = {ws, home_resolved}
-    public_root = resolve_state_dir(root) / 'public'
-    own_group_root = public_root / group_id
-    if group_id and public_root.is_dir():
-        for sibling in public_root.iterdir():
-            if _safe_resolve(sibling) != _safe_resolve(own_group_root):
-                denied.add(_safe_resolve(sibling))
-
-    def deny_path(candidate):
-        if not candidate:
-            return
-        # Mask the target once. Feeding both a symlink alias and its target
-        # to bwrap can make the second mount fail after the first masks it.
-        target = Path(candidate).resolve()
-        if not any(_is_same_or_under(path, target) for path in write_roots):
-            denied.add(target)
-
-    state = resolve_state_dir(root)
-    for root_path in map(Path, [state / 'workspaces', state / 'controller-state',
-                                *(root or {}).get('qq_sealed_roots', [])]):
-        if not root_path.is_dir():
-            continue
-        sealed = root_path.resolve()
-        if sealed in write_roots:
-            continue
-        denied.add(sealed)
-        # A writable descendant can reopen under a masked root. Mark its
-        # intermediate parents too, so bwrap creates traversal-only stubs
-        # rather than enumerable directories at those paths.
-        for path in write_roots:
-            if path.is_relative_to(sealed):
-                traversal_only.update(parent for parent in path.parents
-                                      if parent.is_relative_to(sealed))
-
-    def deny_sqlite(db_candidate):
-        if not db_candidate:
-            return
-        base = str(db_candidate)
-        for suffix in ('', '-wal', '-shm'):
-            deny_path(base + suffix)
-
-    # Host infrastructure directories that never contain runtime-checkout or ws.
-    for host_dir in [Path.home() / '.config',
-                     *(state / name for name in ('gateway-state', 'observations', 'provider-state',
-                                                  'recovery', 'instances', 'attachments')),
-                     *(root or {}).get('qq_private_roots', [])]:
-        if Path(host_dir).exists():
-            deny_path(host_dir)
-
-    # Preserve own group's downloads (.qq-attachments) while hiding sibling groups' downloads.
-    download_roots = {state / 'downloads', *map(Path, (root or {}).get('qq_download_roots', []))}
-    mount = getattr(config, 'attachment_storage_mount', None) if config else None
-    if mount:
-        download_roots.add(Path(mount) / 'downloads')
-    for dl_root in download_roots:
-        if not dl_root.is_dir():
-            continue
-        own_dl = _safe_resolve(dl_root / group_id) if group_id else None
-        try:
-            for entry in dl_root.iterdir():
-                resolved_entry = _safe_resolve(entry)
-                if own_dl is not None and resolved_entry == own_dl:
-                    continue
-                deny_path(entry)
-        except OSError:
-            pass
-
-    # Hide sibling controller-work-data subdirs (except cortex, handled per-entry to keep runtime-checkout).
-    work_data_root = Path((root or {}).get('qq_work_data_root') or state / 'controller-work-data')
-    if work_data_root.is_dir():
-        try:
-            for entry in work_data_root.iterdir():
-                if entry.name == 'cortex':
-                    continue
-                deny_path(entry)
-        except OSError:
-            pass
-
-    from cortex.plugin_support import CENTER, PLUGIN_BIN
-
-    # Mask the launcher root even before its first sync: an existing native
-    # session must not acquire a host launcher tree when it appears later.
-    deny_path(PLUGIN_BIN)
-    deny_path(CENTER)
-    deny_path(state / 'service-ingress')
-
-    # Config-derived DBs, sibling bindings, media, and Cortex data stores.
-    cortex_dirs = {_safe_resolve(state)}
-    default_cortex = work_data_root / 'cortex'
-    if default_cortex.is_dir():
-        cortex_dirs.add(_safe_resolve(default_cortex))
-    if isinstance(root, dict) and root.get('state_dir'):
-        cortex_dirs.add(_safe_resolve(root['state_dir']))
-
-    if config is not None:
-        deny_sqlite(getattr(config, 'db_path', None))
-        db_parent = Path(config.db_path).parent if getattr(config, 'db_path', None) else None
-        if db_parent is not None:
-            resolved_parent = _safe_resolve(db_parent)
-            if _is_same_or_under(home_resolved, resolved_parent) and not _is_same_or_under(ws, resolved_parent):
-                if resolved_parent.is_dir():
-                    try:
-                        for entry in resolved_parent.iterdir():
-                            if _is_same_or_under(home_resolved, _safe_resolve(entry)):
-                                continue
-                            deny_path(entry)
-                    except OSError:
-                        pass
-            else:
-                deny_path(db_parent)
-
-        cortex_db = getattr(config, 'cortex_db', None)
-        if cortex_db:
-            deny_sqlite(cortex_db)
-            cortex_dirs.add(_safe_resolve(Path(cortex_db).parent))
-
-        for attr in ('cortex_artifact_dir', 'cortex_media_dir', 'media_root', 'controller_messaging_file'):
-            deny_path(getattr(config, attr, None))
-
-        for gid, other in (getattr(config, 'bindings', None) or {}).items():
-            if str(gid) != group_id:
-                deny_path(getattr(other, 'workspace', None))
-                deny_path(getattr(other, 'codex_home', None))
-
-    # Deny Cortex internal files/dirs + all other groups declared in routes.json while keeping runtime-checkout readable.
-    for cortex_dir in sorted(cortex_dirs):
-        for name in (
-            'core.sqlite3', 'core.sqlite3-wal', 'core.sqlite3-shm',
-            'input-queue.sqlite3', 'input-queue.sqlite3-wal', 'input-queue.sqlite3-shm',
-            'operational-audit.sqlite3', 'routes.json', 'profile-preferences.json',
-            'config.json', 'last-good-generation.json', 'onebot.token',
-            'artifacts', 'inbound-media', 'launches', 'companion-credentials',
-            'archived-supervisor-confs', 'bootstrap', 'qq-router-work', 'state.db', 'cortex.sqlite3',
-        ):
-            deny_path(cortex_dir / name)
-        if cortex_dir.is_dir():
-            try:
-                for entry in cortex_dir.iterdir():
-                    if entry.name == 'runtime-checkout':
-                        continue
-                    deny_path(entry)
-            except OSError:
-                pass
-        routes_file = cortex_dir / 'routes.json'
-        if routes_file.is_file():
-            try:
-                routes_payload = json.loads(routes_file.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                routes_payload = {}
-            for gid, entry in ((routes_payload.get('platforms', {}).get('qq') or routes_payload.get('qq', {})).get('groups') or {}).items():
-                if str(gid) == group_id or not isinstance(entry, dict):
-                    continue
-                for key in ('workspace', 'codex_home', 'agy_home'):
-                    deny_path(entry.get(key))
-                for db_key in ('db_path', 'archive_source'):
-                    deny_sqlite(entry.get(db_key))
-                subcfg = entry.get('configuration') if isinstance(entry.get('configuration'), dict) else {}
-                for cfg_key in ('media_root', 'cortex_artifact_dir', 'cortex_media_dir', 'controller_messaging_file'):
-                    deny_path(subcfg.get(cfg_key))
-            for ch_id, entry in ((routes_payload.get('platforms', {}).get('slack') or routes_payload.get('slack', {})).get('channels') or {}).items():
-                if not isinstance(entry, dict):
-                    continue
-                for key in ('workspace', 'codex_home'):
-                    deny_path(entry.get(key))
-                deny_sqlite(entry.get('db_path'))
-
-    none_paths = sorted(denied | traversal_only, key=lambda p: (len(p.parts), p))
-    kept_none = []
-    for candidate in none_paths:
-        # A mask above a reopened directory does not cover another deny
-        # inside it (e.g. a SQLite store inside the workspace).
-        if candidate not in traversal_only and any(
-            candidate.is_relative_to(ancestor) and not any(
-                path.is_relative_to(ancestor) and candidate.is_relative_to(path)
-                for path in write_roots
-            )
-            for ancestor in kept_none
-        ):
-            continue
-        kept_none.append(candidate)
-
-    result = {':root': 'read'}
-    for path in kept_none:
-        result[str(path)] = 'none'
-    result[str(ws)] = 'write'
-    projection_root = ws / '.cortex'
-    if ws.is_dir():
-        projection_root.mkdir(exist_ok=True)
-        if projection_root.is_symlink() or not projection_root.is_dir():
-            raise ValueError('Invalid workspace plugin index root')
-    elif projection_root.is_symlink() or projection_root.exists():
-        raise ValueError('Invalid workspace plugin index root')
-    result[str(projection_root)] = 'read'
-    if any(_is_same_or_under(home_resolved, ancestor) for ancestor in kept_none):
-        result[str(home_resolved)] = 'write'
-    return result
-
-
-def public_codex(config,binding,root,*,codex_home=None):
+def public_codex(config,binding,root,*,codex_home=None,route=None,layout=None):
     from cortex_harness.permissions import discover_host_self_ips
+    from cortex_harness.isolation import codex_runtime_executable
+    from cortex.paths import resolve_codex_executable, setting
     profile='qq-public-'+binding.group_id
     api=root.get('api_base_url','http://127.0.0.1:18184')
     parsed=urlsplit(api)
@@ -241,8 +27,21 @@ def public_codex(config,binding,root,*,codex_home=None):
         if self_ip.lower() not in allowed_local_hosts:
             domains[self_ip]='deny'
     home=Path(codex_home or os.environ.get('CODEX_HOME') or Path.home()/'.codex')
-    filesystem=_public_filesystem_permissions(config,binding,root,home)
-    overrides={'project_root_markers':[],'web_search':'live','features.network_proxy':True,
+    layout = layout or public_layout(config, binding, route)
+    filesystem = {':minimal': 'read'}
+    command = (root.get('codex_sandbox_executable') or setting('CORTEX_CODEX_SANDBOX_EXECUTABLE')
+               or getattr(getattr(config, 'codex', None), 'executable', None)
+               or resolve_codex_executable(root))
+    if executable := codex_runtime_executable(command):
+        filesystem[str(executable)] = 'read'
+    filesystem.update({rule.path: 'write' if rule.mode == 'rw' else 'read'
+                       for rule in layout.rules if rule.mode != 'deny'})
+    filesystem[str(home.resolve())] = 'none'
+    if getattr(config, 'agy', None) and config.agy.home:
+        filesystem[str(Path(config.agy.home).resolve())] = 'none'
+    if route and route.get('_credential_home'):
+        filesystem[str(Path(route['_credential_home']).parent)] = 'none'
+    overrides={'project_root_markers':[],'web_search':'live' if (route or {}).get('public_web_search', True) else 'disabled','features.network_proxy':True,
         'default_permissions':profile,
         'permissions.'+profile+'.filesystem':filesystem,
         'permissions.'+profile+'.network.enabled':True,
@@ -311,9 +110,7 @@ def configured_mcp_servers(*roots):
         path = Path(root) / 'mcp_config.json'
         if not path.is_file():
             continue
-        # A malformed workspace configuration stays a loud failure: silently
-        # dropping it would remove an existing backend's whole tool surface.
-        payload = json.loads(path.read_text())
+        payload = read_mcp_config(path)
         for name, spec in (payload.get('mcpServers') or {}).items():
             if not isinstance(spec, dict) or not spec.get('command') or _retired_controller_mcp(spec):
                 continue
@@ -329,22 +126,26 @@ def configured_mcp_servers(*roots):
     return servers
 
 
-def dsh_public_fence(config, binding, root, *, codex_home=None):
-    """Sealed roots for a public DSH session, from the one public filesystem policy."""
-    home = Path(codex_home or os.environ.get('CODEX_HOME') or Path.home() / '.codex')
-    permissions = _public_filesystem_permissions(config, binding, root, home)
-    deny = [key for key, mode in permissions.items() if key != ':root' and mode == 'none']
-    allow = [key for key, mode in permissions.items() if key != ':root' and mode in {'read', 'write'}]
-    def order(path):
-        return (len(Path(path).parts), path)
-    return {'deny': sorted(deny, key=order), 'allow': sorted(allow, key=order)}
+def public_layout(config, binding, route=None):
+    # Tunnel directories are explicit read projections, never the host
+    # ancestor or a native credential/history home.
+    from .group_layout import execution_layout
+    readonly = []
+    mount = getattr(config, 'attachment_storage_mount', None)
+    if mount and (downloads := Path(mount) / 'downloads' / str(binding.group_id)).is_dir():
+        readonly.append(downloads.resolve())
+    return execution_layout(route or {}, binding.workspace, extra_read=readonly)
+
+
+def dsh_public_fence(config, binding, root, *, route=None, codex_home=None):
+    return public_layout(config, binding, route).wire()
 
 
 def agy_capabilities(config,binding):
     """Reuse actual configured MCP/project grants without rewriting their files."""
     import re
     roots=[Path(binding.workspace)/'.agents']
-    if config.agy and config.agy.home:roots.append(Path(config.agy.home)/'.gemini/config')
+    if getattr(config, 'agy', None) and config.agy.home:roots.append(Path(config.agy.home)/'.gemini/config')
     specs=configured_mcp_servers(*roots);servers=set(specs);hosts=set()
     allow_public_urls=bool(getattr(binding,'is_public',False))
     explicitly_denied_public=False

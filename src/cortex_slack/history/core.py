@@ -273,7 +273,8 @@ def normalize(team, channel, raw):
     return {'id': f'{team}:{channel}:{ts}', 'team_id': team, 'channel_id': channel,
             'ts': ts, 'thread_ts': raw.get('thread_ts', ''),
             'author_id': raw.get('user') or raw.get('bot_id') or ('unknown:' + ts),
-            'author_type': 'bot' if raw.get('bot_id') else 'user',
+            'author_type': 'bot' if (raw.get('bot_id') or raw.get('app_id') or raw.get('bot_profile')
+                                      or raw.get('subtype') == 'bot_message') else 'user',
             'text': text, 'text_hash': fingerprint(text), 'version': version,
             'edited_ts': (raw.get('edited') or {}).get('ts'),
             'subtype': raw.get('subtype'), 'attachments': attachments, 'files': files,
@@ -475,7 +476,15 @@ class Reader:
 
 def build_context(result, *, request_ts, anchor=None, n=None, max_chars=40000,
                   seen=None, own_user=None, questionnaires=None, questionnaire_gaps=(),
-                  external_ts=(), only_external=False):
+                  external_ts=(), only_external=False, owner_user_id=None):
+    if owner_user_id:
+        from cortex.slack_identity import identity
+        def marked(message):
+            if message['author_type'] != 'user' or message['author_id'].startswith('unknown:'):
+                return message
+            return {**message, **identity(message['author_id'], owner_user_id, human=True)}
+        result = {**result, **{key: [marked(m) for m in result.get(key, ())]
+                               for key in ('messages', 'structural_context')}}
     if n is not None and (type(n) is not int or n <= 0):
         raise ValueError('n must be a positive integer')
     if max_chars < 1024:

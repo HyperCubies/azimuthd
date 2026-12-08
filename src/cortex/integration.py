@@ -294,6 +294,8 @@ def enqueue_submission(
     ref: str = 'HEAD',
     commit: str | None = None,
     source_session: str = '',
+    source_turn_id: str | None = None,
+    caller_service: str | None = None,
     source_target: dict | None = None,
     task_sources=(),
     evidence=(),
@@ -344,6 +346,8 @@ def enqueue_submission(
             'commit': resolved_commit,
             'subject': subj,
             'source_session': source_session,
+            'source_turn_id': source_turn_id,
+            'caller_service': caller_service,
             'source_target': source_target,
             'task_sources': list(task_sources),
             'evidence': list(evidence),
@@ -719,6 +723,30 @@ def _ensure_integration_producer(store, rex_channel: str, workspace: str):
         return sess
 
 
+def escalation_provenance(store, jobs):
+    """Only the integration host can relay jobs; all origins must be pure."""
+    from .slack_identity import classify_c2c_provenance
+
+    origins = set()
+    for job in jobs:
+        sid = job.get('source_session')
+        cutoff = job.get('created_at')
+        if not sid or not isinstance(cutoff, (int, float)):
+            origins.add('unverified')
+            continue
+        # Require a pure submitting session AND no service/unverified turn.
+        options = dict(as_of=cutoff, caller_service=job.get('caller_service'))
+        history = classify_c2c_provenance(store, sid, **options)
+        origins.add(history)
+        if history == 'owner':
+            origins.add(classify_c2c_provenance(store, sid))
+        if history == 'owner' and job.get('source_turn_id'):
+            origins.add(classify_c2c_provenance(store, sid, source_turn_id=job['source_turn_id'], **options))
+    if 'collaborator' in origins:
+        return 'collaborator'
+    return 'owner' if origins == {'owner'} else 'service'
+
+
 def _default_notify(kind: str, *, target_name: str, route: dict, registry_data: dict, jobs: list[dict], detail: dict, config_path: Path) -> dict:
     cfg = json.loads(Path(config_path).read_text(encoding='utf-8'))
     from .configuration import open_store
@@ -862,6 +890,7 @@ def _default_notify(kind: str, *, target_name: str, route: dict, registry_data: 
             },
             source_target=source_target_obj,
             prepared=False,
+            integration_jobs=jobs,
         )
         return {'escalation_delivery_id': esc_did, 'title': title}
     finally:

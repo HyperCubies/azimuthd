@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import pytest
 
@@ -10,6 +12,35 @@ from cortex.cli import main
 from cortex.plugins.admin_cli import sync as sync_host
 
 
+def test_cli_host_projection_keeps_both_task_names(tmp_path):
+    from shutil import which
+
+    repo = Path(__file__).resolve().parents[2]
+    # The public export intentionally omits deployment-only checkout
+    # launchers. Use its installed console scripts to exercise the same links.
+    task = repo / "bin" / "cortex-task"
+    admin = repo / "bin" / "azimuthctl"
+    if not task.is_file():
+        task = Path(which("cortex-task") or "cortex-task")
+        admin = Path(which("azimuthctl") or "azimuthctl")
+    args = SimpleNamespace(
+        policy=tmp_path / "no-policy.json", routes=tmp_path / "routes.json",
+        workspace_filter=None, no_workspaces=True, bin_root=tmp_path / "bin",
+        ingress_registry=tmp_path / "no-ingress", ingress_src=None,
+        task_entry=task, admin_entry=admin,
+        index=tmp_path / "index.json", dry_run=False,
+    )
+    args.routes.write_text("{}")
+    for _ in range(2):  # a subsequent sync atomically replaces the launcher tree
+        sync_host(args, [])
+        public = args.bin_root / "public"
+        assert {p.name for p in public.iterdir()} == {"cortex-task", "azimuth-task"}
+        for name in ("cortex-task", "azimuth-task"):
+            assert (public / name).resolve() == args.task_entry.resolve()
+            help_output = subprocess.check_output([str(public / name), "--help"], text=True)
+            assert help_output.startswith(f"usage: {name} ")
+
+
 def test_filtered_card_refresh_keeps_other_scoped_launchers(tmp_path, monkeypatch):
     from cortex.plugins import admin_cli, workspace_index
 
@@ -18,7 +49,7 @@ def test_filtered_card_refresh_keeps_other_scoped_launchers(tmp_path, monkeypatc
     monkeypatch.setattr(workspace_index, "workspace_routes", lambda _: all_routes)
     monkeypatch.setattr(workspace_index, "cards", lambda *_: {})
     monkeypatch.setattr(admin_cli, "read_policy", lambda _: {})
-    monkeypatch.setattr(admin_cli, "links", lambda *_, controllers, **__:
+    monkeypatch.setattr(admin_cli, "host_links", lambda *_, controllers, **__:
                         {controller: tier for controller, tier in controllers})
     executable = tmp_path / "executable"
     executable.write_text("")

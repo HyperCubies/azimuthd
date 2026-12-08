@@ -389,6 +389,7 @@ def tick(runtime=RUNTIME_ROOT, state=STATE, now=None, cron=False):
                   'attempt': attempt, 'timings': {},
                   'functional': {'verified': False, 'reason': 'current_tick_not_verified'}}
         job = None
+        cfg = {}
         try:
             job = settings(runtime)
             if job is None: raise ValueError('schedule not configured')
@@ -452,9 +453,11 @@ def tick(runtime=RUNTIME_ROOT, state=STATE, now=None, cron=False):
             # Persist before attempting the common intake; a failed report is retried, not forgotten.
             write_json(health_path, health)
             try:
-                from cortex_slack.incidents.infra_incidents import report_service
-                report_service(**pending)
-                health['pending_incident'] = None
+                from cortex_slack.incident_hooks import callback
+                report_service = callback(cfg, 'report')
+                if report_service:
+                    report_service(**pending)
+                    health['pending_incident'] = None
             except Exception as exc:
                 health['incident_intake_error'] = type(exc).__name__
         attempt.update(stage='completed', elapsed_seconds=time.monotonic() - started)

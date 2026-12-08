@@ -38,6 +38,10 @@ async def receive(ingress,command,*,target,ts,actor,parts=(),references=(),mode=
     elif command.name in ('h','help'):
         request=HelpCommand(target=target,topic=command.body)
     elif command.name=='login':
+        if not actor or actor != session.config.get('owner_user_id'):
+            result=await core.submit(ControlNotice(target=target,
+                text='只有 Owner 可以查看或更新服务器模型登录。'),context=context)
+            return result.item_id
         # Retried Slack input must reuse the original response, not restart OAuth.
         # The authorization code is consumed here and never becomes model input
         # or a second persistent copy in the Core control payload.
@@ -75,19 +79,16 @@ async def receive(ingress,command,*,target,ts,actor,parts=(),references=(),mode=
                 request=ControlNotice(target=target,text='用法：`!m` 查看；`!m list` 列表；`!m 模型ID或简写` 设置；`!m reset` 恢复继承。')
             else:request=ModelCommand(target=target,argument=arg,scope='channel')
     elif command.name in ('interrupt','stop'):
-        if session.config.get('public'):
-            owner=session.config.get('owner_user_id')
-            starter=core.store.db.execute(
-                "SELECT actor FROM inbox WHERE session_id=? AND kind='user' ORDER BY created ASC, rowid ASC LIMIT 1",
-                (session.session_id,),
-            ).fetchone()
-            allowed={a for a in (owner,starter[0] if starter else None) if a}
-            if not actor or actor not in allowed:
-                request=ControlNotice(target=target,text='只有 owner 或发起本线程的成员可以停止任务。')
-            else:
-                request=InterruptTurn(target=target,force=(command.name=='stop'))
-        else:
-            request=InterruptTurn(target=target,force=(command.name=='stop'))
+        if (actor != session.config.get('owner_user_id') and target.thread
+                and not context.source_context.get('is_top_level') and ingress.web is not None):
+            from asyncio import to_thread
+            from cortex.slack_identity import admitted_thread_starter
+            from .thread_root import fetch_thread_starter
+            if not admitted_thread_starter(ingress.store, target):
+                starter = await to_thread(fetch_thread_starter, ingress.web, target)
+                context = IngressContext(source_key=context.source_key, actor=actor, presenter=context.presenter,
+                    source_context={**context.source_context, 'verified_slack_thread_starter': starter})
+        request=InterruptTurn(target=target,force=(command.name=='stop'))
     elif command.name == 'calibrate':
         return await calibration(ingress, target, context, command.body.lower() or 'start')
     elif command.name=='goal':
@@ -122,6 +123,7 @@ def present(store,session,result,context):
         return ()
     if code=='adapter_reply':text=data['text']
     elif code=='control_forbidden':text='只有 owner 可以修改频道的新线程默认模型；`!m` 查看，`!m list` 列出可选模型。'
+    elif code=='interrupt_forbidden':text='你只能停止自己发起的线程中的自己的任务。'
     elif code=='goal_status':
         from .automation.thread_goals import describe
         text=describe(data['goal'])

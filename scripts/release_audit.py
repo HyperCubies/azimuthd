@@ -4,7 +4,6 @@ import argparse
 import ast
 import base64
 import csv
-from fnmatch import fnmatch
 import hashlib
 import io
 import stat
@@ -26,6 +25,8 @@ PUBLIC_TREES = ('src', 'packages', 'deploy', 'docs', 'examples', '.github')
 PUBLIC_TESTS = (
     'test_claude_harness.py',
     'test_onboarding_and_mock.py',
+    "test_startup_plan.py",
+    "test_slack_member_roles.py",
     'test_update.py',
     'test_qq_local_gateway.py',
     'test_installed_service.py',
@@ -45,6 +46,12 @@ PUBLIC_TESTS = (
     'test_release_security_boundaries.py',
     'test_platform_registry.py',
     'test_slack_listener_boundary.py',
+    'test_stage1_recovery.py',
+    'test_stage2a_gate.py',
+    'test_qq_public_filesystem_policy.py',
+    'test_stage2b_probe.py',
+    'test_stage2b_managed.py',
+    'test_stage3a_boundaries.py',
 )
 PUBLIC_FILES = (
     'bin/azimuth-claude-smoke',
@@ -79,12 +86,32 @@ _site = _site_pattern.read_text(encoding="utf-8").strip() if _site_pattern.is_fi
 PRIVATE = re.compile("|".join(filter(None, (_generic, _PLACEHOLDER_AUTHOR, _site))), re.I)
 
 
+def declared_members(document, target):
+    members = document['tool']['hatch']['build']['targets'][target]['only-include']
+    if (not members or len(set(members)) != len(members)
+            or any(Path(name).is_absolute() or Path(name).as_posix() != name
+                   or any(part in {'.', '..'} for part in Path(name).parts)
+                   or any(char in name for char in '*?[\\') for name in members)):
+        raise ValueError(f'{target}: expected unique exact relative member paths')
+    return frozenset(members)
+
+
+def members_for(root, target='sdist'):
+    return declared_members(tomllib.loads((root/'pyproject.toml').read_text()), target)
+
+
 def public_path(path):
-    if path.as_posix() == 'src/cortex/site_defaults.py':
-        return False
-    return (path.as_posix() in PUBLIC_FILES or
-            (len(path.parts) > 1 and path.parts[0] in PUBLIC_TREES
-             and not set(path.parts) & {'.git', '__pycache__', '.pytest_cache', 'node_modules'}))
+    return path.as_posix() in members_for(ROOT)
+
+
+def regular_contents(root, members):
+    result = {}
+    for name in sorted(members):
+        path = root / name
+        if any(parent.is_symlink() for parent in (path, *path.parents) if parent.is_relative_to(root) and parent != root):
+            raise ValueError(f'non-regular public member: {name}')
+        result[name] = path.read_bytes()
+    return result
 
 
 def privacy_findings(rel, data):
@@ -105,7 +132,11 @@ def privacy_findings(rel, data):
     issues = [dict(kind="privacy", file=file, line=0)] if private(file) else []
     issues.extend(dict(kind="privacy", file=file, line=n)
                   for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1)
-                  if private(line))
+                  if private(line) and not (
+                      portable == 'pyproject.toml' and line.strip() in {
+                          f'"examples/plugins/{review_example}/{leaf}",'
+                          for leaf in ('PLUGIN.md', 'README.md', 'azimuth-' + review_example, 'plugin.json')
+                      }))
     return issues
 
 
@@ -123,22 +154,20 @@ def workflow_yaml_findings(rel, data):
 
 def audit(root, scope='all', exclude_qq=False):
     findings = []
-    trees = PUBLIC_TREES if scope == 'all' else ('src',)
-    for tree in trees:
-        tree_root = root / tree
-        if tree_root.is_symlink():
-            findings.append(dict(kind='non_regular', file=tree, line=0))
+    members = members_for(root)
+    for tree in (*PUBLIC_TREES, ''):
+        if scope != 'all' and tree != 'src':
             continue
-        if not tree_root.is_dir():
-            continue
-        for file in sorted(tree_root.rglob('*')):
-            rel = file.relative_to(root)
-            if not public_path(rel):
+        for name in sorted(members):
+            rel = Path(name)
+            if (rel.parts[0] if rel.parts[0] in PUBLIC_TREES else '') != tree:
                 continue
-            if file.is_symlink():
-                findings.append(dict(kind='non_regular', file=str(rel), line=0))
+            file = root / rel
+            if any(parent.is_symlink() for parent in (file, *file.parents) if parent.is_relative_to(root) and parent != root):
+                findings.append(dict(kind='non_regular', file=name, line=0))
                 continue
             if not file.is_file():
+                findings.append(dict(kind='missing', file=name, line=0))
                 continue
             pkg = rel.parts[1] if tree == 'src' else None
             if scope == 'core' and pkg not in CORE or scope in ('slack','qq') and pkg != 'cortex_'+scope:
@@ -166,23 +195,12 @@ def audit(root, scope='all', exclude_qq=False):
                     target = name.partition('.')[0]
                     if target in ADAPTERS and target != pkg:
                         findings.append(dict(kind='import', file=str(rel), line=node.lineno, target=name))
-    if scope == "all":
-        seen = set()
-        for rel_str in PUBLIC_FILES:
-            file = root / rel_str
-            if any(parent.is_symlink() for parent in (file, *file.parents) if parent.is_relative_to(root) and parent != root):
-                findings.append(dict(kind='non_regular', file=rel_str, line=0))
-            elif file.is_file():
-                seen.add(rel_str)
-                findings.extend(privacy_findings(Path(rel_str), file.read_bytes()))
-        for file in sorted(root.glob("README*.md")):
-            rel = file.relative_to(root)
-            if rel.as_posix() in seen or rel.as_posix() in PUBLIC_FILES:
-                continue
-            if file.is_symlink():
-                findings.append(dict(kind='non_regular', file=str(rel), line=0))
-            elif file.is_file():
-                findings.extend(privacy_findings(rel, file.read_bytes()))
+    if scope == 'all' and root == ROOT:
+        for name in sorted(set(PUBLIC_FILES) - members):
+            findings.append(dict(kind='unregistered_public_file', file=name, line=0))
+        wheel_sources = members_for(root, 'wheel')
+        for name in sorted(wheel_sources ^ {n for n in members if n.startswith('src/')}):
+            findings.append(dict(kind='wheel_source_manifest_mismatch', file=name, line=0))
     return findings
 
 
@@ -229,14 +247,13 @@ def same_members(expected, actual, kind):
 
 
 def public_contents(root):
-    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob('*')
-            if path.is_file() and not path.is_symlink() and public_path(path.relative_to(root))}
+    return regular_contents(root, members_for(root))
 
 
 def verify_wheel(root, path, exclude_qq=False):
     files, findings = archive_members(path, 'wheel')
-    expected = {name.removeprefix('src/'): data for name, data in public_contents(root).items()
-                if name.startswith('src/') and name.split('/')[1] in CORE | ADAPTERS}
+    expected = {name.removeprefix('src/'): data for name, data in
+                regular_contents(root, members_for(root, 'wheel')).items()}
     actual, metadata = {}, {}
     for name, data in files.items():
         top, _, rest = name.partition('/')
@@ -289,15 +306,8 @@ def verify_tarball(root, path, *, npm=False, sdist=False):
         package = root / 'packages/dsh-plugin-azimuthd'
         prefix = 'package/'
         manifest = json.loads((package / 'package.json').read_bytes())
-        declared = manifest['files']
-        expected = {}
-        for file in package.rglob('*'):
-            if not file.is_file() or file.is_symlink() or not public_path(file.relative_to(root)):
-                continue
-            rel = file.relative_to(package).as_posix()
-            if rel == 'package.json' or any(fnmatch(rel, pattern) or rel.startswith(pattern.rstrip('/')+'/')
-                                           for pattern in declared):
-                expected[prefix + rel] = file.read_bytes()
+        declared = (*manifest['files'], 'package.json')
+        expected = {prefix + name: data for name, data in regular_contents(package, declared).items()}
         manifest_path = prefix + 'package.json'
         if manifest_path in files:
             try:

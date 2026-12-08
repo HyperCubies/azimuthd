@@ -1563,41 +1563,6 @@ async def _fetch_qq_snapshot(cfg: dict[str, Any], group_id: str) -> dict[str, An
         }
 
 
-def _group_behavior_piece(cfg: dict[str, Any]) -> str:
-    group_cfg = cfg.get('group_behavior')
-    if not isinstance(group_cfg, dict) or not group_cfg.get('state_root'):
-        return ''
-    try:
-        from cortex_qq.protocol.group_behavior import GroupBehaviorStore
-
-        active = GroupBehaviorStore(Path(group_cfg['state_root'])).active(include_markdown=True)
-    except Exception:
-        return ''
-    markdown = str(active.get('markdown') or '').strip()
-    if not markdown:
-        return ''
-    snap_id = str(active.get('snapshot_id') or 'active')
-    return f'[GROUP_BEHAVIOR_SNAPSHOT id={snap_id}]\n{markdown}\n[/GROUP_BEHAVIOR_SNAPSHOT]'
-
-
-def _workspace_tuning_piece(session) -> str:
-    wt_cfg = session.config.get('workspace_tuning')
-    if not isinstance(wt_cfg, dict):
-        return ''
-    agents_path = Path(session.workspace) / 'AGENTS.md'
-    start = str(wt_cfg.get('block_start') or '<!-- GROUP TUNING START -->')
-    end = str(wt_cfg.get('block_end') or '<!-- GROUP TUNING END -->')
-    try:
-        text = agents_path.read_text(encoding='utf-8')
-        if start in text and end in text and text.index(start) < text.index(end):
-            block = text.split(start, 1)[1].split(end, 1)[0].strip()
-            if block:
-                return f'[WORKSPACE_TUNING_LIVE]\n{block}\n[/WORKSPACE_TUNING_LIVE]'
-    except OSError:
-        return ''
-    return ''
-
-
 def _sanitize_qq_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Strip historical leaked AGY retry banners and translate raw safety refusals in assistant messages."""
     from cortex_harness.agy_acp import strip_agy_retry_banners, translate_content_safety_refusal
@@ -1744,19 +1709,11 @@ async def _qq_dynamic_pieces(session) -> list[str]:
 
 
 def synchronous_sections(session, **kwargs):
-    pieces = []
+    from cortex.extensions import hook, require_component
     cfg = session.config
-    if not cfg.get('public_controller_context_text'):
-        text = _group_behavior_piece(cfg)
-        if text:
-            heading = text.split('\n', 1)[0]
-            pieces.append(ContextSection('behavior', text, 'configured behavior source',
-                static_key='group_behavior', continuation_text=heading.removesuffix(']') + ' unchanged]'))
-    text = _workspace_tuning_piece(session)
-    if text:
-        pieces.append(ContextSection('workspace', text, str(Path(session.workspace) / 'AGENTS.md'),
-            static_key='workspace_tuning', continuation_text='[WORKSPACE_TUNING_LIVE unchanged]'))
-    return pieces
+    extension = require_component(cfg, 'qq.context',
+                                  required=bool(cfg.get('group_behavior') or cfg.get('workspace_tuning')))
+    return hook(extension, 'qq.context', 'sections')(session, **kwargs) if extension else []
 
 
 async def _fallback_private_history_section(cfg: Mapping[str, Any], channel: str) -> ContextSection | None:
@@ -1864,6 +1821,27 @@ async def sections(session, *, box=None, generation=None):
     current = replace(session, config=cfg)
 
     pieces = synchronous_sections(current)
+
+    if project := cfg.get('native_project_dir'):
+        pieces.append(ContextSection(
+            'workspace', '本轮项目目录：' + project + '。跨轮会话由独立工作目录保管。'
+            '处理项目文件时使用该目录的绝对路径，运行项目命令时显式指定该工作目录。',
+            'QQ private project attachment', role='developer'))
+    if views := cfg.get('qq_shared_views'):
+        pieces.append(ContextSection(
+            'workspace', 'Shared read-only QQ resources: ' + json.dumps(views, ensure_ascii=False),
+            'QQ route shared resources', static_key='qq-shared-views'))
+    if box and not (cfg.get('public') or cfg.get('semi_public') or cfg.get('observation')):
+        from cortex.update.im_commands import owner
+        actors = {i.actor for i in box.items if i.kind == 'user'}
+        if len(actors) == 1 and owner(cfg, next(iter(actors)), platform='qq'):
+            pieces.append(ContextSection(
+                'request',
+                '当前私域 owner 要接入新群时，按本轮原话用 qq_route_preview 以群名或群号预览；'
+                '不主动巡查或接入群。展示访问与模式等变更、自然确认句及 4 位码。'
+                '收到下一条独立文字或语音确认后，用原 preview_id 调 qq_route_apply；'
+                '未获确认、不通过提交检查或运行自检未完成，不声称群已接入。',
+                'QQ owner route setup', role='developer'))
 
     texts, rendered_snapshot = await _qq_dynamic_pieces_with_snapshot(current)
 

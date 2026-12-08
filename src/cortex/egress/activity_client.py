@@ -45,7 +45,7 @@ async def _payloads(response, stop):
 
 
 async def consume(base_url, sink, stop, *, on_error=None, on_recovered=None,
-                  reconnect_grace_seconds=None):
+                  reconnect_grace_seconds=None, credential_config=None):
     grace = DEFAULT_RECONNECT_GRACE_SECONDS if reconnect_grace_seconds is None else reconnect_grace_seconds
     failures = _ReconnectFailures(grace, on_error, on_recovered, stop)
     delay = RETRY_INITIAL_SECONDS
@@ -54,7 +54,9 @@ async def consume(base_url, sink, stop, *, on_error=None, on_recovered=None,
             while not stop.is_set():
                 applying = False
                 try:
-                    async with client.stream('GET', base_url.rstrip('/') + '/cortex/v1/activity/stream') as response:
+                    from .activity_auth import headers
+                    auth = {'headers': headers(credential_config, base_url)} if credential_config is not None else {}
+                    async with client.stream('GET', base_url.rstrip('/') + '/cortex/v1/activity/stream', **auth) as response:
                         response.raise_for_status()
                         recovered = False
                         async for payload in _payloads(response, stop):

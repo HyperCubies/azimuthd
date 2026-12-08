@@ -147,13 +147,15 @@ def codex_custom_overrides(cfg, env):
 def codex_launch_command(cfg, env):
     prefix = list(cfg.get('codex_prefix') or [cfg.get('codex_executable', paths.resolve_codex_executable())])
     overrides = {**codex_custom_overrides(cfg, env), **dict(cfg.get('codex_overrides') or {})}
+    if cfg.get('native_project_dir') and not cfg.get('public') and cfg.get('sandbox') == 'workspace-write':
+        key = 'sandbox_workspace_write.writable_roots'
+        overrides[key] = list(dict.fromkeys([*overrides.get(key, ()), cfg['native_project_dir']]))
     flags = [arg for key, value in overrides.items() for arg in ('-c', key + '=' + json.dumps(value))]
     return [*prefix, *flags, 'app-server', *(cfg.get('codex_raw_args') or ())]
 
 
-def codex_catalog_routes(cfg, env, *, load_env_value_fn):
+def codex_catalog_routes(cfg, env, *, load_env_value_fn, effort=None):
     routes = {}
-    effort = ((cfg.get('harnesses') or {}).get('codex') or {}).get('effort', cfg.get('effort'))
     for name in definitions(cfg):
         entry = definition(name, cfg)
         if not entry or 'responses' not in wire_apis(entry):

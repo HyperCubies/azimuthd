@@ -588,7 +588,10 @@ def call(name,args,conversation,*,runtime=RUNTIME_ROOT,web=None,origin=None):
 
 
 def report_failures(store,cfg):
-    from cortex_slack.incidents.infra_incidents import report_service
+    from cortex_slack.incident_hooks import callback
+    report_service = callback(cfg, 'report')
+    if not report_service:
+        return
     # Registered public classifications only; never exception/body text.
     public_codes = {'invalid_blocks', 'msg_blocks_too_long', 'msg_too_long', 'oversized_markdown_block',
                     'oversized_fence', 'oversized_fence_marker', 'markdown_parser_unavailable',
@@ -734,10 +737,11 @@ def ensure(runtime=RUNTIME_ROOT):
     from cortex_slack.supervision import settings as native_settings
     if native_settings(runtime).get('native_c2c'):
         return {'ok':True,'state':'provided_by_cortex_message'}
-    from cortex_slack.incidents.infra_incidents import in_execution_scope
+    from cortex_slack.incident_hooks import callback
     require_service_user(runtime);policy=settings(runtime)
     if not policy:return {'ok':True,'enabled':False}
-    if in_execution_scope():return {'ok':True,'state':'awaiting_external_watchdog'}
+    in_scope = callback(config(runtime), 'in_execution_scope')
+    if in_scope and in_scope():return {'ok':True,'state':'awaiting_external_watchdog'}
     root=Path(runtime)/'c2c'
     with config_lock(root/'launcher.json'):
         fd=os.open(root/'service.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)

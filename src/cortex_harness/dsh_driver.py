@@ -6,6 +6,7 @@ from importlib.resources import files
 import json
 import os
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 import re
 import shutil
 import signal
@@ -25,6 +26,7 @@ MODEL_TOKEN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$')
 # Capture alongside the driver: existing workers must not read a newer checkout.
 _PROMPT_SOURCE = files(__package__).joinpath('dsh_prompt.mjs').read_bytes()
 _FENCE_SOURCE = files(__package__).joinpath('dsh_fence.mjs').read_text(encoding='utf-8')
+_FS_WORKER_SOURCE = files(__package__).joinpath('dsh_fs_worker.mjs').read_text(encoding='utf-8')
 _SANDBOX_WRAP_SOURCE = files(__package__).joinpath('dsh_sandbox_wrap.sh').read_bytes()
 
 # ACP validates these before mounting; reject an unusable declaration here so a
@@ -156,7 +158,7 @@ class DshDriver:
                  disallow_tools=False,
                  system_prompt='',
                  mcp_servers=None,
-                 public_fence=None, strict_resume=False):
+                 public_fence=None, strict_resume=False, public_web_search=True, private_project=None):
         model = model or DEFAULT_DSH_MODEL
         if not MODEL_TOKEN.fullmatch(model):
             raise ValueError('invalid DSH model identifier')
@@ -186,8 +188,19 @@ class DshDriver:
         self.disallow_tools = bool(disallow_tools)
         # Structured no-tool inference never mounts MCP or a public fence.
         self.mcp_servers = [] if self.disallow_tools else _mcp_server_specs(mcp_servers)
-        self.public_fence = None if self.disallow_tools else (
-            self._normalize_fence(public_fence) if public_fence else None)
+        from cortex.sandbox_layout import Layout
+        self.public_fence = Layout.from_wire(public_fence) if public_fence and not self.disallow_tools else None
+        if self.public_fence and self.permission_mode == 'read-only':
+            self.public_fence = Layout.compile(
+                allow_ro=[r.path for r in self.public_fence.rules if r.mode in ('rw', 'ro')],
+                deny=[r.path for r in self.public_fence.rules if r.mode == 'deny'])
+        self.public_web_search = public_web_search is True
+        self.private_project = None
+        if private_project and not (public_fence or disallow_tools) and permission_mode == 'workspace-write':
+            project = Path(private_project)
+            if not project.is_dir() or project.resolve() != project:
+                raise ValueError('invalid native project directory')
+            self.private_project = str(project)
         self.system_prompt = system_prompt or ''
         self.env = dict(os.environ if env is None else env)
         for key in list(self.env):
@@ -223,27 +236,6 @@ class DshDriver:
         # Set when a stale native id was replaced by a fresh ACP session, so
         # the harness can report and rebind the recovered identity.
         self.resume_recovered = None
-
-    @staticmethod
-    def _normalize_fence(fence):
-        """Accept only absolute sealed/allowed roots; the host policy owns the list."""
-        def roots(values):
-            result = []
-            for value in values or ():
-                path = Path(str(value))
-                if not path.is_absolute():
-                    raise ValueError('DSH public fence requires absolute paths')
-                resolved = str(path)
-                if resolved not in result:
-                    result.append(resolved)
-            return sorted(result, key=lambda p: (len(Path(p).parts), p))
-        deny = roots(fence.get('deny'))
-        allow = roots(fence.get('allow'))
-        if not deny:
-            raise ValueError('DSH public fence requires at least one sealed root')
-        if not allow:
-            raise ValueError('DSH public fence requires its workspace/read roots')
-        return {'deny': deny, 'allow': allow}
 
     def _write_patch_file(self):
         self._runtime_dir = Path(tempfile.mkdtemp(prefix='dsh-acp-'))
@@ -286,6 +278,16 @@ class DshDriver:
         ])
         if self.public_fence:
             lines.extend(self._fence_patch_lines())
+        if self.private_project:
+            # ACP rejects additionalDirectories; use the operator's native
+            # policy service, which feeds both fs-sandbox and shell profiles.
+            lines.extend([
+                '- id: sandbox-policy\n',
+                '  config:\n',
+                f'    mode: {json.dumps(self.permission_mode)}\n',
+                f'    workspaceRoot: {json.dumps(self.cwd)}\n',
+                f'    additionalWritableRoots: {json.dumps([self.private_project])}\n',
+            ])
         patch_path.write_text(''.join(lines))
         os.chmod(patch_path, 0o600)
         return patch_path
@@ -293,25 +295,27 @@ class DshDriver:
     def _fence_patch_lines(self):
         """Materialize the public fence: fs read guard, shell masks, no host network."""
         fs_module = _node_package_module(self.executable, '@deepseek-ai/dsh-fs')
-        if fs_module is None:
+        local = _node_package_module(self.executable, '@deepseek-ai/dsh-fs-local')
+        cordis = _node_package_module(self.executable, '@deepseek-ai/cordis')
+        if not (fs_module and local and cordis):
             # Fail closed: an unfenced public session must never start.
             raise DshError('sandbox_unavailable', detail='dsh-fs module not found next to the DSH executable')
         fence_file = self._runtime_dir / 'fence.json'
-        fence_file.write_text(json.dumps(self.public_fence, ensure_ascii=False))
+        fence_file.write_text(json.dumps(self.public_fence.wire(), ensure_ascii=False))
         os.chmod(fence_file, 0o600)
         fence_plugin = self._runtime_dir / 'fence.mjs'
         fence_plugin.write_text(_FENCE_SOURCE.replace('__CORTEX_FS_MODULE__', fs_module))
         os.chmod(fence_plugin, 0o600)
-        masks = []
-        for path in self.public_fence['deny']:
-            candidate = Path(path)
-            if candidate.is_dir():
-                masks.append(('dir', path))
-            elif candidate.exists():
-                masks.append(('file', path))
-        mask_file = self._runtime_dir / 'bwrap-masks.txt'
-        mask_file.write_text(''.join(f'{kind}\t{path}\n' for kind, path in masks))
-        os.chmod(mask_file, 0o600)
+        from .isolation import materialize
+        worker = self._runtime_dir / 'fs-worker.mjs'
+        worker.write_text(_FS_WORKER_SOURCE.replace('__CORTEX_FS_LOCAL__', local)
+                          .replace('__CORTEX_CORDIS__', cordis))
+        package_root = Path(unquote(urlsplit(fs_module).path)).parents[4]
+        executable_root = Path(shutil.which(self.executable) or self.executable).resolve().parents[1]
+        dependencies = [package_root / 'node_modules']
+        if (executable_root / 'node').is_dir():
+            dependencies.append(executable_root / 'node')
+        materialize(self.public_fence, self._runtime_dir, self.cwd, worker=worker, dependencies=dependencies)
         wrapper = self._runtime_dir / 'bwrap-wrap.sh'
         wrapper.write_bytes(_SANDBOX_WRAP_SOURCE)
         os.chmod(wrapper, 0o700)
@@ -329,11 +333,15 @@ class DshDriver:
             '      config:\n',
             f'        maskFile: {json.dumps(str(fence_file))}\n',
             f'        workspace: {json.dumps(self.cwd)}\n',
+            f'        runner: {json.dumps(str(wrapper))}\n',
+            f'        worker: {json.dumps(str(worker))}\n',
+            f'        mode: {json.dumps(self.permission_mode)}\n',
             # The host-side fetcher reaches intranet/loopback; public groups
             # keep web_search and the public egress MCP path instead.
             '- id: tool-web\n',
             '  config:\n',
             '    fetch: false\n',
+            f'    search: {str(self.public_web_search).lower()}\n',
             '    searchTimeoutMs: 60000\n',
             # glob/grep spawn ripgrep through ctx.subprocess, which is NOT the
             # sandboxed shell: it would read any host path the model names.
@@ -469,6 +477,18 @@ class DshDriver:
                            detail=f'{self.provider.api_key_env} unavailable for {self.provider.name}')
         try:
             patch_path = self._write_patch_file()
+            if self.public_fence:
+                import subprocess
+                from .isolation import probe
+                try:
+                    checks = await asyncio.to_thread(
+                        probe, self._runtime_dir / 'bwrap-wrap.sh', self.cwd,
+                        readonly='/usr/bin/true', outside=self._runtime_dir / 'fence.json',
+                        writable=self.permission_mode != 'read-only')
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    raise DshError('sandbox_unavailable', detail='public namespace self-check could not run') from exc
+                if set(checks) != {'read_write', 'read_only', 'cross_link', 'network'} or not all(checks.values()):
+                    raise DshError('sandbox_unavailable', detail='public namespace self-check failed')
         except BaseException:
             await self.close()
             raise

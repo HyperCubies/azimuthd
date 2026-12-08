@@ -20,6 +20,20 @@ API 未启动时，doctor 给出警告；API 能响应但自报故障时，docto
 
 容器方式：`docker compose run --build --rm chat` 运行同样的离线对话；`docker compose up --build -d --wait cortex` 启动本地 Core API，不启动 IM 监听。API 默认绑定容器回环地址，不向宿主发布端口；该入口不启动托管路由器、工作进程或故障处理桥。API 和演示对话各有发件队列消费者，应使用不同的存储。
 
+## 选择场景并托管启动
+
+`azimuthctl init --preset …` 支持个人工作台（`personal`）、协作与轻聊室
+（`collaboration`）、重度记忆公开群（`community`）、同类服务公开群（`fleet`）和
+前后台双层工作台（`frontback`）。QQ 承载需要硬隔离的公开前台，Slack 可作
+个人工作台、协作室或双层部署的后台。参见[完整参数和命令示例](quickstart.md#3-add-a-real-im-adapter)。
+
+`azimuthctl doctor --config ./cortex-data/config.json` 检查配置，
+`azimuthctl up --config ./cortex-data/config.json` 托管启动。用 `up --plan` 可只看
+计划不启动。进程启动、平台连接、原生交付回执是三项独立状态。实际在群里发
+`!help` 并看见回复后，再试一个正常任务；启动命令不会自动向群发信或替你确认交接。
+诊断留在操作者终端；可选图片渲染器缺失时，消息仍以可读文本送出。
+
+
 ## 2. 使用 DSH 代替 Mock
 
 终端插件可用 `dsh plugin --profile tui add dsh-plugin-azimuthd` 安装；离线备用包见 [DSH 插件指南](dsh-plugin.zh.md)。
@@ -49,7 +63,7 @@ azimuthctl chat --config ./dsh-demo/config.json --harness dsh --once "Say hello"
 
 ## 3. 添加真实 IM 适配器
 
-`azimuthctl init --platform slack` 或 `--platform qq` 仅生成路由骨架，不会注册机器人、生成凭据或启动工作进程。开发时可以保留 Mock 路由作为本地入口；不要让本地对话与 IM 发件队列共用同一存储。
+`azimuthctl init --platform slack` 或 `--platform qq` 可用命令行参数生成选定场景和绑定。它不会替你注册机器人或生成平台令牌。补好凭据后，先用 `doctor` 看状态，再用 `up` 启动。离线 Mock 与运行中的 IM 实例应使用不同的状态目录。
 
 - **Slack：**安装 `azimuthd[slack]`，按 [Socket Mode 清单和独立部署指南](../deploy/standalone/README.zh.md) 创建应用，并绑定明确选定的频道和工作区。托管服务与监听器布局参照[部署示例](../deploy/cortex)。
 - **QQ / OneBot v11：**安装 `azimuthd[qq]`，按 [QQ 适配器指南](qq-adapter.zh.md) 配置桥接、监听和各群路由。

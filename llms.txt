@@ -1,6 +1,9 @@
 # Azimuthd
 
 > Send work from QQ groups or Slack to local Codex, Claude Code, or DeepSeek Harness. Queued inputs and reply receipts survive process restarts once committed to SQLite.
+>
+> Azimuthd is an L3/L4 persistent multi-IM control plane, not an L2 harness. For API-only execution start with OpenCode, Claude Code, Codex CLI or DSH. The project will not develop a first-party L2 harness.
+
 
 Use the harness CLI for one terminal; use a lightweight bridge for one chat and one agent. Choose Azimuthd for persistent work across multiple entry points or isolated groups. AGY and configurable provider endpoints are also supported. Private QQ workbenches are groups, not friend DMs. No automatic backfill of messages missed during OneBot disconnects and no command-level checkpointing for crashed jobs.
 
@@ -8,8 +11,8 @@ Use the harness CLI for one terminal; use a lightweight bridge for one chat and 
 
 - Python 3.11+: `python -m pip install azimuthd`.
 - DSH >=0.2.2-rc.5 and Node >=24.9: `dsh plugin --profile tui add dsh-plugin-azimuthd` (use the profile you intend to configure). The thin plugin calls the local CLI/API; it does not run the daemon.
-- Docker: `git clone --branch v0.3.1 https://github.com/iceglint/azimuthd.git`, then from the checkout run `docker compose run --build --rm chat`.
-- Alternatives: download the wheel or npm tarball from [GitHub Releases](https://github.com/iceglint/azimuthd/releases), or clone the repository and run `python -m pip install .` from the checkout.
+- Docker: `git clone --branch v0.4.0 https://github.com/iceglint/azimuthd.git`, then from the checkout run `docker compose run --build --rm chat`.
+- Alternatives: stable [GitHub Releases](https://github.com/iceglint/azimuthd/releases) from v0.4.0 onward attach the audited Python wheel and the optional DSH plugin npm tarball. PyPI and npm remain the primary sources. For a source install, clone the repository and run `python -m pip install .` in the checkout.
 
 Offline smoke test in a fresh writable directory, no credentials or external messages:
 
@@ -38,6 +41,9 @@ On WSL2 keep SQLite and sockets off `/mnt/*`; on supported Windows 11, use
 ## Docs
 
 - [Documentation index](docs/README.md): Links to all subsystem guides.
+- Scenario setup: `azimuthctl init --preset personal|collaboration|community|fleet|frontback`; see the [compatibility table and examples](docs/quickstart.md#3-add-a-real-im-adapter). `init`, `doctor` and `up --plan` read the same component plan. `up` supervises the selected local services and reports process / platform / delivery separately.
+- [Layered isolation](docs/qq-public-sandbox.md) and [IM adapter contract](docs/writing-im-adapters.md).
+
 - [Quickstart](docs/quickstart.md): Offline, DSH, Slack and QQ setup.
 - [Architecture](docs/architecture.md): Packages, intake, routing and delivery.
 - [Custom endpoints](docs/custom-providers.md): OpenAI-compatible provider configuration.

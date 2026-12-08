@@ -232,7 +232,8 @@ async def test_im_delivers_and_edits(platform, visibility, tmp_path, monkeypatch
         else:
             target = Target(platform, channel, '1.0' if platform == 'slack' else None)
             s = Session('session', target, str(tmp_path),
-                        config={'owner_user_ids': ['101'], visibility: True})
+                        config=({'owner_user_id': '101', 'owner_user_ids': ['1000'], visibility: True}
+                                if platform == 'slack' else {'owner_user_ids': ['101'], visibility: True}))
             store.put_session(s)
         ingress = (SlackIngress(store, StoredBindings(store)) if platform == 'slack' else
                    QQIngress(store, StoredBindings(store)))
@@ -359,11 +360,11 @@ def test_doctor_warning_and_offline_are_informational(tmp_path, monkeypatch):
     ctx = ctx_at(tmp_path)
     monkeypatch.delenv('AZIMUTHD_NO_UPDATE_CHECK')
     def refresh(current, state, **_):
-        state.update(pypi_versions=['0.4.0'], last_check_at=42)
+        state.update(pypi_versions=['99.0.0'], last_check_at=42)
         return 'checked'
     monkeypatch.setattr(engine, 'refresh', refresh)
     status, detail = doctor_update(ctx.path)
-    assert status == 'warn' and '0.4.0' in detail
+    assert status == 'warn' and '99.0.0' in detail
     monkeypatch.setattr(engine, 'refresh', lambda c, s, **_: s.update(pypi_versions=[]) or 'offline')
     assert doctor_update(ctx.path) == ('pass', 'release check: offline')
 

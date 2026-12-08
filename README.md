@@ -4,7 +4,7 @@
 
 [简体中文](README.zh.md) · [Quickstart](docs/quickstart.md) · [Architecture](docs/architecture.md) · [Documentation](docs/README.md) · [Agent guide](llms.txt)
 
-[What’s new in v0.3.1](https://github.com/iceglint/azimuthd/releases/tag/v0.3.1)
+[What’s new in v0.4.0](https://github.com/iceglint/azimuthd/releases/tag/v0.4.0)
 
 Send work from QQ groups or Slack to the Codex, Claude Code, or DeepSeek Harness
 already on your computer. Work goes into a durable queue, and replies return to
@@ -34,6 +34,22 @@ disconnected or resume a crashed shell command from its last instruction.
 For developers: [architecture and source map](docs/architecture.md) ·
 [input custody and service boundaries](docs/cortex/architecture-contract.md) · [agent guide](llms.txt)
 
+## Choose a setup
+
+Pick a [scenario preset](docs/quickstart.md#3-add-a-real-im-adapter): personal workbench,
+collaborator/light room, stateful public community, shared-service public fleet,
+or a private back office with isolated public front desks. Use `azimuthctl init`,
+`azimuthctl doctor`, then `azimuthctl up`. The same plan powers setup and runtime
+diagnostics; a running process, a live platform connection and a confirmed
+reply are separate results.
+
+Azimuthd is a **persistent multi-IM control plane (L3/L4)**. It connects existing
+execution harnesses and owns durable intake, delivery, permissions, memory and
+[live layered isolation](docs/qq-public-sandbox.md). It does not develop a
+first-party L2 harness. For API-only use, start with a mature harness such as
+OpenCode, Claude Code, Codex CLI or DeepSeek Harness (DSH). For other messaging
+platforms, see [writing IM adapters](docs/writing-im-adapters.md).
+
 ## 30-second quickstart
 
 On Linux with Python 3.11+, from a writable directory:
@@ -48,7 +64,7 @@ azimuthctl chat --config ./demo/config.json --once ping
 No IM account, API key, or running daemon is needed. Use `--json` to see the
 turn ID, delivery ID and receipt, or omit `--once` to read lines from stdin.
 Container alternative: `docker compose run --build --rm chat`.
-Alternative installs: download the wheel from [GitHub Releases](https://github.com/iceglint/azimuthd/releases), or clone the repository and run `python -m pip install .` from the checkout.
+PyPI is the primary source for Azimuthd; npm is the primary source for the optional DSH plugin. Stable [GitHub Releases](https://github.com/iceglint/azimuthd/releases) from v0.4.0 onward also attach the audited Python wheel and DSH plugin tarball. Install a downloaded wheel with `python -m pip install ./azimuthd-VERSION-py3-none-any.whl`; see the [DSH plugin guide](docs/dsh-plugin.md) for tarball installation. To install Python from source instead, run `python -m pip install .` in a checkout.
 
 
 ## Ask your coding agent to install and verify

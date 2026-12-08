@@ -32,12 +32,17 @@ def open_store(config):
     return store
 
 
+def route_table(config, *, store=None):
+    """Open the configured route source, including explicit deployment overrides."""
+    from .routes import RouteTable
+    return RouteTable(config.get('routes_file') or Path(config['state_dir'])/'routes.json', store=store, root=config)
+
+
 def session_bindings(config,store):
     """Use the same binding sources for live intake, C2C and control recovery."""
-    from .routes import RouteTable,RouteBindings
+    from .routes import RouteBindings
     from .components import load
-    table=RouteTable(config.get('routes_file') or Path(config['state_dir'])/'routes.json',root=config)
-    store.event_route_table = table
+    table=route_table(config,store=store)
     sources={platform:load(cfg['binding_factory'])(store,table,cfg,config)
         for platform,cfg in config.get('providers',{}).items() if cfg.get('binding_factory')}
     return RouteBindings(store,table,sources=sources)

@@ -28,3 +28,14 @@ Core 不导入 Slack 或 QQ 的实现。适配器通过 `cortex.platforms` 入�
 工作进程可以声明内存预算并向共享池申请调整。额度分配和进程限制由部署的资源后端决定；本地 Mock CLI 不启动共享内存管理器。Core 会持久保存定时器、服务状态或子会话条件，当前回合可先结束，不必轮询等待其他进程。唤醒需要托管的工作进程和调度器，仅运行本地对话不会启动它们。
 
 另见[子系统参考](cortex/unified-subsystems.zh.md)和[发布规范（英文）](RELEASE-SPEC.md)。
+
+## 场景模板、启动与职责
+
+五种场景模板共用一份由路由生成的启动计划，`init`、`doctor` 和 `up`
+读取同一结构。Slack 源监听独立于业务宿主；QQ 网关可以在下游暂停时继续保管输入。
+进程存活、平台连接、原生交付回执互不代替。可选渲染器失败时降级为文本，不联动重启 Core。
+
+Azimuthd 专注 L3/L4 多 IM 持久控制面：收发托管、
+[活体分层沙箱](qq-public-sandbox.md)、记忆和授权，不自研第一方 L2 Harness。
+只接模型 API 可优先选 OpenCode、Claude Code、Codex CLI 或 DSH。
+参见[新 IM 适配器契约](writing-im-adapters.md)。

@@ -90,7 +90,8 @@ cfg["providers"]["slack"]["team_id"] = team_id
 cfg["providers"]["slack"]["credential_file"] = str(env_path)
 
 
-spath = Path(cfg["providers"]["slack"]["legacy_config"])
+from cortex_slack.settings import config_path
+spath = config_path(cfg["providers"]["slack"])
 scfg = json.loads(spath.read_text())
 scfg["team_id"] = team_id
 scfg["bot_user_id"] = bot_user_id

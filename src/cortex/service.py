@@ -68,6 +68,8 @@ def activity_server(app,activity,*,before_stop=None,**settings):
 
 async def serve(config):
     import uvicorn
+    from cortex.egress.activity_auth import provision
+    provision(config)
     store=open_store(config); providers=providers_from_config(config)
     from .egress.activity import ActivityHub
     activity=ActivityHub(live_turns=lambda:[tuple(r) for r in store.db.execute("SELECT session_id,turn_id FROM turns WHERE state='running'")])
@@ -77,18 +79,28 @@ async def serve(config):
                     api_base_url=config.get('api_base_url',f'http://{host}:{port}'),activity=activity,
                     router_pid_file=config.get('router_pid_file'))
     await control.start()
-    from .incidents import IncidentBridge
-    bridge=IncidentBridge.from_config(store,config)
+    from .extensions import ExtensionError, hook, require_component
+    bridge, bridge_error = None, None
+    enabled = config.get('incident_reporting', bool(config.get('incident_database')))
+    try:
+        module = require_component(config, 'core.incidents', required=enabled)
+        if module:
+            bridge = hook(module, 'core.incidents', 'create_bridge')(store, config)
+    except ExtensionError as exc:
+        bridge_error = str(exc)
     from .configuration import session_bindings
     bindings=session_bindings(config,store);route_table=bindings.routes
     for provider in providers.values():
         if hasattr(provider,'route_table'):
             provider.route_table=route_table
-    delivery=Delivery(store,providers,session_bindings=bindings,renderer_url=config.get('renderer_url'),state_dir=config.get('state_dir'))
+    from .live_policy import LivePolicy
+    live_policy = LivePolicy(config['live_policy_file']) if config.get('live_policy_file') else None
+    delivery=Delivery(store,providers,live_policy=live_policy,session_bindings=bindings,renderer_url=config.get('renderer_url'),state_dir=config.get('state_dir'), max_attempts=config.get('outbox_max_attempts', 20))
     try:
         settings={'uds':config['message_http_socket']} if config.get('message_http_socket') else {'host':host,'port':port}
         from .service_auth import target_authorizer
         app=create_app(store,delivery,authorize=target_authorizer(config),incident_bridge=bridge,loaded_generation=config.get('_loaded_generation'),media_reader=media_reader_from(providers),session_bindings=bindings,route_table=route_table,activity=activity,service_config=config)
+        app.state.incident_extension_error = bridge_error
         if config.get('message_http_socket'):
             from .runtime.sockets import LocalUnixTransport
             app.add_middleware(LocalUnixTransport)

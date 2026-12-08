@@ -106,12 +106,15 @@ def mutate_guarded_config(path, mutate, *, readback_error='configuration readbac
         return actual, configuration_health(actual, path.parent)
 
 
-def flush_pending_service_incidents(pending_dir, *, on_error=None):
+def flush_pending_service_incidents(pending_dir, *, config=None, on_error=None):
     """Deliver queued ``*.json`` service incident payloads and unlink confirmed files."""
     errors = []
     for path in Path(pending_dir).glob('*.json'):
         try:
-            from cortex_slack.incidents.infra_incidents import report_service
+            from cortex_slack.incident_hooks import callback
+            report_service = callback(config or {}, 'report')
+            if not report_service:
+                break
             report_service(**json.loads(path.read_text()))
             path.unlink(missing_ok=True)
         except Exception as exc:
@@ -122,7 +125,7 @@ def flush_pending_service_incidents(pending_dir, *, on_error=None):
 
 
 def emit_durable_service_incident(ledger, pending_dir, filename, data, *,
-                                  runtime_root=None, write_fn=None, flush_fn=None):
+                                  runtime_root=None, write_fn=None, flush_fn=None, config=None):
     """Persist one bounded incident payload to ``pending_dir`` (live runtime DB only) and flush."""
     if runtime_root is None:
         from cortex_slack.runtime_paths import RUNTIME_ROOT as runtime_root
@@ -131,15 +134,23 @@ def emit_durable_service_incident(ledger, pending_dir, filename, data, *,
     database = ledger.db.execute('pragma database_list').fetchone()[2]
     if not database or Path(database).resolve().parent != Path(runtime_root).resolve():
         return
+    from cortex.extensions import ExtensionError
+    from cortex_slack.incident_hooks import callback
+    try:
+        report_service = callback(config or {}, 'report')
+    except ExtensionError as exc:
+        ledger.audit('extension.unavailable', {'component': 'slack.incidents', 'error': str(exc)})
+        return
+    if not report_service:
+        return
     path = Path(pending_dir) / filename
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_fn(path, data)
     except OSError:
-        from cortex_slack.incidents.infra_incidents import report_service
         report_service(**data)
         return
     if flush_fn is not None:
         flush_fn()
     else:
-        flush_pending_service_incidents(pending_dir)
+        flush_pending_service_incidents(pending_dir, config=config)

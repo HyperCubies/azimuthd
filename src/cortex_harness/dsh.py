@@ -261,7 +261,7 @@ class DshHarness(Consumption):
         fence = None
         if cfg.get('public') and sandbox != 'danger-full-access':
             fence = cfg.get('dsh_public_fence')
-            if not fence or not fence.get('deny'):
+            if not fence or not fence.get('rules'):
                 # A public group must never run with host reads or host network.
                 raise CortexError('public_isolation_unavailable',
                                   'public DSH session has no sealed filesystem policy',
@@ -269,10 +269,12 @@ class DshHarness(Consumption):
         # The isolated per-group DSH home owns the native store: changing it
         # must restart the native process instead of reusing a conversation
         # that lives in the previous home.
+        private_project = cfg.get('native_project_dir') if not cfg.get('public') else None
         loaded = (cfg.get('base_instructions'), cfg.get('developer_instructions'), sandbox,
                   model, provider, context_window, max_tokens, cfg.get('dsh_home'),
                   json.dumps(servers, sort_keys=True),
-                  json.dumps(fence, sort_keys=True) if fence else None)
+                  json.dumps(fence, sort_keys=True) if fence else None,
+                  cfg.get('public_web_search', True) if fence else None, private_project)
         if self.driver:
             if getattr(self, '_loaded_base', None) == loaded:
                 return
@@ -286,6 +288,10 @@ class DshHarness(Consumption):
                   'system_prompt': static_system_prompt(session), 'bridge': self.bridge,
                   'model': model, 'provider': provider, 'permission_mode': sandbox,
                   'mcp_servers': servers, 'public_fence': fence}
+        if fence:
+            kwargs['public_web_search'] = cfg.get('public_web_search', True)
+        if private_project:
+            kwargs['private_project'] = private_project
         if context_window is not None:
             kwargs['context_window'] = context_window
         if max_tokens is not None:

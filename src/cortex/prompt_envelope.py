@@ -3,7 +3,7 @@ import re
 
 
 _ANCHOR = re.compile(
-    r'^\s*(?:CONTROLLER_TASK_CONTEXT_V1|\[cortex-input:|\[ctx-hint\] |\[/?(?:[A-Z0-9_]+_BEHAVIOR_SNAPSHOT'
+    r'^\s*(?:CONTROLLER_TASK_CONTEXT_V1|Admitted Slack input context:|\[/?CORTEX-REBUILT-CONTEXT\]|\[cortex-input:|\[ctx-hint\] |\[/?(?:[A-Z0-9_]+_BEHAVIOR_SNAPSHOT'
     r'|GROUP_TOPIC_RADAR_V1\b|WORKSPACE_TUNING_LIVE\b|Cortex task API\]'
     r'|QQ_VIEW_PURE\b|SERVER-INFRASTRUCTURE-CONTEXT\b))'
 )

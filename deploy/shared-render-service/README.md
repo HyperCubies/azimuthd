@@ -43,7 +43,7 @@ The canonical Python and browser sources live in `src/cortex/rendering/service_a
     pip install 'azimuthd[rendering]'
     azimuthctl render setup
     azimuthctl render status --json
-    azimuthctl render serve --port 18186
+    azimuthctl render serve --port 18187
 
 See the [standalone guide](../standalone/README.md#rich-rendering) for runtime
 discovery, dependencies, overrides, and Docker. Run as a non-privileged account.

@@ -62,7 +62,7 @@ class ControlExecutor:
         if isinstance(request, ModelCommand):
             return await self.model(session, request)
         if isinstance(request, CatalogQuery):
-            choices, notes = await read_catalog(session, self.catalog)
+            choices, notes = await read_catalog(session, self.catalog, store=self.store)
             return ControlResult(True, 'catalog', {'models': choices, 'aliases': model_shorthands(choices),
                 'harnesses': sorted({c['backend'] for c in choices.values()}),
                 'current_choice': dialogue_choice(self.store, session), 'notes': notes})
@@ -80,7 +80,7 @@ class ControlExecutor:
                         return ControlResult(False, 'invalid_model_name')
                     choice = {k: v for k, v in choice.items() if k != 'display_name'}
                 else:
-                    choices, notes = await read_catalog(session, self.catalog)
+                    choices, notes = await read_catalog(session, self.catalog, store=self.store)
                     choices = {**choices, **{k: v for k, v in dsh_catalog().items() if k not in choices}}
                     key = (choice or {}).get('model')
                     if key not in choices:
@@ -135,7 +135,7 @@ class ControlExecutor:
                     canonical = _match_dsh_model(req_model)
                     selected = {'backend': 'dsh', 'model': canonical, **(selected or {})}
                 else:
-                    choices, notes = await read_catalog(session, self.catalog)
+                    choices, notes = await read_catalog(session, self.catalog, store=self.store)
                     pool = ({k: v for k, v in choices.items() if v.get('backend') == req_harness}
                             if req_harness else choices)
                     matches = model_matches(req_model, pool)
@@ -169,14 +169,28 @@ class ControlExecutor:
                         source_context=self.context.source_context if self.context else None)
             return ControlResult(True, 'session_ready', {'session_id': fresh.session_id, 'item_id': item, 'current_choice': baseline(fresh)})
         if isinstance(request, InterruptTurn):
+            actor = self.context.actor if self.context else None
+            member_stop = (session.target.platform == 'slack' and self.context is not None
+                           and self.context.source_key.startswith('slack:')
+                           and (not actor or actor != session.config.get('owner_user_id')))
+            expected_turn_id = request.expected_turn_id
+            starter = self.context.source_context.get('verified_slack_thread_starter') if member_stop else None
+            if member_stop:
+                from cortex.slack_identity import may_interrupt
+                if expected_turn_id is None:
+                    active = self.store.active_turn(session.session_id)
+                    expected_turn_id = active['turn_id'] if active else ''
+                if not may_interrupt(self.store, session, actor, expected_turn_id, verified_starter=starter):
+                    return ControlResult(False, 'interrupt_forbidden')
             if request.force:
-                if self.force_stop:
+                if self.force_stop and not member_stop:
                     return await self.force_stop(session, request.expected_turn_id, request.cutoff_ts or self.cutoff_ts)
                 return await force_stop_session(self.store, session,
-                    expected_turn_id=request.expected_turn_id, cutoff_ts=request.cutoff_ts or self.cutoff_ts,
-                    expected_owner=request.expected_owner, context=self.context)
+                    expected_turn_id=expected_turn_id, cutoff_ts=request.cutoff_ts or self.cutoff_ts,
+                    expected_owner=request.expected_owner, context=self.context,
+                    member_actor=actor if member_stop else None, member_starter=starter)
             active = self.store.active_turn(session.session_id)
-            if not active or (request.expected_turn_id is not None and active['turn_id'] != request.expected_turn_id):
+            if not active or (expected_turn_id is not None and active['turn_id'] != expected_turn_id):
                 return ControlResult(True, 'already_idle')
             if self.interrupt is None:
                 raise CortexError('interrupt_transport_unavailable', category='command')
@@ -204,7 +218,7 @@ class ControlExecutor:
             result = await self.execute(SetModelChoice(target=request.target, session_id=session.session_id, scope=request.scope, reset=True))
             return replace(result, data={**data, **result.data, 'after': result.data.get('after', baseline(base))})
         if argument == 'list':
-            choices, notes = await read_catalog(session, self.catalog)
+            choices, notes = await read_catalog(session, self.catalog, store=self.store)
             choices = {**choices, **{k: v for k, v in dsh_catalog().items() if k not in choices}}
             data.update(models=choices, aliases=model_shorthands(choices), notes=notes)
             return ControlResult(True, 'catalog', data)
@@ -227,7 +241,7 @@ class ControlExecutor:
             choices, notes = {'claude/' + choice['model']: choice}, []
             data.update(models=choices, aliases=model_shorthands(choices), notes=notes)
         else:
-            choices, notes = await read_catalog(session, self.catalog)
+            choices, notes = await read_catalog(session, self.catalog, store=self.store)
             choices = {**choices, **{k: v for k, v in dsh_catalog().items() if k not in choices}}
             data.update(models=choices, aliases=model_shorthands(choices), notes=notes)
             if req_harness is None and req_model.lower() in SUPPORTED_HARNESSES:
@@ -371,7 +385,7 @@ async def _terminate_owner_execution(owner: dict, cfg: dict | None = None) -> bo
 
 
 async def force_stop_session(core, session, *, expected_turn_id=None, cutoff_ts=None,
-                             expected_owner=None, context=None) -> ControlResult:
+                             expected_owner=None, context=None, member_actor=None, member_starter=None) -> ControlResult:
     """Host-plane force stop (!stop): settle Core ledger and kill execution cgroup/process without Harness RPC."""
     import asyncio
     from ..components import load
@@ -387,7 +401,7 @@ async def force_stop_session(core, session, *, expected_turn_id=None, cutoff_ts=
     goal_paused = False
     goal_policy = goal_key = None
     provider = (session.config or {}).get('goal_provider')
-    if provider:
+    if provider and member_actor is None:
         try:
             policy = load(provider)(session)
             probe = InputItem(
@@ -428,7 +442,10 @@ async def force_stop_session(core, session, *, expected_turn_id=None, cutoff_ts=
         cutoff_ts=cutoff_ts,
         force_close_owner=(goal_policy is not None or residual_tools),
         expected_owner=expected_owner,
+        member_actor=member_actor, member_starter=member_starter,
     )
+    if ledger.get('forbidden'):
+        return ControlResult(False, 'interrupt_forbidden')
 
     if goal_policy is not None and not ledger.get('stale'):
         try:

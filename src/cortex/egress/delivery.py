@@ -35,14 +35,18 @@ def _slack_work_thread_parts(parts):
 
 
 class Delivery:
-    def __init__(self, store, providers, *, incident_sink=None, max_attempts=None, session_bindings=None,
-                 renderer_url=None, state_dir=None):
+    def __init__(self, store, providers, *, incident_sink=None, max_attempts=20, session_bindings=None,
+                 renderer_url=None, state_dir=None, live_policy=None):
         self.store, self.providers = store, providers
         self.incident_sink = incident_sink
+        limits = max_attempts.values() if isinstance(max_attempts, dict) else (max_attempts,)
+        if any(type(limit) is not int or limit < 1 for limit in limits):
+            raise ValueError('outbox_max_attempts must be a positive integer or a map of platform limits')
         self.max_attempts = max_attempts
         self.session_bindings = session_bindings
         self.renderer_url = renderer_url
         self.state_dir = state_dir
+        self.live_policy = live_policy
         self.wake = asyncio.Event()
         self.stop = asyncio.Event()
 
@@ -261,6 +265,9 @@ class Delivery:
                 session=replace(self.store.session(delivery['source_session']),target=target)
                 root_cfg=getattr(provider,'root_config',None) or {}
                 fallback_renderer=self.renderer_url or root_cfg.get('renderer_url')
+                if not fallback_renderer and root_cfg.get('onboarding_preset'):
+                    from ..rendering.runtime import managed_url
+                    fallback_renderer = managed_url(root_cfg)
                 fallback_state_dir=self.state_dir or root_cfg.get('state_dir')
                 if (fallback_renderer and not session.config.get('renderer_url')) or (fallback_state_dir and not session.config.get('artifact_dir')) or (isinstance(request,dict) and (request.get('qq_forward') or request.get('qq_forward_meta'))):
                     cfg=dict(session.config)
@@ -353,9 +360,28 @@ class Delivery:
                         for media_path in part_media_paths(part):
                             if not Path(media_path).is_file():
                                 raise CortexError('source_missing', media_path, category='artifact')
-                    writing=True
-                    operation='send'
-                    receipt = await provider.send(target, part, key, receipt, checkpoint)
+                    authority = request.get('action_authority') if isinstance(request, dict) else None
+                    writing = True
+                    operation = 'send'
+                    if authority:
+                        from ..live_policy import OriginLease
+                        origin = OriginLease(**authority['origin'])
+
+                        def check_commit():
+                            try:
+                                if self.live_policy is None:
+                                    raise PermissionError('task_policy_unavailable')
+                                self.live_policy.require(origin, authority['capability'], target=target)
+                            except PermissionError as exc:
+                                raise CortexError(str(exc), category='authorization',
+                                                  retryable=str(exc) == 'task_policy_unavailable') from None
+
+                        if not hasattr(provider, 'send_managed'):
+                            raise CortexError('managed_transport_unavailable', category='authorization')
+                        check_commit()
+                        receipt = await provider.send_managed(target, part, key, receipt, checkpoint, check_commit)
+                    else:
+                        receipt = await provider.send(target, part, key, receipt, checkpoint)
                     checkpoint(receipt)
                     # send() is the platform-write boundary. Providers that
                     # already verified the native receipt return confirmed=True;
@@ -386,11 +412,22 @@ class Delivery:
                     else:
                         payload=(original.get('legacy_c2c_input') if isinstance(original,dict) else None) or delivery['parts']
                     from ..source_events import admit
+                    from ..slack_identity import C2C_PROVENANCES, delivery_provenance
                     sctx = {'delivery_id': delivery_id, 'source_session': delivery['source_session']}
-                    if isinstance(original, dict) and original.get('system_notice'):
-                        sctx['system_notice'] = original['system_notice']
+                    req = original if isinstance(original, dict) else {}
+                    for key in ('system_notice', 'caller_service'):
+                        if req.get(key):
+                            sctx[key] = req[key]
+                    owner = target_session.config.get('owner_user_id')
+                    if target.platform == 'slack' and owner:
+                        sctx['owner_user_id'] = owner
                     if payload:
                         with self.store.tx():
+                            provenance = req.get('c2c_provenance')
+                            if provenance not in C2C_PROVENANCES:
+                                provenance = delivery_provenance(
+                                    self.store, delivery['source_session'], req, as_of=delivery['created'])
+                            sctx['c2c_provenance'] = provenance
                             if isinstance(original, dict) and original.get('lead_forwarded_from'):
                                 payload = [asdict(Part('markdown', text=f"接棒转发：[原主导帖]({original['lead_forwarded_from']})")), *payload]
                             item=admit(self.store,target_session.session_id,'delivery:'+delivery_id,
@@ -458,7 +495,13 @@ class Delivery:
                     retryable = error['retryable'] = False
                     error['code'] = 'delivery_reconciliation_expired'
                     error['detail'] = 'Could not confirm the platform outcome within the reconciliation window'
-            exhausted = self.max_attempts is not None and delivery['attempts'] >= self.max_attempts
+            limits = self.max_attempts
+            limit = limits.get(target.platform, limits.get('default', 20)) if isinstance(limits, dict) else limits
+            exhausted = (retryable and not uncertain and delivery['attempts'] >= limit
+                         and error.get('code') != 'task_policy_unavailable')
+            if exhausted:
+                error.update(code='delivery_retry_exhausted', retryable=False, max_attempts=limit,
+                             last_failure_code=error['code'])
             state = ('delivery_failed' if not retryable or exhausted else
                      'delivery_unknown' if uncertain else 'retrying')
             delay = max(retry_after, min(60, 2 ** min(delivery['attempts'], 6)))

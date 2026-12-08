@@ -387,16 +387,24 @@ async def test_real_loopback_onebot_gateway_restart_and_media(tmp_path):
 
         async with serve(gateway) as url, httpx.AsyncClient(base_url=url, headers=GATEWAY_AUTH, trust_env=False) as http:
             qq = QQGateway(url, client=http, headers=GATEWAY_AUTH)
-            await qq.reliable_subscribe("mentions", GROUP, "lane", modes=["at"], actors=[str(BOT)])
+            # Widen with the same identity after restart. The pending event
+            # survives and the old skipped prefix must not replay.
+            await qq.reliable_subscribe("mentions", GROUP, "lane", modes=["all"])
             assert await qq.reliable_poll("mentions", 0) == first
             pos = first["position"]
             assert (await http.post("/api/reliable/ack", json={"consumer_id": "mentions", "position": pos,
                                                             "message_id": "-10"})).status_code == 409
             assert await qq.reliable_ack("mentions", pos, "-11") == await qq.reliable_ack("mentions", pos, "-11")
+            following = await qq.reliable_poll("mentions", 0)
+            assert following["position"] > pos and following["message"]["message_id"] == "20"
+            # Tightening with a pending position must not invalidate its ACK.
+            await qq.reliable_subscribe("mentions", GROUP, "lane", modes=["at"], actors=[str(BOT)])
+            assert await qq.reliable_poll("mentions", 0) == following
+            await qq.reliable_ack("mentions", following["position"], "20")
             assert (await qq.reliable_poll("mentions", 0))["status"] == "timeout"
             checkpoint = await http.post("/api/reliable/checkpoint", json={
-                "consumer_ids": ["mentions"], "expected_positions": {"mentions": pos}})
-            assert checkpoint.json() == {"status": "ok", "positions": {"mentions": pos}}
+                "consumer_ids": ["mentions"], "expected_positions": {"mentions": following["position"]}})
+            assert checkpoint.json() == {"status": "ok", "positions": {"mentions": following["position"]}}
             original = {"chat_id": GROUP, "message_id": 102, "content": "archived"}
             assert (await http.post("/api/inbound/archive", json=original)).json()["archive_only"] is True
             await qq.reliable_subscribe("second", GROUP, "independent")

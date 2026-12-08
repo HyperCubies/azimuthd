@@ -26,6 +26,7 @@ _CAN_COMPACT_INPUT = (
     "i.state IN ('completed','interrupted') AND t.finished<? "
     "AND NOT EXISTS(SELECT 1 FROM outputs o WHERE o.turn_id=i.turn_id) "
     "AND i.parts!='[]' "
+    "AND json_extract(i.source_context,'$.input_parts_retention') IS NOT 'source' "
     "AND coalesce(json_array_length(json_extract(i.source_context,'$.prepared_audio')),0)=0 "
     "AND coalesce(json_array_length(json_extract(i.source_context,'$.historical_audio')),0)=0"
 )
@@ -254,7 +255,8 @@ class Maintenance:
         for row in rows:
             request=json.loads(row['request']) if row['request'] else None
             identity=({key:request[key] for key in ('source_turn_id','destination','requested_target','title','source_label','reply_to_message_id','prepended_root','qq_forward','qq_forward_meta',
-                                    'native_quote_spec','native_quote_report','source_message_ids') if key in request}
+                                    'native_quote_spec','native_quote_report','source_message_ids',
+                                    'c2c_provenance','caller_service','system_notice') if key in request}
                       if isinstance(request,dict) else None)
             release_transport(self.store,row['delivery_id'],sweep_assets=False)
             self.store.db.execute("UPDATE deliveries SET request=?,released=1 WHERE delivery_id=? AND state='delivered'",

@@ -21,6 +21,10 @@ class PlatformAdapter:
     discover_routes: Callable | None = None
     configure_route: Callable | None = None
     mount_task_controls: Callable | None = None
+    # Explicit platform-owned factories; Core never discovers a credential or
+    # imports a private adapter by guessing a deployment's platform name.
+    task_operations: Callable | None = None
+    commentary_sink: Callable | None = None
     # receipt name -> (configuration key, callable(source configuration, epoch))
     ticks: Mapping[str, tuple[str, Callable]] = field(default_factory=dict)
 

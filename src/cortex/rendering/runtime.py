@@ -15,15 +15,20 @@ from urllib.request import urlopen
 
 import httpx
 
+from azimuthd_tools.local_config import DEFAULT_RENDER_PORT as DEFAULT_PORT, render_port
+
 from .. import paths
 
 SOURCE = Path(__file__).with_name("service_assets")
-DEFAULT_PORT = 18186
 FONT_NAME = "Noto-COLRv1.ttf"
 FONT_SOURCE = "https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.051/fonts/" + FONT_NAME
 FONT_MIRROR = "https://cdn.jsdelivr.net/gh/googlefonts/noto-emoji@v2.051/fonts/" + FONT_NAME
 FONT_SHA256 = "0ae57fe58645638523ba35f388d93739d292539a9acb84df5700c81b1e1a28d2"
 DEPENDENCIES = ("fastapi", "uvicorn", "PIL", "markdown_it", "python_multipart")
+
+
+def renderer_port(config, override=None, *, default=DEFAULT_PORT):
+    return render_port(config, override, default=default, env_port=paths.setting('CORTEX_RENDER_PORT'))
 
 
 def runtime_dir(config=None, override=None):
@@ -201,6 +206,21 @@ def healthy(url, *, local=False):
         return False
 
 
+def managed_url(config):
+    """Resolve only a renderer that published ownership for this data directory."""
+    if not config.get('onboarding_preset') or config.get('renderer_enabled') is False:
+        return None
+    try:
+        active = read_json(runtime_dir(config) / "active.json")
+        url, pid = active['url'], active['pid']
+        if type(pid) is not int or pid <= 0 or url != f"http://127.0.0.1:{renderer_port(config)}":
+            return None
+        os.kill(pid, 0)
+        return url
+    except (KeyError, OSError, ValueError, TypeError, OverflowError):
+        return None
+
+
 def status(config, root, *, port=None):
     info = inspect(root)
     external = config.get("renderer_url")
@@ -209,6 +229,6 @@ def status(config, root, *, port=None):
         active = read_json(root / "active.json").get("url")
     except (OSError, ValueError):
         active = None
-    url = external or (None if disabled else active or f"http://127.0.0.1:{port or config.get('renderer_port') or DEFAULT_PORT}")
+    url = external or (None if disabled else active or f"http://127.0.0.1:{renderer_port(config, port)}")
     return {**info, "mode": "external" if external else "disabled" if disabled else "local",
             "service_url": url, "healthy": bool(url and healthy(url, local=not external))}

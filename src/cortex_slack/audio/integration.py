@@ -128,10 +128,10 @@ async def _report_audio_incident(cfg, ledger, task, file_id, result, component_v
         database = ledger.db.execute('pragma database_list').fetchone()[2]
         if not database or Path(database).resolve().parent != RUNTIME_ROOT.resolve():
             return
-        from cortex_slack.incidents.infra_incidents import report_service, settings as incident_settings
-        from cortex_slack.incidents.center_incidents import intake_enabled
-        policy_cfg = incident_settings()
-        if intake_enabled() or (policy_cfg and policy_cfg.get('enabled')):
+        from cortex_slack.incident_hooks import callback
+        audio_enabled = callback(cfg, 'audio_enabled')
+        if audio_enabled and audio_enabled():
+            report_service = callback(cfg, 'report')
             source = f"{cfg.get('team_id', '')}:{task_map.get('channel', '')}:{task_map.get('message_ts', '')}"
             stage = (result.get('diagnostic') or {}).get('stage') or 'processing'
             await asyncio.to_thread(
@@ -151,6 +151,7 @@ async def _report_audio_incident(cfg, ledger, task, file_id, result, component_v
             'event_id': task_map.get('event_id'),
             'file_id': file_id,
             'error': type(exc).__name__,
+            **({'component': 'slack.incidents'} if type(exc).__name__ == 'ExtensionError' else {}),
         })
 
 

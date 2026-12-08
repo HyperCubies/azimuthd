@@ -26,3 +26,21 @@ Azimuthd 进程都使用同一个 `--config /var/lib/azimuthd/config.json`。
 如果开启包更新，wheel 替换后重启所有仍在使用旧包的进程，或在更新策略中
 显式配置完整 unit 列表。Git 模式保留 `checkout`、对应源码导入路径及原有的
 代次切换机制，不走 pip 自动更新。
+
+## Git checkout 命令入口
+
+wheel 安装会自动生成 `azimuthctl` 与 `azimuth-task`；本机 Git checkout 模式不安装 wheel。
+将已部署版本的 `bin/azimuthctl`、`bin/azimuth-task` 链接到宿主服务使用的共享 Python 环境
+`bin/`（与原 `cortex-*` 链接并存，不覆盖既有文件）。先把示例变量改为实际路径：
+
+```sh
+runtime=/path/to/deployed/checkout
+cli_dir=/path/to/service/python/bin
+ln -sT "$runtime/bin/azimuthctl" "$cli_dir/azimuthctl"
+ln -sT "$runtime/bin/azimuth-task" "$cli_dir/azimuth-task"
+```
+
+Controller Center 的 `cortex-plugin sync` 生成公开目录，
+将 `azimuth-task` 和 `cortex-task` 指向同一租约客户端，不投影宿主管理命令。
+可在私域工作线程运行 `azimuthctl --help`、`azimuthctl watch list` 和 `azimuth-task --help`；
+沙盒也可通过 `cortex_task.help`、`cortex_task.request` 调用现有任务接口。

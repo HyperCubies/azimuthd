@@ -97,15 +97,28 @@ class TaskTools:
                 images.append({'kind': 'image', 'path': path, 'name': Path(path).name, 'media_type': mime})
         return images
 
+    def bound_platform(self):
+        # tools/list can arrive before the first active turn.
+        try:
+            with closing(sqlite3.connect(self.database.as_uri()+'?mode=ro', uri=True)) as db:
+                row = db.execute('SELECT data FROM sessions WHERE session_id=?', (self.session_id,)).fetchone()
+        except sqlite3.Error:
+            row = None
+        session = json.loads(row[0]) if row else {}
+        return session.get('target', {}).get('platform'), 'managed_capabilities' in session.get('config', {})
+
     def plugin(self, command, args):
         from cortex.plugin_support import PLUGIN_BIN, registry
         unavailable = ('Tool is not available in this context', True)
         try:
+            lease = self.lease()
+            session = self.lease_session(lease)
+            if 'managed_capabilities' in session.get('config', {}) or json.loads(lease['context']).get('origin_lease'):
+                return self.request('POST', '/cortex/v1/operation',
+                                    {'operation': 'plugin.' + command, 'payload': {'args': args}})
             catalog = registry()
             if catalog is None:
                 return unavailable
-            lease = self.lease()
-            session = self.lease_session(lease)
             target = session['target']
             platform, channel = target['platform'], target['channel']
             identity = f'{platform}:{channel}'
@@ -209,10 +222,11 @@ class TaskTools:
                     raise PermissionError('Tool is not available in this context')
         # The legacy transport includes adapter-specific media/cache handling.
         # Resolve it at the optional service call, not at MCP initialization.
-        from cortex.components import load
-        transport = 'cortex_qq.protocol.published_services_mcp'
-        request_service = load(transport + ':request_service')
-        finish_mcp_response = load(transport + ':finish_mcp_response')
+        from cortex.extensions import hook, require_component
+        name = 'task.published-service'
+        transport = require_component(cfg, name, required=True)
+        request_service = hook(transport, name, 'request_service')
+        finish_mcp_response = hook(transport, name, 'finish_mcp_response')
         result = await request_service(
             base_url=cfg['service_ingress_url'],
             workspace=Path(session['workspace']),
@@ -274,7 +288,7 @@ class TaskTools:
         return ImageContent(type='image', mimeType=mime, data=base64.b64encode(data).decode())
 
 
-def server(tools):
+def server(tools=None):
     mcp = StdioMCP('cortex_task')
 
     @mcp.tool()
@@ -295,9 +309,8 @@ def server(tools):
     def request(method: str, path: str, body: dict | None = None) -> CallToolResult:
         """Call this task's HTTP API. See GET /cortex/v1/docs for less common operations.
 
-        For QQ original-message search or quote, POST /cortex/v1/operation with
-        {operation: "forward.search" or "forward.quote", payload: {...}}. Read
-        the QQ task docs or operation=catalog for the schemas.
+        Discover this binding's adapter operations with POST /cortex/v1/operation
+        and body {"operation":"catalog","payload":{}}.
         Pass JSON as body directly; no curl, shell, file or token is needed.
         HTTP errors are tool results: inspect them and continue the user task.
         """
@@ -315,11 +328,11 @@ def server(tools):
         return request('GET', '/cortex/v1/qq/groups')
 
     @mcp.tool()
-    def qq_route_preview(action: str, group_id: str, access: str | None = None, mode: str | None = None,
-                         workspace_slug: str | None = None, model: str | None = None) -> CallToolResult:
-        """Preview QQ add-group/set-mode. Show all returned settings and ask the owner to reply with the confirmation phrase."""
+    def qq_route_preview(action: str, group_id: str | None = None, access: str | None = None, mode: str | None = None,
+                         workspace_slug: str | None = None, model: str | None = None, group_name: str | None = None) -> CallToolResult:
+        """Preview QQ add-group/set-mode. Use the exact typed or spoken group name or its ID. Show settings and confirmation text or four digits. Do not apply in the same turn."""
         return request('POST', '/cortex/v1/qq/groups/preview',
-                       dict(action=action, group_id=group_id, access=access, mode=mode,
+                       dict(action=action, group_id=group_id, group_name=group_name, access=access, mode=mode,
                             workspace_slug=workspace_slug, model=model))
 
     @mcp.tool()
@@ -390,6 +403,20 @@ def server(tools):
             'open that exact path with native read_file to view the image visually.' + detail),
             image])
 
+    platform, managed = (tools.bound_platform() if callable(getattr(tools, 'bound_platform', None))
+                         else (None, False))
+    if platform != 'qq' or managed:
+        for name in tuple(mcp.tools):
+            if name.startswith('qq_'):
+                del mcp.tools[name]
+    if managed:
+        for name in ('published_service', 'input_images', 'view_image'):
+            del mcp.tools[name]
+    if tools is None:
+        # An unbound instance is introspection only, including direct tools/call.
+        def unbound(**_):
+            raise ValueError('Tool execution requires a bound task')
+        mcp.tools = {name: (unbound, schema) for name, (_, schema) in mcp.tools.items()}
     return mcp
 
 

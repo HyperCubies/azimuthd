@@ -105,7 +105,13 @@ class Inbox:
             db.execute("INSERT OR IGNORE INTO consumers(id,chat,channel,filters) VALUES(?,?,?,?)",
                        (identity, chat, channel, filters))
             row = db.execute("SELECT chat,channel,filters FROM consumers WHERE id=?", (identity,)).fetchone()
-            return tuple(row) == (chat, channel, filters)
+            if (row["chat"], row["channel"]) != (chat, channel):
+                return False
+            if row["filters"] != filters:
+                # A previously offered position remains in custody until ACK;
+                # the new filter starts at the existing scan watermark.
+                db.execute("UPDATE consumers SET filters=? WHERE id=?", (filters, identity))
+            return True
 
     def poll(self, identity, *, groups=None, bot=None):
         with self.db(write=True) as db:

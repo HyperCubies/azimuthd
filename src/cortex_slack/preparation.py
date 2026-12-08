@@ -5,12 +5,21 @@ from cortex.contracts import Part
 
 
 def bind(ledger, cfg, task):
-    from cortex_slack.incidents.infra_incidents import bind_task
-    from cortex_slack.incidents.center_incidents import bind_task as center
+    from cortex.extensions import ExtensionError
+    from cortex_slack.incident_hooks import callback
+
+    task = dict(task)
+    # Only source-owned incident events depend on this extension. An
+    # unavailable sink must not block ordinary human message preparation.
+    if task['event_id'].startswith(('infra-incident:', 'center-incident:')):
+        incident = callback(cfg, 'bind')
+        if incident is None:
+            raise ExtensionError('slack.incidents: explicit extension required for incident input')
+        task = incident(task, cfg)
     from cortex_slack.c2c import bind_task as c2c
     from cortex_slack.automation.scheduled_tasks import bind_task as scheduled
     from cortex_slack.automation.range_context import bind_task as ranges
-    return ranges(scheduled(c2c(center(bind_task(dict(task), cfg), cfg), cfg), cfg), cfg, ledger)
+    return ranges(scheduled(c2c(task, cfg), cfg), cfg, ledger)
 
 
 async def prepare(ledger, cfg, task, session, parts):
@@ -34,8 +43,8 @@ async def prepare(ledger, cfg, task, session, parts):
     pack = await history.prepare(cfg, ledger, bound, session.native_session_id or session.session_id)
     prefix = history.prompt_with_history(prefix, pack)
     if bound.get('_incident_system_input'):
-        from cortex_slack.incidents.infra_incidents import current_task_context
-        prefix += current_task_context(bound)
+        from cortex_slack.incident_hooks import callback
+        prefix += callback(cfg, 'current_context')(bound)
     if parts and parts[0].kind == 'text':
         # Preserve media/saved ASR parts; replace only the original body with the
         # verified source-specific model body, not a second user-authored copy.

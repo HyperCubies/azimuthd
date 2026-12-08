@@ -104,14 +104,18 @@ def cards(plugins, identities, policy):
     index = ['# 可用工具插件', '', '| 命令 | 别名 | 插件 | 分类 | 关键词 | 摘要 | 详卡 |',
              '|---|---|---|---|---|---|---|']
     docs = {}
+    index.append('| azimuth-task | cortex-task | 原生任务命令 | 会话协作 | '
+                 '帮助、历史、媒体、投递状态、help、history、status | '
+                 '当前会话任务 API；受限沙盒优先用 cortex_task.help / request | |')
     if (any((identity or '').startswith('slack:') for identity, _ in identities)
             and all(tier == 'private' for _, tier in identities)):
         # These are existing native Task API clients, not new plugin grants.
-        index.append('| azimuthctl context、cortex-handoff | | 原生任务命令 | 会话协作 | '
-                     'lead-handoff、phase_cut、主导帖、接棒、上下文水位、阶段清零 | '
-                     'Slack 透明接棒在途任务；原帖跨阶段清零可保留 watch | [context-controls.md](context-controls.md) |')
+        index.append('| azimuthctl、cortex-handoff | | 原生任务命令 | 会话协作 | '
+                     'watch、唤醒、memory、内存、lead-handoff、phase_cut、主导帖、接棒、上下文水位、阶段清零 | '
+                     '当前轮次任务控制；Slack 接棒或清零时保留在途 watch | [context-controls.md](context-controls.md) |')
         docs['context-controls.md'] = (
             '# 主导帖接棒与阶段清零\n\n'
+            '- `azimuthctl watch list`：只读查看当前会话的唤醒；`azimuthctl --help` 查看完整语法。\n'
             '- `azimuthctl context status`：查看输入水位、同帖老化、快照与在途 watch。\n'
             '- 私域 Slack 跨大阶段：`cortex-handoff lead --title "下一阶段" --brief-file phase.md '
             '--request-key phase-2`。简报只放目标、产物路径、冻结约束与在途项；'

@@ -290,6 +290,7 @@ def parse_input_envelope(text, owner_ids=None):
     chosen_id = ''
     chosen_source = admitted_source
     chosen_actor = admitted_actor
+    chosen_provenance = ''
     if markers:
         parsed_markers = []
         for mk in markers:
@@ -301,7 +302,8 @@ def parse_input_envelope(text, owner_ids=None):
             mact = am.group(1) if am else ''
             if mact in ('unknown', 'None', 'null'):
                 mact = ''
-            parsed_markers.append((iid, msrc, mact))
+            pm = re.search(r'(?:^|\s)c2c_provenance=(owner|collaborator|service|unverified)(?=\s|$)', attrs)
+            parsed_markers.append((iid, msrc, mact, pm.group(1) if pm and msrc == 'c2c' else ''))
         owner_mk = next((it for it in reversed(parsed_markers) if (it[1] or 'user') == 'user' and it[2] in owners), None)
         picked = owner_mk or parsed_markers[-1]
         chosen_id = picked[0]
@@ -309,6 +311,7 @@ def parse_input_envelope(text, owner_ids=None):
             chosen_source = picked[1]
         if picked[2]:
             chosen_actor = picked[2]
+        chosen_provenance = picked[3]
         s = s[markers[0].end():]
         if len(markers) > 1:
             s = re.sub(r'(?m)^\[cortex-input:[^\]]+\][^\n]*\n?', '', s)
@@ -397,6 +400,7 @@ def parse_input_envelope(text, owner_ids=None):
         'is_owner': is_owner,
         'source_ref': source_ref,
         'input_id': chosen_id,
+        **({'c2c_provenance': chosen_provenance} if chosen_provenance else {}),
     }
 
 
@@ -857,6 +861,8 @@ def project(event,policy,for_index=False):
             is_owner=int(bool(event.get('is_owner'))),
             source_ref=event.get('source_ref',''),
         )
+        if event.get('input_source') == 'c2c' and event.get('c2c_provenance'):
+            card['c2c_provenance'] = event['c2c_provenance']
     return card
 
 

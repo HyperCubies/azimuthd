@@ -36,7 +36,7 @@ async def workers(config):
     bindings=session_bindings(config,store)
     pool=WorkerPool(config.get('checkout'),config['state_dir'],config.get('python'),store=store,idle_seconds=config.get('worker_idle_seconds',600))
     dispatcher=Dispatcher(store,pool,bindings=bindings,worker_config={'control_socket':config.get('control_socket',str(Path(config['state_dir'])/'control.sock')),'components':config.get('components',{}), 'routes_file':str(bindings.routes.path),
-        'route_root':{k:config[k] for k in ('state_dir','data_dir','db_path') if k in config}})
+        'route_root':{k:config[k] for k in ('state_dir','data_dir','db_path','_config_path') if k in config}})
     mem_supervisor=PoolMemorySupervisor(store)
     wakeup_supervisor=WakeupSupervisor(store,interval=float(config.get('wakeup_poll_seconds',2.0)))
     scheduler=wakeup_supervisor

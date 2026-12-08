@@ -25,3 +25,18 @@
 修改共享状态、harness或业务呈现后，监听的依赖闭包和实际PID应保持不变；测试下游停止时产生新输入、恢复后消费，以及必要的重交身份与退出暂存。单次双接交接、单测通过、健康200或connected仅证明各自覆盖的部分，验收继续检查用户最终获得的结果。
 
 该合同不把某个固定拓扑、并发阈值或特定中间件当成通用要求。实际需要修改稳定监听/队列本身时，另按其真实依赖与交接责任设计换代。
+
+## Local activity and outgoing retry settings
+
+The Core service creates an owner-only activity credential in its state
+directory (`activity.token`, or the configured `activity_token_file`).
+The local platform adapters use it for activity snapshots, SSE and group
+idle/busy reads. Neither a task lease nor a loopback connection alone gives
+access to the cross-session stream. Do not put this credential in agent
+workspaces or environments. Upgrade Core and the activity readers together.
+
+`outbox_max_attempts` defaults to 20. Set a positive integer globally or a
+map such as `{"default": 20, "qq": 40}`. This controls ordinary retryable
+failures; ambiguous native writes retain the separate reconciliation window
+and readback-only behavior. Exhaustion is terminal and retains the underlying
+failure code and original request identity for diagnosis.

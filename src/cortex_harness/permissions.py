@@ -282,6 +282,7 @@ def _normalize_parameters(raw: Any) -> dict[str, Any]:
 
 def workspace_file_permission(
     params: dict[str, Any], *, cwd: Path, additional_directories: list[str] | None = None,
+    readonly_overlays: list[str] | None = None,
 ) -> bool:
     """Approve one native file operation within the configured child roots.
 
@@ -307,8 +308,12 @@ def workspace_file_permission(
         paths.append(raw["Path"])
     roots = [cwd.resolve(), *(Path(p).resolve() for p in additional_directories or [])]
     try:
-        return all(any((Path(p) if Path(p).is_absolute() else cwd / p).resolve().is_relative_to(root)
-                       for root in roots) for p in paths)
+        overlays = [Path(p).resolve() for p in readonly_overlays or ()]
+        requested = [Path(p) if Path(p).is_absolute() else cwd / p for p in paths]
+        return all(any(p.resolve().is_relative_to(root) for root in roots)
+                   and not any(p.resolve().is_relative_to(overlay)
+                               or overlay.is_relative_to(p.resolve()) for overlay in overlays)
+                   for p in requested)
     except (OSError, RuntimeError, ValueError):
         return False
 
@@ -319,6 +324,7 @@ def scoped_agy_permission(
     cwd: Path,
     additional_directories: list[str] | None = None,
     readable_directories: list[str] | None = None,
+    readonly_overlays: list[str] | None = None,
     allowed_mcp_servers: list[str] | tuple[str, ...] | set[str] = (),
     allowed_url_hosts: list[str] | tuple[str, ...] | set[str] = (),
     allow_public_urls: bool = False,
@@ -343,7 +349,7 @@ def scoped_agy_permission(
     kind = str(tool.get("kind") or "").strip().lower()
     if kind in {"edit", "delete", "move"}:
         return workspace_file_permission(
-            params, cwd=cwd, additional_directories=additional_directories
+            params, cwd=cwd, additional_directories=additional_directories, readonly_overlays=readonly_overlays
         )
     if kind == "read" and isinstance(tool.get("locations"), list) and tool["locations"]:
         read_dirs = [*(additional_directories or []), *(readable_directories or [])]

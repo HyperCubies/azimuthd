@@ -8,6 +8,7 @@ import re
 import secrets
 import shlex
 import time
+import unicodedata
 
 from fastapi import Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -15,6 +16,8 @@ from typing import Literal
 
 from cortex.contracts import Target
 from cortex.routes import edit_routes
+from cortex.managed_actions import QQActionAuthorizer
+from cortex.sandbox_layout import ActionAuthorizer
 from cortex.update.im_commands import owner
 
 from .group_routes import candidate
@@ -26,7 +29,8 @@ DENIED = {'code': 'qq_task_operation_unavailable'}
 class Preview(BaseModel):
     model_config = ConfigDict(extra='forbid')
     action: Literal['add-group', 'set-mode']
-    group_id: str = Field(pattern=r'^[1-9][0-9]*$', max_length=24)
+    group_id: str | None = Field(default=None, pattern=r'^[1-9][0-9]*$', max_length=24)
+    group_name: str | None = Field(default=None, min_length=1, max_length=200)
     access: Literal['private', 'public'] | None = None
     mode: Literal['coordinator', 'routed', 'direct', 'per_request'] | None = None
     workspace_slug: str | None = Field(default=None, max_length=80)
@@ -125,14 +129,48 @@ def summaries(store, parent, access, activity=None):
     return [dict(number=i, **record) for i, record in enumerate([*active, *recent], 1)]
 
 
-def confirmation(row, phrase, bot_user=None):
+def native_text(row):
+    """Only native typed input or the successful transcript of this row."""
     parts = json.loads(row['parts'])
-    if len(parts) != 1 or parts[0].get('kind') != 'text' or parts[0].get('path'):
-        return False
-    text = str(parts[0].get('text') or '').strip()
+    if len(parts) == 1 and parts[0].get('kind') == 'text' and not parts[0].get('path'):
+        return str(parts[0].get('text') or '')
+    entries = json.loads(row['source_context'] or '{}').get('prepared_audio', [])
+    if len(entries) == 1 and len(parts) == 2 and parts[0].get('kind') == 'audio':
+        from .voice import PREFIX
+        entry, item = entries[0], parts[1]
+        text = str(item.get('text') or '')
+        if (entry.get('ordinal') == 0 and entry.get('part_index') == 1 and entry.get('status') == 'ok'
+                and item.get('source') == 'audio:' + row['item_id'] + ':0'
+                and item.get('kind') == 'text' and text.startswith(PREFIX)):
+            return text[len(PREFIX):]
+    return ''
+
+
+def spoken(text):
+    return ''.join(unicodedata.normalize('NFKC', text).casefold().split()).rstrip('。.!！')
+
+
+def confirmation(row, data, bot_user=None):
+    text = native_text(row).strip()
     if bot_user:
         text = re.sub(r'^@' + re.escape(str(bot_user)) + r'\s+', '', text)
-    return ' '.join(text.split()).rstrip('。.!！') == phrase
+    value = spoken(text)
+    code = data.get('code')
+    if code is None:
+        return value == spoken(data['phrase'])
+    digits = str.maketrans('零〇一幺二两三四五六七八九', '0011223456789')
+    prefix = spoken(data['phrase'])[:-len(code)]
+    return value == spoken(data['short']) or value.translate(digits) in (code, prefix + code)
+
+
+def bound_route(session, route):
+    from .bindings import qq_session_key
+    if not route or route.get('enabled') is False or route.get('archive_only'):
+        return False
+    base = qq_session_key(session.target.channel, route, session.target.thread)
+    if route.get('session_mode') == 'per_request' and not session.target.thread:
+        return session.config.get('ephemeral') and session.session_id.startswith(base + ':req:')
+    return session.session_id == base
 
 
 def user_cli(plan, preview):
@@ -149,12 +187,13 @@ def user_cli(plan, preview):
 
 
 def mount(app, store, table, lease, permitted, activity=None):
-    def scope(context):
+    def scope(context, *, management=False):
         session = store.session(context['session_id'])
         cfg = session.config
-        if (session.target.platform != 'qq' or session.target.thread or cfg.get('ephemeral')
-                or cfg.get('hidden_c2c') or cfg.get('execution_base_session') or cfg.get('public')
-                or cfg.get('qq_thread_mode') != 'coordinator'):
+        if (session.target.platform != 'qq' or cfg.get('hidden_c2c')
+                or cfg.get('execution_base_session') or cfg.get('public') or cfg.get('observation')
+                or (not management and (session.target.thread or cfg.get('ephemeral')
+                                        or cfg.get('qq_thread_mode') != 'coordinator'))):
             raise HTTPException(403, detail=DENIED)
         if table:
             # Route reload can fail and deliberately keep old bindings for work
@@ -163,10 +202,8 @@ def mount(app, store, table, lease, permitted, activity=None):
             if table.last_error or not table.path.is_file():
                 raise HTTPException(403, detail=DENIED)
             current = table.qq_group(session.target.channel)
-            from .bindings import qq_session_key
-            if (not current or current['access'] == 'public' or current.get('qq_thread_mode') != 'coordinator'
-                    or current.get('session_mode') != 'persistent'
-                    or qq_session_key(session.target.channel, current) != session.session_id):
+            if (not bound_route(session, current) or current['access'] == 'public'
+                    or (not management and current.get('qq_thread_mode') != 'coordinator')):
                 raise HTTPException(403, detail=DENIED)
             access = current['access']
             if bool(cfg.get('semi_public')) != (access == 'semi_public'):
@@ -174,9 +211,9 @@ def mount(app, store, table, lease, permitted, activity=None):
             return session, access, current
         return session, ('semi_public' if cfg.get('semi_public') else 'private'), None
 
-    async def manager(token):
+    async def manager(token, *, managed=False):
         context = lease(token)
-        session, access, route = scope(context)
+        session, access, route = scope(context, management=True)
         if not table or not route or access != 'private':
             raise HTTPException(403, detail=DENIED)
         principal = native_actor(store, session, context['task_id'])
@@ -192,7 +229,15 @@ def mount(app, store, table, lease, permitted, activity=None):
         if not principal or not owner(policy, principal[0], platform='qq'):
             raise HTTPException(403, detail=DENIED)
         await permitted(context, session.target, 'qq_group_management')
-        return context, session, *principal
+        if managed:
+            authorizer = getattr(app.state, 'qq_action_authorizer', None)
+            if not authorizer:
+                raise PermissionError('task_policy_unavailable')
+            with authorizer.hold(lease=context, group=session.target.channel,
+                                 actor=principal[0], capability='qq_group_management'):
+                pass
+        from .bindings import qq_session_key
+        return context, session, *principal, qq_session_key(session.target.channel, route, session.target.thread)
 
     async def discovered():
         import asyncio
@@ -212,9 +257,12 @@ def mount(app, store, table, lease, permitted, activity=None):
 
     @app.get('/cortex/v1/qq/groups')
     async def groups(x_cortex_task: str | None = Header(None)):
-        await manager(x_cortex_task)
+        return await list_groups(x_cortex_task)
+
+    async def list_groups(token, *, managed=False):
+        await manager(token, managed=managed)
         rows = await discovered()
-        await manager(x_cortex_task)
+        await manager(token, managed=managed)
         bound = table.qq_groups(enabled_only=False)
         return {'groups': [{'group_id': gid, 'name': str(row.get('group_name') or gid),
                             'configured': gid in bound}
@@ -232,16 +280,32 @@ def mount(app, store, table, lease, permitted, activity=None):
 
     @app.post('/cortex/v1/qq/groups/preview')
     async def preview(request: Request, x_cortex_task: str | None = Header(None)):
-        ctx, session, actor, _ = await manager(x_cortex_task)
-        plan = await validated(request, Preview)
+        await manager(x_cortex_task)
+        return await preview_group(x_cortex_task, await validated(request, Preview))
+
+    async def preview_group(x_cortex_task, plan, *, managed=False):
+        ctx, session, actor, row, draft_scope = await manager(x_cortex_task, managed=managed)
+        if (not (plan.group_name or plan.group_id)
+                or (plan.group_name and (plan.group_id or plan.action != 'add-group'))):
+            raise HTTPException(422, detail={'code': 'invalid_qq_group_selector'})
         name = None
         if plan.action == 'add-group':
             rows = await discovered()
+            ctx, session, actor, row, draft_scope = await manager(x_cortex_task, managed=managed)
+            if plan.group_name:
+                name_key = spoken(plan.group_name)
+                if not name_key or name_key not in spoken(native_text(row)):
+                    raise HTTPException(409, detail={'code': 'qq_group_name_not_in_current_message'})
+                matches = [gid for gid, item in rows.items() if isinstance(item, dict)
+                           and spoken(str(item.get('group_name') or '')) == name_key]
+                if len(matches) > 1:
+                    raise HTTPException(409, detail={'code': 'qq_group_name_ambiguous',
+                                                     'group_ids': sorted(matches)})
+                if matches:
+                    plan = plan.model_copy(update={'group_id': matches[0]})
             if not isinstance(rows.get(plan.group_id), dict):
                 raise HTTPException(404, detail={'code': 'qq_group_not_visible'})
             name = str(rows[plan.group_id].get('group_name') or plan.group_id)
-            # Discovery can await network IO; before persisting, recheck live authority.
-            ctx, session, actor, _ = await manager(x_cortex_task)
         try:
             raw = json.loads(Path(table.path).read_text(encoding='utf-8'))
             doc, result, previous = build(raw, plan, name)
@@ -251,29 +315,48 @@ def mount(app, store, table, lease, permitted, activity=None):
             raise HTTPException(422, detail={'code': 'qq_route_preview_invalid'}) from None
         except OSError:
             raise HTTPException(503, detail={'code': 'qq_routes_unavailable'}) from None
-        nonce = secrets.token_hex(3)
-        phrase = '确认' + ('添加' if plan.action == 'add-group' else '修改') + '群 ' + plan.group_id + ' ' + nonce
+        nonce = secrets.token_hex(12)
+        code = f'{secrets.randbelow(10000):04d}'
+        verb = '添加' if plan.action == 'add-group' else '修改'
+        short = f'确认{verb}{result["name"]}'
+        phrase = f'确认{verb} {code}'
+        summary = f'将{verb}「{result["name"]}」（{plan.group_id}），' + (
+            '作为公开群。' if result['access'] == 'public' else '作为私域群。')
         stamp = time.time()
-        data = dict(plan=plan.model_dump(), result=result, previous=previous, name=name, phrase=phrase,
+        data = dict(plan=plan.model_dump(), result=result, previous=previous, name=name, phrase=phrase, code=code, short=short,
+                    draft_scope=draft_scope,
                     declaration=doc['platforms']['qq']['groups'][plan.group_id])
-        store.db.execute("""INSERT INTO qq_route_previews(session_id,actor,preview_id,turn_id,created,data)
-            VALUES(?,?,?,?,?,?) ON CONFLICT(session_id,actor) DO UPDATE
-            SET preview_id=excluded.preview_id,turn_id=excluded.turn_id,created=excluded.created,data=excluded.data""",
-            (session.session_id, actor, nonce, ctx['task_id'], stamp, json.dumps(data)))
-        return {**result, 'preview_id': nonce, 'confirmation_phrase': phrase, 'approval_required': True}
+        with ExitStack() as policy_guard, store.tx():
+            if managed:
+                live = lease(x_cortex_task)
+                current = native_actor(store, session, live['task_id'])
+                if not current or current[0] != actor or current[1]['item_id'] != row['item_id']:
+                    raise PermissionError('task_capability_denied')
+                policy_guard.enter_context(app.state.qq_action_authorizer.hold(
+                    lease=live, group=session.target.channel, actor=actor, capability='qq_group_management'))
+            store.db.execute("""DELETE FROM qq_route_previews WHERE actor=?
+                AND coalesce(json_extract(data,'$.draft_scope'), session_id)=?""", (actor, draft_scope))
+            store.db.execute("""INSERT INTO qq_route_previews(session_id,actor,preview_id,turn_id,created,data)
+                VALUES(?,?,?,?,?,?)""",
+                (session.session_id, actor, nonce, ctx['task_id'], stamp, json.dumps(data)))
+        return {**result, 'preview_id': nonce, 'confirmation_phrase': phrase,
+                'confirmation_code': code, 'confirmation_short': short,
+                'summary': summary, 'approval_required': True}
 
     @app.post('/cortex/v1/qq/groups/apply')
     async def apply(request: Request, x_cortex_task: str | None = Header(None)):
         await manager(x_cortex_task)
-        body = await validated(request, Apply)
-        ctx, session, actor, row = await manager(x_cortex_task)
+        return await apply_group(x_cortex_task, await validated(request, Apply))
+
+    async def apply_group(x_cortex_task, body, *, managed=False):
+        ctx, session, actor, row, draft_scope = await manager(x_cortex_task, managed=managed)
         draft = store.db.execute("""SELECT * FROM qq_route_previews
-            WHERE session_id=? AND actor=? AND preview_id=?""",
-            (session.session_id, actor, body.preview_id)).fetchone()
+            WHERE actor=? AND preview_id=? AND coalesce(json_extract(data,'$.draft_scope'), session_id)=?""",
+            (actor, body.preview_id, draft_scope)).fetchone()
         if not draft or draft['turn_id'] == ctx['task_id'] or row['created'] <= draft['created']:
             raise HTTPException(409, detail={'code': 'qq_owner_confirmation_required'})
         data = json.loads(draft['data'])
-        if not confirmation(row, data['phrase'], session.config.get('bot_qq_id')):
+        if not confirmation(row, data, session.config.get('bot_qq_id')):
             raise HTTPException(409, detail={'code': 'qq_owner_confirmation_required'})
         plan = Preview.model_validate(data['plan'])
         def update(raw, held):
@@ -286,18 +369,18 @@ def mount(app, store, table, lease, permitted, activity=None):
                 WHERE session_id=? AND kind='user' AND (created,rowid)>(?,?)
                 AND state IN ('preparing','queued','staged','processing') LIMIT 1""",
                 (session.session_id, row['created'], row['ordinal'])).fetchone()
-            if (live['session_id'] != session.session_id or live['task_id'] != ctx['task_id']
+            unchanged = store.db.execute("""SELECT 1 FROM qq_route_previews
+                WHERE session_id=? AND actor=? AND preview_id=?""",
+                (draft['session_id'], actor, body.preview_id)).fetchone()
+            if (not unchanged or live['session_id'] != session.session_id or live['task_id'] != ctx['task_id']
                     or not latest or latest[0] != actor or latest[1]['item_id'] != row['item_id']
-                    or overtaken or not confirmation(latest[1], data['phrase'], session.config.get('bot_qq_id'))):
+                    or overtaken or not confirmation(latest[1], data, session.config.get('bot_qq_id'))):
                 raise HTTPException(409, detail={'code': 'qq_owner_confirmation_required'})
             # Re-evaluate the source route under the writer lock; don't accept
             # an outstanding lease if the sender's route has since changed scope.
             from cortex.routes import validate_routes_payload
-            from .bindings import qq_session_key
             current = validate_routes_payload(raw, root=table.root)['qq']['groups'].get(session.target.channel)
-            if (not current or current.get('access') != 'private' or current.get('enabled') is False
-                    or current.get('session_mode') != 'persistent' or current.get('qq_thread_mode') != 'coordinator'
-                    or qq_session_key(session.target.channel, current) != session.session_id):
+            if not bound_route(session, current) or current.get('access') != 'private':
                 raise PermissionError
             from .bindings import _sync_update_owners
             from .configuration import parse_route
@@ -310,6 +393,13 @@ def mount(app, store, table, lease, permitted, activity=None):
             if (previous != data['previous'] or result != data['result']
                     or doc['platforms']['qq']['groups'][plan.group_id] != data['declaration']):
                 raise ValueError('stale preview')
+            authorizer: ActionAuthorizer | None = getattr(app.state, 'qq_action_authorizer', None)
+            if managed and authorizer is None:
+                raise PermissionError
+            if authorizer is not None and (managed or 'origin_lease' in live['context']
+                                           or not isinstance(authorizer, QQActionAuthorizer)):
+                held.enter_context(authorizer.hold(lease=live, group=session.target.channel,
+                                                   actor=actor, capability='qq_group_management'))
             return doc
         try:
             with ExitStack() as held:
@@ -325,6 +415,45 @@ def mount(app, store, table, lease, permitted, activity=None):
                                                 'cli': user_cli(plan, data['result'])}) from None
             raise HTTPException(503, detail={'code': 'qq_routes_unavailable'}) from None
         store.db.execute('DELETE FROM qq_route_previews WHERE session_id=? AND actor=? AND preview_id=?',
-                         (session.session_id, actor, body.preview_id))
+                         (draft['session_id'], actor, body.preview_id))
         table.reload(force=True)
-        return {'applied': True, **data['result']}
+        current = table.qq_group(plan.group_id)
+        if table.last_error or not current:
+            return {'applied': True, 'self_check': 'route_readback_failed', **data['result']}
+        from .group_routes import check_runtime
+        return {'applied': True, 'self_check': await check_runtime(table.root, current), **data['result']}
+
+    async def managed_list(token, payload):
+        if payload:
+            raise ValueError('invalid payload')
+        return await list_groups(token, managed=True)
+
+    async def managed_preview(token, payload):
+        return await preview_group(token, Preview.model_validate(payload), managed=True)
+
+    async def managed_apply(token, payload):
+        return await apply_group(token, Apply.model_validate(payload), managed=True)
+
+    app.state.qq_managed_controls = {
+        'qq.groups.list': managed_list,
+        'qq.groups.preview': managed_preview,
+        'qq.groups.apply': managed_apply,
+    }
+
+    async def managed_catalog(token):
+        try:
+            await manager(token, managed=True)
+        except (HTTPException, PermissionError):
+            return []
+        return [
+            {'operation': name, 'description': description, 'input_schema': schema}
+            for name, description, schema in (
+                ('qq.groups.list', 'List groups visible to the QQ gateway.',
+                 {'type': 'object', 'additionalProperties': False}),
+                ('qq.groups.preview', 'Preview a binding change and show the confirmation to the owner.',
+                 Preview.model_json_schema()),
+                ('qq.groups.apply', 'Apply after a subsequent native QQ owner confirmation.',
+                 Apply.model_json_schema()),
+            )
+        ]
+    app.state.qq_managed_catalog = managed_catalog

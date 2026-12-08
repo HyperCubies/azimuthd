@@ -61,21 +61,64 @@ host IP. See [Microsoft's networking guide](https://learn.microsoft.com/windows/
 
 ## 3. Add a real IM adapter
 
-`azimuthctl init --platform slack` or `--platform qq` generates only a route
-skeleton. It does not register a bot, generate credentials, or activate workers.
-Keep a Mock route too if you want a development configuration with a local
-entrypoint; do not run the local chat and the IM Outbox against the same store.
+Choose one of the five presets at setup:
 
-- **Slack:** install `azimuthd[slack]`, set up an app using the
-  [Socket Mode manifest and standalone setup](../deploy/standalone/README.md),
-  and bind an explicitly selected channel/workspace. Use the examples in
-  [deploy/cortex](../deploy/cortex) for the managed service/listener layout.
-- **OneBot v11:** install `azimuthd[qq]` and configure the bridge, listener and
-  per-group routes as described in the [QQ adapter guide](qq-adapter.md).
+| `--preset` | Intended use | Available setups |
+|---|---|---|
+| `personal` | Owner-run workbench, optional project folder | QQ, Slack, local |
+| `collaboration` | Verified owner and collaborators; quiet progress and private tools | QQ, Slack |
+| `community` | Public audience with independent persistent group state and a layered sandbox | QQ public groups |
+| `fleet` | One shared read-only service directory; separate execution and history for each group | QQ public groups; repeat `--qq-group-id` and supply `--shared-service` |
+| `frontback` | Private back office and separately sandboxed public front desks, with separate audience guidance | QQ front desks; private QQ or Slack back office |
 
-Use the adapter's own credential-file settings. The Compose configuration can
-pass selected host environment variables to the container, but environment
-variables alone neither configure an adapter nor start its processes.
+The public presets depend on a hard execution sandbox, not just a visibility
+label. The built-in Slack adapter supports private/collaborative channels and
+can host the back office; the built-in public execution sandbox is integrated
+with QQ. Other IM adapters can implement the [same Core contract](writing-im-adapters.md).
+The front/back preset separates the routes and audience memory: common guidance is the default,
+and each front desk can override it without changing the private preferences. Deployments
+can opt into reviewed observation and narrow outbound actions separately;
+startup never grants those permissions or schedules a message.
+
+Install the adapter extras and configure your authenticated execution harness
+under the same service account. Example, after provisioning a local OneBot v11
+bridge:
+
+```sh
+python -m pip install 'azimuthd[qq]'
+azimuthctl init --platform qq --preset personal --data-dir ./qq-state \
+  --qq-owner-id 100000002 --qq-bot-id 100000001 --qq-group-id 100000011 \
+  --onebot-http-url http://127.0.0.1:3000 --onebot-ws-url ws://127.0.0.1:3001/
+azimuthctl doctor --config ./qq-state/config.json
+azimuthctl up --config ./qq-state/config.json
+```
+
+Add `--onebot-token-file /path/to/onebot.token` when the bridge requires an
+access token. See [the QQ guide](qq-adapter.md) for an existing gateway and
+[Slack setup](../deploy/standalone/README.md) for Socket Mode. With
+`--preset frontback --platform qq`, add a separate
+`--qq-backoffice-group-id`, or select both QQ and Slack and supply the Slack
+app and channel IDs. Use `--workspace` for the private project's directory.
+For QQ collaboration, repeat `--qq-collaborator-id`; these accounts can use
+the room but do not become the owner.
+
+- **Process started:** the supervisor can see the process; readiness is
+  reported separately and controls when dependent components may start.
+- **Platform connected:** the OneBot forward socket or Slack Socket Mode is
+  currently connected. A stale listener heartbeat does not count.
+- **Delivery verified:** every selected channel or group has a confirmed
+  native message receipt for this managed run. Send `!help` (mention the bot
+  in a public QQ group), check that its reply appears in the intended place,
+  then try an ordinary task. Startup does not send test messages or confirm
+  business handoffs for you.
+
+Use `up --plan` or `doctor --json` to inspect the same plan. `up` runs in the
+foreground; Ctrl-C stops only its own children. Failed components and next
+steps appear in the operator's terminal, and logs stay in the state
+directory. The optional local renderer uses 18187 by default; without it,
+replies remain readable text. Use a separate state directory for offline
+`chat` while a managed service is running. Existing external service
+managers retain ownership; do not start the same listeners twice.
 
 ## Package updates
 

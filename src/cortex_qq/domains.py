@@ -1,6 +1,5 @@
 """Native schedule/PR orchestration over Core and read-only source references."""
 from cortex.egress import Egress
-import asyncio
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -19,37 +18,24 @@ class SourceDomain:
         self.host,self.origin,self.config=host,str(origin),config
         self.store=BusinessStore(host.core.path,self.origin,admission_open=lambda:not host.stopping)
         self.schedules=ScheduleCoordinator(self.store,dispatcher=self,notices=self,poll_interval_seconds=config.schedule_poll_interval_seconds)
-        self.pr=None;self.pr_task=None
-        self.behavior={}
-        from cortex_qq.protocol.group_behavior import GroupBehaviorStore, GroupCandidateStore, GroupMemoryReader, GroupPublicationClient
-        from cortex_qq.protocol.workspace_tuning import WorkspaceTuningStore
-        if config.group_behavior:
-            group=config.group_behavior
-            if group.role=='frontstage':self.behavior['group_behavior_store']=GroupBehaviorStore(group.state_root)
-            else:self.behavior.update(group_candidate_store=GroupCandidateStore(group.state_root),group_memory_reader=GroupMemoryReader(group.memory_root),
-                group_publication_client=GroupPublicationClient(group.publication_base_url))
-        if config.workspace_tuning:
-            wt=config.workspace_tuning;binding=config.bindings[wt.group_id]
-            self.behavior['workspace_tuning_store']=WorkspaceTuningStore(wt.state_root,binding.workspace/'AGENTS.md',
-                start=wt.block_start,end=wt.block_end,admission_manifest=wt.admission_manifest)
-
-        if config.pr_workflow:
-            from cortex_qq.pr.ordinary import OrdinaryPRWorker
-            binding=config.bindings[config.pr_workflow.group_id]
-            self.pr=OrdinaryPRWorker(config.pr_workflow,store=self.store,workspace=binding.workspace,
-                authorized_senders=binding.authorized_senders or config.authorized_senders,
-                submit=self.submit_pr,announce=self.announce,reconcile_announcement=self.reconcile_announcement)
+        from cortex.extensions import ExtensionError, hook, require_component
+        self.source_work, self.source_error = None, None
+        try:
+            module = require_component(getattr(host, 'root', {}), 'qq.source', required=bool(config.pr_workflow))
+            if module:
+                self.source_work = hook(module, 'qq.source', 'source_work')(self)
+        except ExtensionError as exc:
+            self.source_error = str(exc)
 
     async def start(self):
         if getattr(self.host,'stopping',False):return
         if not getattr(self.host,'root',{}).get('unified_scheduler'):
             await self.schedules.start()
-        if self.pr and (self.pr_task is None or self.pr_task.done()):self.pr_task=asyncio.create_task(self.pr.run(),name='qq-pr:'+self.pr.config.repository)
+        if self.source_work: await self.source_work.start()
 
     async def stop(self):
         await self.schedules.stop()
-        if self.pr_task:
-            self.pr.stopping.set();await asyncio.gather(self.pr_task,return_exceptions=True);self.pr_task=None
+        if self.source_work: await self.source_work.stop()
 
     async def dispatch(self,wakeup):
         if getattr(self.host,'stopping',False):
@@ -160,21 +146,6 @@ class SourceDomain:
         Egress(self.host.core).send(session.session_id,'schedule-notice:'+self.origin+':'+notice.run_id+':'+notice.kind,
             session.target,(Part('text',text=message),))
 
-    async def submit_pr(self,payload):
-        runtime=self.host.runtimes[str(payload['group_id'])]
-        result=await runtime.ingress.submit(payload,origin_source=self.origin)
-        self.host.watch(result['task_id']);return result
-
-    def _announcement_effect(self,group,message):
-        candidates=self.store.rows('pr_effects',where="kind='poster_announcement' AND json_extract(request_json,'$.target_group_id')=? AND json_extract(request_json,'$.message')=?",
-            parameters=(str(group),message),order='created_at DESC')
-        # Older JSON may have a numeric group id. SQLite comparisons retain
-        # type, so compare its explicit textual target in that case too.
-        if not candidates:candidates=[row for row in self.store.rows('pr_effects',where="kind='poster_announcement'",order='created_at DESC')
-            if str(json.loads(row['request_json']).get('target_group_id'))==str(group) and json.loads(row['request_json']).get('message')==message]
-        if not candidates:raise ValueError('PR announcement has no prepared effect')
-        return candidates[0]
-
     @staticmethod
     def receipt(core,delivery_id,group):
         delivery=core.delivery(delivery_id)
@@ -183,45 +154,3 @@ class SourceDomain:
             receipt=json.loads(row[0]);mid=receipt.get('message_id') or next((p.get('message_id') for p in receipt.get('messages',[]) if p.get('message_id')),None)
             if mid:return {'status':'ok','outcome':'confirmed','message_id':str(mid),'target_group_id':str(group),'delivery_id':delivery_id}
         return None
-
-    async def announce(self,task_id,message):
-        group=str(self.pr.config.release_announcement_group_id)
-        effect=self._announcement_effect(group,message);session=self.notice_session(group)
-        delivery=Egress(self.host.core).send(session.session_id,'pr-effect:'+self.origin+':'+effect['effect_key'],session.target,(Part('text',text=message),))
-        deadline=time.monotonic()+120
-        while time.monotonic()<deadline:
-            receipt=self.receipt(self.host.core,delivery,group)
-            if receipt:return receipt
-            row=self.host.core.delivery(delivery)
-            if row['state']=='delivery_failed':break
-            await asyncio.sleep(.5)
-        return {'status':'pending','outcome':'unknown','delivery_id':delivery,'target_group_id':group}
-
-    async def reconcile_announcement(self,group,message,since):
-        effect=self._announcement_effect(group,message)
-        row=self.host.core.db.execute('SELECT delivery_id FROM deliveries WHERE request_key=?',('pr-effect:'+self.origin+':'+effect['effect_key'],)).fetchone()
-        if row:
-            observed=self.receipt(self.host.core,row[0],group)
-            if observed:return observed
-        runtime=self.host.runtimes.get(str(group))
-        if not runtime:return None
-        cursor=None
-        while True:
-            page=await runtime.gateway.history_page(str(group),cursor=cursor,limit=100)
-            for record in page['messages']:
-                if str(record.get('sender_id'))!=str(runtime.config.bot_qq_id):continue
-                metadata=record.get('metadata') or {}
-                if isinstance(metadata,str):metadata=json.loads(metadata)
-                try:
-                    if float(record.get('timestamp') or 0)<max(0,since-60):continue
-                except (TypeError,ValueError):pass
-                visible=metadata.get('visible_text')
-                if (visible if isinstance(visible,str) else str(record.get('content',record.get('text',''))))==message:
-                    return {'status':'ok','outcome':'confirmed','message_id':str(record['message_id']),'target_group_id':str(group)}
-            stamps=[]
-            for record in page['messages']:
-                try:stamps.append(float(record.get('timestamp') or 0))
-                except (TypeError,ValueError):pass
-            if stamps and min(stamps)<since:return None
-            if not page.get('next_cursor'):return None
-            cursor=page['next_cursor']

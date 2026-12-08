@@ -164,7 +164,7 @@ def _suppress_channel_error_notice(session, box, error: dict | None = None, *, s
     code = str(error.get('code') or '')
     refusal = (code.lower() in CONTENT_REFUSAL_CODES
                or is_content_refusal(code) or is_content_refusal(error.get('detail')))
-    if cfg.get('observation') or cfg.get('companion') or cfg.get('caller_service'):
+    if cfg.get('observation') or cfg.get('companion') or cfg.get('caller_service') or 'managed_capabilities' in cfg:
         return True
     scope = str(cfg.get('execution_scope') or '')
     if scope.startswith(('incident:', 'companion:')):
@@ -341,12 +341,15 @@ async def run(self,payload,emit):
         raise turn_start_error('prepare turn', exc) from exc
 
     publisher=None;publisher_task=None;lease_task=None
+    projection = None
+    projection_sequence = 0
+    observer_turn = session.config.get('managed_origin') == 'observer'
     execution_started=False
     capacity_task=None
     fallback_attempts=[]
     self.memory.active=True
     try:
-        if self.config.get('control_socket'):
+        if self.config.get('control_socket') and not observer_turn:
             from .egress.activity import ActivityPublisher
             publisher=ActivityPublisher(self.config['control_socket'],session.session_id,box.turn_id)
             publisher_task=asyncio.create_task(publisher.run())
@@ -355,6 +358,9 @@ async def run(self,payload,emit):
         effective=box
         session,effective=await handle_pending(self.store,session,effective)
         session=refresh_base(replace(session,config={**components,**session.config}))
+        if observer_turn:
+            from .observer import lock_observer_session
+            session = lock_observer_session(session)
         from .prompts import is_isolated_review, review_session
         review = is_isolated_review(session)
         if review:
@@ -398,7 +404,7 @@ async def run(self,payload,emit):
 
         async def publish_capacity(eta):
             nonlocal capacity_noticed
-            if capacity_noticed:
+            if capacity_noticed or 'managed_capabilities' in session.config:
                 return
             remaining = max(0, round(eta - time.time()))
             if not remaining:
@@ -454,16 +460,24 @@ async def run(self,payload,emit):
             env['CORTEX_SESSION_ID'] = str(session.session_id)
             admission = None
             extra_cfg = {'environment': env}
+            if 'managed_capabilities' in session.config:
+                env.pop('CORTEX_TASK_TOKEN', None)
             if self.config.get('control_socket'):
                 admission = await register(self.config['control_socket'], session.session_id, box.turn_id)
                 if session.config.get('turn_timeout', 1800) is None:
                     lease_task = asyncio.create_task(_renew_unlimited_turn_lease(self.store, box.turn_id))
-                if session.config.get('native_http_client'):
-                    client={'client':session.config['native_http_client'],'api_url':admission['api_base_url'],
-                        'token':admission['task_token'],'workspace':session.workspace,
-                        'database':str(self.store.path),'session_id':session.session_id}
+                if 'managed_capabilities' in session.config and not admission.get('turn_origin'):
+                    raise CortexError('managed_task_lease_unavailable', category='authorization')
+                if session.config.get('native_http_client') or admission.get('turn_origin'):
+                    client={'client':session.config.get('native_http_client'),'api_url':admission['api_base_url'],
+                        'workspace':session.workspace,'database':str(self.store.path),'session_id':session.session_id}
+                    if admission.get('turn_origin'):
+                        extra_cfg.update(native_mcp_servers=[], codex_task_mcp=True)
+                    else:
+                        client['token'] = admission['task_token']
                     extra_cfg['native_http_context']=client
-                env['CORTEX_TASK_TOKEN'] = str(admission.get('task_token') or '')
+                if not admission.get('turn_origin'):
+                    env['CORTEX_TASK_TOKEN'] = str(admission.get('task_token') or '')
                 env['CORTEX_API_BASE_URL'] = str(admission.get('api_base_url') or '')
                 extra_cfg['environment'] = env
             plan = await build_plan_async(
@@ -488,6 +502,8 @@ async def run(self,payload,emit):
                     if isinstance(h_spec, dict) and isinstance(h_spec.get('environment'), dict):
                         h_env = dict(h_spec['environment'])
                         h_env['CORTEX_SESSION_ID'] = env['CORTEX_SESSION_ID']
+                        if admission and admission.get('turn_origin'):
+                            h_env.pop('CORTEX_TASK_TOKEN', None)
                         if 'CORTEX_TASK_TOKEN' in env:
                             h_env['CORTEX_TASK_TOKEN'] = env['CORTEX_TASK_TOKEN']
                             h_env['CORTEX_API_BASE_URL'] = env['CORTEX_API_BASE_URL']
@@ -497,6 +513,25 @@ async def run(self,payload,emit):
                 extra_cfg['harnesses'] = harnesses_cfg
             session = replace(session, config={**session.config, **extra_cfg})
             self.session = session
+        if effective.items and admission and admission.get('turn_origin') and not observer_turn:
+            from .egress.commentary import for_turn
+            try:
+                projection = for_turn(self.store, session, box.turn_id,
+                                      self.config.get('live_policy_file') or session.config.get('live_policy_file'))
+            except Exception:
+                log.warning('Could not open configured commentary projection', exc_info=True)
+
+        async def project_commentary(activity):
+            nonlocal projection_sequence
+            if projection is None or activity.get('kind') != 'commentary':
+                return
+            projection_sequence += 1
+            try:
+                await projection.observe({**activity, 'session_id':session.session_id, 'turn_id':box.turn_id,
+                                          'sequence':projection_sequence})
+            except Exception:
+                log.warning('Commentary projection failed; continuing the turn', exc_info=True)
+
         personal_actor = profile.metadata.get('actor') if profile else None
         prepared_routes={}
         prepared_inputs={}
@@ -505,6 +540,8 @@ async def run(self,payload,emit):
         attempt_route=session
         async def prepare_attempt(chosen, *, items=None):
             nonlocal rebuild_record, attempt_route
+            if observer_turn:
+                chosen = lock_observer_session(chosen)
             attempt_route=chosen
             if chosen.config.get('internal_reuse_gate'):
                 return chosen
@@ -722,6 +759,7 @@ async def run(self,payload,emit):
                     and not session.config.get('observation')
                     and not session.config.get('ephemeral')
                     and not session.config.get('companion')
+                    and 'managed_capabilities' not in session.config
                 ):
                     subturn_text = strip_inline_reuse_markers(strip_agy_retry_banners(value.text or '')).lstrip('\r\n').rstrip()
                     subturn_text = redact_credential(subturn_text, session.config.get('environment', {}).get('CORTEX_TASK_TOKEN'))
@@ -768,8 +806,10 @@ async def run(self,payload,emit):
                 if commentary_text.strip() and not is_agy_system_banner(commentary_text):
                     commentary={'kind':'commentary','text':commentary_text,'final':False}
                     commentary=redact_credential(commentary,session.config.get('environment',{}).get('CORTEX_TASK_TOKEN'))
-                    if publisher:await publisher.publish(commentary)
+                    if publisher and 'managed_capabilities' not in session.config:
+                        await publisher.publish(commentary)
                     await emit(commentary)
+                    await project_commentary(commentary)
             activity=redact_credential(standard_event(value),session.config.get('environment',{}).get('CORTEX_TASK_TOKEN'))
             if reuse_guard_enabled and isinstance(activity, dict) and activity.get('kind') == 'tool_activity':
                 cid = str(activity.get('call_id') or '')
@@ -788,8 +828,10 @@ async def run(self,payload,emit):
                                 session.workspace,
                                 announce_in_reply=announce_reuse_in_reply,
                             ))
-            if publisher:await publisher.publish(activity)
+            if publisher and (activity.get('kind') != 'commentary' or 'managed_capabilities' not in session.config):
+                await publisher.publish(activity)
             await emit(activity)
+            await project_commentary(activity)
         execution_started = bool(effective.items)
         result=(await self.execution.run(session,effective,event) if effective.items else TurnResult(disposition='no_reply'))
         result = _sanitize_turn_result(session, result)
@@ -987,6 +1029,13 @@ async def run(self,payload,emit):
                 staged = await retry_sqlite_write(self.store, stage_recovered_output)
             else:
                 staged = await retry_sqlite_write(self.store,stage_output,box.turn_id,result)
+            if staged and projection is not None:
+                from .egress.service import _final_reply_parts
+                try:
+                    await projection.finish('\n'.join(p.text for p in _final_reply_parts(result.parts)),
+                                            quiet=result.disposition == 'no_reply')
+                except Exception:
+                    log.warning('Could not settle commentary projection', exc_info=True)
             if staged and agy_audit is not None:
                 audit_path, bin_files = agy_audit
                 defer_agy_reuse_audit(audit_path, session_id=session.session_id, turn_id=box.turn_id,

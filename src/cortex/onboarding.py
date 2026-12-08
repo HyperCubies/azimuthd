@@ -145,8 +145,28 @@ def initialize(args):
             for p in platforms
         },
     }
-    validate_routes_payload(routing, root=config)
     files = {routes: routing, path: config}
+    slack_path = data / 'slack-adapter' / 'config.json'
+    if 'slack' in platforms:
+        credential_file = _absolute(args.slack_credential_file or data / 'slack.env')
+        channel = args.slack_channel_id or 'REPLACE_WITH_SLACK_CHANNEL_ID'
+        slack = {'team_id': team, 'bot_user_id': args.slack_bot_user_id or 'REPLACE_WITH_SLACK_BOT_USER_ID',
+                 'owner_user_id': owner, 'channel_id': channel, 'credential_file': str(credential_file),
+                 'workspace': str(workspace), 'codex_home': str(data / 'codex-home'),
+                 'cortex_db': db, 'profile_preferences_file': str(pref), 'preferred_harness': harness,
+                 'allow_joined_channels': False, 'channel_members_enabled': args.preset == 'collaboration'}
+        config.setdefault('providers', {})['slack'] = {
+            'factory': 'cortex_slack.provider:create_provider',
+            'binding_factory': 'cortex_slack.bindings:create_bindings',
+            'config_file': str(slack_path), 'credential_file': str(credential_file), 'team_id': team}
+        files[slack_path] = slack
+    from .startup import compile_plan, routes_for
+    config['onboarding_preset'] = args.preset
+    if args.without_renderer:
+        config['renderer_enabled'] = False
+    routes_for(args, routing, config, workspace, data)
+    normalized = validate_routes_payload(routing, root=config)
+    plan = compile_plan(config, normalized)
     if dream:
         from .dreaming.schema import preset_config
         # References never include a runner or install a schedule.
@@ -181,6 +201,11 @@ def initialize(args):
         with config_lock(path):
             preflight()
             workspace.mkdir(parents=True, exist_ok=True)
+            if 'slack' in platforms:
+                if slack_path.parent.is_symlink():
+                    raise ValueError('Slack config directory must not be a symlink')
+                slack_path.parent.mkdir(mode=0o700, exist_ok=True)
+                require_service_user(slack_path.parent)
             if catalog is not None:
                 dest = projection.directory(workspace)
                 if dest.exists():
@@ -203,23 +228,16 @@ def initialize(args):
                     write_json(file, content)
                 file.chmod(0o600)
     opt = '--config ' + shlex.quote(str(path))
-    next_steps = [f'azimuthctl doctor {opt}', f'Optional: azimuthctl calibrate {opt}']
+    next_steps = []
     if 'qq' in platforms:
-        next_steps.extend([
-            'Set providers.qq and add a group in routes.json (see docs/qq-adapter.md).',
-            f'azimuth-qq-gateway {opt}',
-            f'azimuthctl service {opt}',
-            f'azimuthctl workers {opt}',
-            f'azimuthctl qq-private {opt} (use qq-public for public groups; run both for mixed routes)',
-        ])
+        next_steps.append('Complete the QQ bridge, bot and group settings if not supplied at init; see docs/qq-adapter.md.')
     if 'slack' in platforms:
         next_steps.extend([
-            'Configure the Slack app, provider and channel routes (see deploy/standalone/README.md).',
-            f'azimuthctl service {opt}',
-            f'azimuthctl workers {opt}',
-            f'python -m cortex_input.daemon slack {opt}',
-            f'azimuthctl slack {opt} --host-config <slack-config.json>',
+            'Install a Slack app with Socket Mode and invite it to the selected channel.',
+            f'Put SLACK_BOT_TOKEN and SLACK_APP_TOKEN in {shlex.quote(str(credential_file))} (mode 0600).',
         ])
+    next_steps += [f'azimuthctl doctor {opt}', f'azimuthctl up {opt}',
+                   f'Optional: azimuthctl calibrate {opt}']
     if dream and not args.dream_preset:
         example = shlex.quote(str(data / 'dreaming.example.json'))
         next_steps.append(f'azimuthctl dream init --preset starter --output {example}'
@@ -234,7 +252,7 @@ def initialize(args):
         'workspace': str(workspace), 'preferred_harness': harness, 'dsh_executable': dsh,
         'platforms': platforms, 'policy_packs': policy, 'dreaming_enabled': bool(dream),
         'created_files': [] if args.dry_run else [str(p) for p in (*files, *((pref,) if not saved else ()))],
-        'next_steps': next_steps,
+        'next_steps': next_steps, 'startup_plan': plan,
     }
 
 
@@ -257,7 +275,7 @@ def diagnose(args):
         add(id, 'warn', 'requires a readable configuration')
 
     add('python_version', 'pass' if sys.version_info >= (3, 11) else 'fail', sys.version.split()[0])
-    cfg, data, preferred = None, None, None
+    cfg, data, preferred, startup_plan, startup_state = None, None, None, None, None
     platforms = []
     try:
         cfg = _read(path)
@@ -392,6 +410,10 @@ def diagnose(args):
                 return 'Claude CLI reports a local login (no live API call)'
 
             check('claude_auth', claude_auth)
+        if route_data is not None:
+            from .startup import compile_plan, observe
+            startup_plan = compile_plan(cfg, route_data)
+            startup_state = observe(path, {**cfg, 'api_url': api}, route_data, startup_plan)
         if route_data is None:
             add('policy_packs', 'warn', 'requires a valid routes file')
         else:
@@ -441,13 +463,29 @@ def diagnose(args):
     checks.sort(key=lambda c: order.index(c['id']))
     return dict(ok=all(c['status'] != 'fail' for c in checks), version=__version__,
                 config_path=str(path), data_dir=str(data) if data else None, api_url=api,
-                api_reachable=reachable, preferred_harness=preferred, platforms=platforms, checks=checks)
+                api_reachable=reachable, preferred_harness=preferred, platforms=platforms, checks=checks,
+                startup_plan=startup_plan, startup_state=startup_state)
 
 
 def register(sub):
+    from .startup import PRESETS as STARTUP_PRESETS, up
     init = sub.add_parser('init', help='Generate a portable Cortex configuration')
     init.add_argument('--data-dir', type=Path)
     init.add_argument('--workspace', type=Path)
+    init.add_argument('--preset', choices=STARTUP_PRESETS, default='personal',
+                      help='Choose a scenario: ' + '; '.join(f'{k}: {v[0]}' for k, v in STARTUP_PRESETS.items()))
+    init.add_argument('--qq-group-id', action='append', help='QQ group to serve (repeat for multiple groups)')
+    init.add_argument('--qq-backoffice-group-id', action='append', help='Private back-office group for frontback')
+    init.add_argument('--qq-bot-id', help='QQ bot account number')
+    init.add_argument('--qq-owner-id', help='QQ owner account number when Slack has a different owner ID')
+    init.add_argument('--qq-collaborator-id', action='append', help='Allow a QQ collaborator without granting owner rights (repeatable)')
+    init.add_argument('--onebot-http-url', help='OneBot HTTP server URL')
+    init.add_argument('--onebot-ws-url', help='OneBot forward WebSocket URL')
+    init.add_argument('--onebot-token-file', help='Owner-only file containing the bridge access token')
+    init.add_argument('--qq-gateway-port', type=int, default=9088)
+    init.add_argument('--shared-service', type=Path, help='Existing read-only service directory for fleet or frontback')
+    init.add_argument('--without-renderer', action='store_true', help='Use readable text without an image renderer')
+
     init.add_argument('--platform', choices=PLATFORMS, action='append')
     init.add_argument('--harness', choices=HARNESSES)
     init.add_argument('--model', help='Default model ID for the selected harness')
@@ -457,6 +495,9 @@ def register(sub):
     from .dreaming.schema import PRESETS
     init.add_argument('--team-id', help='Identity of the profile registry workspace (default: local)')
     init.add_argument('--owner-user-id', help='Owner identity for the profile registry (default: owner)')
+    init.add_argument('--slack-bot-user-id', help='Bot user ID from Slack auth.test')
+    init.add_argument('--slack-channel-id', help='Slack channel to serve')
+    init.add_argument('--slack-credential-file', type=Path, help='Slack token dotenv (default: DATA/slack.env)')
     init.add_argument('--enable-dreaming', action='store_true')
     init.add_argument('--dream-preset', choices=('starter', *PRESETS))
     init.add_argument('--auto-update', action='store_true', help='opt into stable package updates')
@@ -472,6 +513,11 @@ def register(sub):
     doctor.add_argument('--harness', choices=HARNESSES)
     doctor.add_argument('--json', action='store_true')
     doctor.set_defaults(handler=diagnose)
+    startup = sub.add_parser('up', help='Start and supervise the components selected at init')
+    startup.add_argument('--config', type=Path)
+    startup.add_argument('--plan', action='store_true', help='Show the startup plan without starting anything')
+    startup.add_argument('--json', action='store_true')
+    startup.set_defaults(handler=up)
 
     from .voice.cli import register as register_voice
     register_voice(sub)

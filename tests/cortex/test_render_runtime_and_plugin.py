@@ -199,3 +199,14 @@ def test_different_send_keys_do_not_wait_for_each_others_confirmation(tmp_path, 
         finally:
             release.set()
         assert slow.result(timeout=3)["state"] == "delivered"
+
+
+def test_renderer_port_no_longer_shares_qq_public_default(monkeypatch):
+    from cortex.rendering.runtime import renderer_port
+
+    monkeypatch.delenv('CORTEX_RENDER_PORT', raising=False)
+    assert renderer_port({}) == 18187
+    assert renderer_port({'renderer_port': 19001}) == 19001
+    monkeypatch.setenv('CORTEX_RENDER_PORT', '19002')
+    assert renderer_port({'renderer_port': 19001}) == 19002
+    assert renderer_port({}, 19003) == 19003

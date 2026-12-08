@@ -528,7 +528,8 @@ def _write_agy_prompt_parts(work: Path, raw_prompt: bytes, *,
 async def run_agy_structured(prompt, *, system_prompt='', schema=None,
                              model=AGY_FAST_MODEL,
                              executable=DEFAULT_EXECUTABLES['agy'],
-                             cwd=None, timeout=90, images=(), env=None, temp_root=None, no_tools=False):
+                             cwd=None, timeout=90, images=(), env=None, temp_root=None, no_tools=False,
+                             prompt_schema=False, first_output_timeout=None, stream_idle_timeout=None):
     """Run a single-shot read-only, tool-denied structured JSON call via native AGY.
 
     Always executes in a clean isolated temporary directory outside any workspace
@@ -582,6 +583,9 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
                 parts.append(system_prompt.strip())
             parts.append(prompt)
         full_prompt = '\n\n'.join(parts)
+        if prompt_schema and schema is not None:
+            full_prompt += ('\n\nReturn only a complete JSON object matching this schema:\n'
+                            + json.dumps(schema, ensure_ascii=False))
         deny = ['command(*)', 'edit(*)', 'write(*)', 'web_fetch(*)', 'web_search(*)']
         if no_tools:
             deny.extend(f'{action}(*)' for action in (
@@ -600,7 +604,8 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
             full_prompt += '\n\nInspect these local image files before answering:\n' + '\n'.join(refs)
         settings = json.dumps({'permissions': {'deny': deny}})
         cmd = [str(executable), *(['--model', str(model)] if model not in (None, 'default') else []), '--input-format', 'text',
-               '--output-format', 'json', '--disable-slash-commands', '--settings', settings]
+               '--output-format', 'stream-json' if stream_idle_timeout else 'json',
+               '--disable-slash-commands', '--settings', settings]
         if no_tools:
             agent = work / '.agents/agents/calibration.md'
             agent.parent.mkdir(parents=True)
@@ -612,7 +617,7 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
                 encoding='utf-8',
             )
             cmd += ['--sandbox', '--agent', 'calibration']
-        if schema is not None:
+        if schema is not None and not prompt_schema:
             cmd.extend(['--json-schema', json.dumps(schema, ensure_ascii=False)])
         proc_env = {k: v for k, v in (env or os.environ).items()
                     if not k.startswith(('STATION_', 'QQ_AGENT_'))}
@@ -624,16 +629,22 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
             start_new_session=True,
         )
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(full_prompt.encode('utf-8')), timeout=timeout,
-            )
+            async with asyncio.timeout(timeout):
+                if stream_idle_timeout:
+                    envelope, stderr_b = await _agy_stream_result(
+                        proc, full_prompt.encode('utf-8'),
+                        first_output_timeout or timeout, stream_idle_timeout)
+                    stdout_b = json.dumps(envelope, ensure_ascii=False).encode() if envelope else b''
+                else:
+                    stdout_b, stderr_b = await proc.communicate(full_prompt.encode('utf-8'))
         except BaseException:
             if proc.returncode is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                await asyncio.gather(proc.wait(), return_exceptions=True)
+                await asyncio.gather(proc.communicate() if stream_idle_timeout else proc.wait(),
+                                     return_exceptions=True)
             raise
         stdout_text = stdout_b.decode('utf-8', errors='replace').strip()
         stderr_text = stderr_b.decode('utf-8', errors='replace').strip()
@@ -657,10 +668,67 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
                 parsed = json.loads(raw_resp)
             except ValueError as exc:
                 raise ProviderStructuredOutputError('agy', f'response not JSON: {exc}') from exc
+        if prompt_schema and schema is not None:
+            import jsonschema
+            try:
+                jsonschema.validate(parsed, schema)
+            except jsonschema.ValidationError as exc:
+                raise ProviderStructuredOutputError('agy', 'response does not match requested JSON schema') from exc
         return _validate_basic_schema(parsed, schema, 'agy')
     finally:
         if temp_dir is not None:
             temp_dir.cleanup()
+
+
+async def _agy_stream_result(proc, prompt, first_output_timeout, idle_timeout):
+    """Drain both pipes, keeping only the result; renew idle time on response deltas."""
+    async def send():
+        try:
+            proc.stdin.write(prompt)
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            proc.stdin.close()
+
+    async def read():
+        loop = asyncio.get_running_loop()
+        result = None
+        buffered = b''
+        async with asyncio.timeout(first_output_timeout) as progress:
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk and not buffered:
+                    break
+                lines = (buffered + chunk).split(b'\n')
+                buffered = lines.pop() if chunk else b''
+                for raw in lines:
+                    try:
+                        event = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get('event') == 'result':
+                        result = event.get('result')
+                    elif event.get('event') == 'step_update':
+                        step = event.get('step_update')
+                        if (isinstance(step, dict) and step.get('step_type') == 'agent_response'
+                                and step.get('text_delta')):
+                            progress.reschedule(loop.time() + idle_timeout)
+                if not chunk:
+                    break
+        return result
+
+    tasks = [asyncio.create_task(coro) for coro in (send(), proc.stderr.read(), read())]
+    try:
+        _, stderr, result = await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    await proc.wait()
+    return result, stderr
 
 
 async def run_deepseek_http_structured(
@@ -825,6 +893,9 @@ async def run_structured_with_failover(
     timeout=120,
     per_provider_timeout=None,
     timeout_scope='chain',
+    provider_timeouts=None,
+    agy_prompt_schema=False,
+    agy_stream_idle_timeout=None,
     images=(),
     state_path=None,
     executables=None,
@@ -862,6 +933,8 @@ async def run_structured_with_failover(
                     exec_map[spec['harness']] = spec['executable']
     if timeout_scope not in ('chain', 'provider'):
         raise ValueError('timeout_scope must be chain or provider')
+    if provider_timeouts and timeout_scope != 'provider':
+        raise ValueError('provider_timeouts requires provider timeout scope')
     order = [p for p in provider_order if p != 'codex' or codex_call is not None]
     if images:
         # Preserve image fidelity: skip text-only DSH/HTTP fallback when visual input is required.
@@ -886,7 +959,8 @@ async def run_structured_with_failover(
     attempts = []
 
     for idx, (provider, _) in enumerate(candidates):
-        remaining = effective_timeout if timeout_scope == 'provider' else deadline - time.monotonic()
+        remaining = (max(effective_timeout, (provider_timeouts or {}).get(provider, 0))
+                     if timeout_scope == 'provider' else deadline - time.monotonic())
         if remaining <= 0.05 and idx > 0:
             break
         if per_provider_timeout is not None:
@@ -920,6 +994,12 @@ async def run_structured_with_failover(
                     prompt, system_prompt=system_prompt, schema=schema,
                     model=chosen_model, executable=exec_map['agy'],
                     cwd=cwd, timeout=attempt_timeout, images=images, env=env,
+                    **({'prompt_schema': True,
+                        'no_tools': not images and len(prompt.encode('utf-8')) <= AGY_INLINE_PROMPT_BYTES}
+                       if agy_prompt_schema else {}),
+                    **({'first_output_timeout': effective_timeout,
+                        'stream_idle_timeout': agy_stream_idle_timeout}
+                       if agy_stream_idle_timeout else {}),
                     **({'temp_root': temp_root} if temp_root is not None else {}),
                 )
             elif provider == 'deepseek_http':
@@ -991,6 +1071,8 @@ async def run_codex_ephemeral_json(
     images: tuple[str, ...] | list[str] = (),
     attempt_timeout: float = 120.0,
     rpc_timeout_cap: float = 45.0,
+    first_output_timeout: float | None = None,
+    stream_idle_timeout: float | None = None,
     unexpected_tool_error: str = 'unexpected_ephemeral_tool_call',
     dynamic_reader=None,
     config_overrides=None,
@@ -1060,11 +1142,20 @@ async def run_codex_ephemeral_json(
             params['outputSchema'] = schema
         turn_id = (await server.request('turn/start', params, timeout=rpc_timeout))['turn']['id']
         finals: dict[str, str] = {}
+        loop = asyncio.get_running_loop()
+        progress_deadline = loop.time() + min(first_output_timeout or attempt_timeout, attempt_timeout)
         while True:
-            note = await server.next_notification(timeout=attempt_timeout)
+            remaining = progress_deadline - loop.time()
+            if stream_idle_timeout is not None and remaining <= 0:
+                raise TimeoutError('Codex structured turn stopped producing assistant output')
+            note = await server.next_notification(
+                timeout=remaining if stream_idle_timeout is not None else attempt_timeout)
             p = note.get('params', {})
             if p.get('threadId') != thread:
                 continue
+            if (stream_idle_timeout is not None and note.get('method') == 'item/agentMessage/delta'
+                    and p.get('turnId') == turn_id and p.get('delta')):
+                progress_deadline = loop.time() + stream_idle_timeout
             item = p.get('item', {})
             if note.get('method') in ('item/started', 'item/completed') and item.get('type') in (
                 'commandExecution', 'fileChange', 'mcpToolCall',

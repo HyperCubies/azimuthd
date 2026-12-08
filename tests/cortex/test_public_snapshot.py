@@ -1,4 +1,5 @@
 import importlib
+import json
 from pathlib import Path
 import tarfile
 from types import SimpleNamespace
@@ -24,6 +25,9 @@ def sample(tmp_path, exporter, monkeypatch):
         ),
     }
     files = exporter.REQUIRED | contents.keys() | {'README.zh.md', 'bin/internal-tool', 'AGENTS.md'}
+    members = sorted(files - {'bin/internal-tool', 'AGENTS.md'})
+    declaration = '\n[tool.hatch.build.targets.sdist]\nonly-include = ' + json.dumps(members) + '\n'
+    contents['pyproject.toml'] += declaration
     for name in files:
         file = source / name
         file.parent.mkdir(exist_ok=True, parents=True)
@@ -96,7 +100,8 @@ def test_incremental_commit_uses_only_public_main(tmp_path, exporter, sample, mo
     dev_head = exporter.git(sample, 'rev-parse', 'HEAD').strip()
     exporter.git(sample, 'rm', 'README.zh.md')
     (sample / 'README.md').write_text('Upgraded release\n')
-    (sample / 'pyproject.toml').write_text('[project]\nversion = "0.2.0"\n')
+    project = sample / 'pyproject.toml'
+    project.write_text(project.read_text().replace('0.1.0', '0.2.0').replace(', "README.zh.md"', ''))
     commit(exporter, sample)
     monkeypatch.setenv('CORTEX_RELEASE_AUTHOR_NAME', 'Milestone Maintainer')
     monkeypatch.setenv('CORTEX_RELEASE_AUTHOR_EMAIL', 'milestone@example.org')

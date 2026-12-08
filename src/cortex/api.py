@@ -461,11 +461,12 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     app.state.activity=activity
 
     def local_adapter(request):
-        from ipaddress import ip_address
-        try:local=request.client is not None and ip_address(request.client.host).is_loopback
-        except ValueError:local=False
-        if not local:
-            raise HTTPException(403,detail='local_adapter_required')
+        from .admin_auth import is_loopback
+        from .egress.activity_auth import HEADER as ACTIVITY_HEADER, authorized as authorized_activity
+        if not request.client or not is_loopback(request.client.host):
+            raise HTTPException(403, detail={'code': 'local_adapter_required'})
+        if not authorized_activity(auth_config, request.headers.get(ACTIVITY_HEADER, '')):
+            raise HTTPException(403, detail={'code': 'activity_credential_required'})
 
     @app.get('/cortex/v1/activity/snapshot')
     async def activity_snapshot(request:Request):
@@ -515,12 +516,32 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         except (OSError, ValueError, TypeError):
             raise HTTPException(503, detail={'code': 'update_status_unavailable'}) from None
 
+    from .managed_actions import ManagedActions, QQActionAuthorizer, managed
+
+    @app.middleware('http')
+    async def managed_task_surface(request, call_next):
+        # Managed adapters expose just the operation catalog and handler. Old
+        # raw API paths remain unchanged for bindings not enrolled in policy.
+        token = request.headers.get('X-Cortex-Task')
+        if token:
+            try:
+                caller = store.lease(token)
+            except PermissionError:
+                caller = None
+            if caller and (caller['context'].get('origin_lease') or managed(store.session(caller['session_id']))):
+                surface = (request.method, request.url.path)
+                if surface not in {('POST', '/cortex/v1/operation'), ('GET', '/cortex/v1/help')}:
+                    return JSONResponse(status_code=403, content={'detail': {'code': 'task_capability_denied'}})
+        return await call_next(request)
+
     from .events.http import mount as mount_events
     mount_events(app, store, service_principal=service_principal, lease=lease, permitted=permitted, bindings=session_bindings)
     from .platform_registry import activate
     qq = activate('qq')
     if qq.mount_task_controls:
         qq.mount_task_controls(app, store, route_table, lease, permitted, activity)
+    if getattr(delivery, 'live_policy', None) is not None:
+        app.state.qq_action_authorizer = QQActionAuthorizer(delivery.live_policy)
 
     @app.get('/health')
     async def health(liveness: bool = False):
@@ -545,10 +566,10 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                     asyncio.to_thread(read_health_file, store.path, loops, started_at, draining))
             ledger = await asyncio.shield(sample)
         ledger = dict(ledger)
-        bridge_error=incident_bridge.error if incident_bridge else None
-        return {'ok':not ledger.get('ledger_unavailable') and not ledger['functional_failures'] and bridge_error is None and (draining or all(loops.values())),
+        bridge_error=incident_bridge.error if incident_bridge else getattr(app.state, 'incident_extension_error', None)
+        return {'ok':not ledger.get('ledger_unavailable') and not ledger['functional_failures'] and (not incident_bridge or bridge_error is None) and (draining or all(loops.values())),
                 **identity, 'health_semantics':'service-availability',
-                'incident_bridge':{'configured':incident_bridge is not None,'error':bridge_error,
+                'incident_bridge':{'configured':incident_bridge is not None or bridge_error is not None,'error':bridge_error,
                                    'pending_samples':ledger.pop('pending_samples',None)}, **ledger}
 
     @app.exception_handler(CortexError)
@@ -588,6 +609,26 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     @app.post('/cortex/v1/operation')
     async def operation(body:OperationBody,x_cortex_task:str|None=Header(None)):
         context=lease(x_cortex_task);session=store.session(context['session_id'])
+        if managed(session) or context['context'].get('origin_lease'):
+            await permitted(context, session.target, body.operation)
+            adapter = activate(session.target.platform)
+            operations = adapter.task_operations(store, session) if adapter and adapter.task_operations else {}
+            try:
+                controls = getattr(app.state, 'qq_managed_controls', None)
+                if controls and session.target.platform == 'qq' and body.operation in controls:
+                    return await controls[body.operation](x_cortex_task, body.payload)
+                result = ManagedActions(store, getattr(delivery, 'live_policy', None), delivery).invoke(
+                    context, session, body.operation, body.payload, operations)
+                if controls and session.target.platform == 'qq' and body.operation == 'catalog':
+                    result['operations'].extend(await app.state.qq_managed_catalog(x_cortex_task))
+                return result
+            except PermissionError as exc:
+                code = str(exc)
+                if code not in {'task_policy_unavailable', 'task_lease_inactive', 'task_lease_expired'}:
+                    code = 'task_capability_denied'
+                raise HTTPException(403, detail={'code': code}) from None
+            except ValueError:
+                raise HTTPException(422, detail={'code': 'invalid_operation_payload'}) from None
         from .egress.native_quote import FORWARD_DENIED, FORWARD_OPERATIONS
         if body.operation in FORWARD_OPERATIONS and session.target.platform != 'qq':
             raise HTTPException(403, detail={'code': FORWARD_DENIED})
@@ -844,6 +885,8 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                 repository=body.repository,
                 commit=body.commit,
                 source_session=source.session_id,
+                source_turn_id=context['task_id'],
+                caller_service=context.get('caller_service'),
                 source_target=asdict(canonical_origin),
                 task_sources=body.task_sources,
                 evidence=body.evidence,
@@ -1058,7 +1101,8 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         try:
             did = enqueue(store, source, target, body.request_key, body.title, body.brief,
                           template=template, choice=(default_choice(store, template, target) if cross else
-                          resolve_source_model_choice(store, source)), channel_binding=cross)
+                          resolve_source_model_choice(store, source)), channel_binding=cross,
+                          source_turn_id=ctx['task_id'], caller_service=ctx.get('caller_service'))
         except CortexError as exc:
             detail = {'code': exc.code}
             if exc.code == 'already_superseded':
@@ -1331,7 +1375,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                 if principal and 'wakeup_kinds' in principal.config:
                     row = store.db.execute('SELECT kind FROM wakeups WHERE session_id=? AND '
                                            '(request_key=? OR wakeup_id=?)',
-                                           (target_session.session_id, key_or_id)).fetchone()
+                                           (target_session.session_id, key_or_id, key_or_id)).fetchone()
                     if not row or row['kind'] not in principal.config['wakeup_kinds']:
                         raise KeyError(key_or_id)
                 record = cancel_wakeup(store, target_session.session_id, key_or_id)
@@ -1393,7 +1437,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
 
     @app.get('/cortex/v1/groups/{group_id}/activity-state')
     async def group_activity_state(group_id: str, request: Request):
-        require_loopback(request)
+        local_adapter(request)
         return store.group_activity_state(group_id)
 
     @app.post('/cortex/v1/observations/admit')

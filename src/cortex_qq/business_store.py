@@ -11,7 +11,6 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from .pr_store import PRStore
 from .business_migration import ensure_schedule_model_choice_column
 from .schedule_store import ScheduleStore
 from .task_view import install as install_tasks
@@ -22,7 +21,10 @@ SCHEDULE_VIEWS=('scheduled_tasks','scheduled_taskbooks','scheduled_runs')
 
 def quote(name):return '"'+name.replace('"','""')+'"'
 
-class BusinessStore(PRStore,ScheduleStore):
+class BusinessStore(ScheduleStore):
+    extra_tables = ()
+    current_only = frozenset()
+
     def __init__(self,core_path,origin_source,*,original=None,admission_open=None,readonly=False):
         self.path=Path(core_path);self.origin=str(origin_source)
         self.original=Path(original or origin_source)
@@ -44,13 +46,13 @@ class BusinessStore(PRStore,ScheduleStore):
         if self.original.is_file() and self.original.resolve()!=self.path.resolve():
             db.execute('ATTACH DATABASE ? AS original',(self.original.resolve().as_uri()+'?mode=ro',))
             original_tables={r[0] for r in db.execute("SELECT name FROM original.sqlite_master WHERE type='table'")}
-        for table in TABLES if tables is None else tables:
+        for table in (*TABLES, *self.extra_tables) if tables is None else tables:
             info=list(db.execute('PRAGMA main.table_info('+quote('qq_'+table)+')'))
             columns=[r[1] for r in info if r[1]!='origin_source'];keys=[r[1] for r in info if r[5] and r[1]!='origin_source']
             projection=','.join('current.'+quote(col) for col in columns)
             query='SELECT '+projection+' FROM main.'+quote('qq_'+table)+' AS current WHERE current.origin_source=qq_origin()'
             # A historical heartbeat never proves current execution liveness.
-            if table in original_tables and table!='pr_worker_liveness':
+            if table in original_tables and table not in self.current_only:
                 old_columns={r[1] for r in db.execute('PRAGMA original.table_info('+quote(table)+')')}
                 old_projection=','.join('archived.'+quote(col) if col in old_columns else 'NULL AS '+quote(col) for col in columns)
                 match=' AND '.join('current.'+quote(key)+'=archived.'+quote(key) for key in keys)
@@ -115,18 +117,6 @@ class BusinessStore(PRStore,ScheduleStore):
                 return self.link_scheduled_run_task(run_id,task_id,db=writer)
         # Native-host startup already imports unresolved runs into main.
         return db.execute("UPDATE main.qq_scheduled_runs SET execution_task_id=?,queued_at=? WHERE origin_source=? AND run_id=? AND state='queued' AND (execution_task_id IS NULL OR execution_task_id=?)",(task_id,time.time(),self.origin,run_id,task_id)).rowcount==1
-
-    def reserve_pr_notice(self,*,notice_key,job_key,kind,detail):
-        with self.transaction() as db:
-            if self.lookup(db,'pr_notices',{'notice_key':notice_key}):return False
-            now=time.time()
-            return self.insert(db,'pr_notices',{'notice_key':notice_key,'job_key':job_key,'kind':kind,'status':'sending','detail_json':json.dumps(detail,ensure_ascii=False),'created_at':now,'updated_at':now},ignore=True)==1
-
-    def finish_pr_notice(self,notice_key,*,status,message_id=None):
-        if status not in {'confirmed','failed','unknown'}:raise ValueError('invalid PR notice status')
-        with self.transaction() as db:
-            self.seed(db,'pr_notices',{'notice_key':notice_key})
-            db.execute('UPDATE main.qq_pr_notices SET status=?,message_id=?,updated_at=? WHERE origin_source=? AND notice_key=?',(status,message_id,time.time(),self.origin,notice_key))
 
     def get_task(self,task_id):return self.get('tasks',task_id=task_id)
     def get_trigger_task(self,provider,event_id):return self.get('tasks',trigger_provider=provider,trigger_event_id=event_id)

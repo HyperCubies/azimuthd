@@ -5,6 +5,15 @@ from pathlib import Path
 import stat
 
 
+DEFAULT_RENDER_PORT = 18187
+
+
+def render_port(config, override=None, *, default=DEFAULT_RENDER_PORT, env_port=None):
+    if override is not None:
+        return override
+    return int(env_port or config.get('renderer_port', default))
+
+
 def path(value):
     return Path(value).expanduser().resolve()
 

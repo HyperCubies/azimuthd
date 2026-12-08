@@ -5,7 +5,7 @@ import sqlite3
 import time
 
 from .store import Store, sqlite_busy, without_busy_wait
-from .incidents import PENDING_OUTBOX_FAILURES
+from .incident_projection import PENDING_OUTBOX_FAILURES
 
 
 def read_health(store, loops, started_at, draining):

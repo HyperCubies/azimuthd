@@ -4,7 +4,7 @@
 
 [English](README.md) · [快速开始](docs/quickstart.zh.md) · [架构](docs/architecture.zh.md) · [中文文档目录](docs/README.zh.md) · [Agent 指南（英文）](llms.txt)
 
-[v0.3.1 更新内容](https://github.com/iceglint/azimuthd/releases/tag/v0.3.1)
+[v0.4.0 更新内容](https://github.com/iceglint/azimuthd/releases/tag/v0.4.0)
 
 在 QQ 群或 Slack 里给电脑上的 Codex、Claude Code 或 DeepSeek Harness 派活：任务持久化排队，结果带回执回到原对话。
 
@@ -44,7 +44,19 @@ azimuthctl chat --config ./demo/config.json --once ping
 不需要 IM 账号、API Key 或后台服务。加 `--json` 可查看回合、交付 ID 和
 回执；不加 `--once` 则从标准输入逐行读入。也可以用
 `docker compose run --build --rm chat` 体验。
-也可以从 [GitHub Releases](https://github.com/iceglint/azimuthd/releases) 下载 wheel，或克隆仓库后在源码目录运行 `python -m pip install .`。
+Azimuthd 优先从 PyPI 安装，可选的 DSH 插件优先从 npm 安装。从 v0.4.0 起，[GitHub Releases](https://github.com/iceglint/azimuthd/releases) 的稳定版也附上经审核的 Python wheel 和 DSH 插件压缩包。下载 wheel 后运行 `python -m pip install ./azimuthd-VERSION-py3-none-any.whl`；插件压缩包安装方法见 [DSH 插件指南](docs/dsh-plugin.zh.md)。从源码安装可在检出目录运行 `python -m pip install .`。
+
+## 场景模板与统一启动
+
+个人工作台、协作与轻聊室、重度记忆公开群、同类服务公开群、前后台双层工作台，可按
+[上手指南](docs/quickstart.zh.md)选模板。用 `azimuthctl init` 生成配置，`azimuthctl doctor`
+查问题，`azimuthctl up` 托管运行。进程已启动、平台已连接、交付已核验分别报告。
+
+Azimuthd 长期专注 **L3/L4 多 IM 持久控制面**：持久收发、授权、记忆与
+[活体分层沙箱](docs/qq-public-sandbox.md)。不自研第一方 L2 Harness。仅需要 API 执行时，
+优先采用 OpenCode、Claude Code、Codex CLI 或 DeepSeek Harness（DSH）等成熟工具。
+其他 IM 可按[适配器契约](docs/writing-im-adapters.md)接入。
+
 
 ## 让 coding agent 安装并验收
 

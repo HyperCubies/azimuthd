@@ -17,6 +17,14 @@ QQ client. Choose one gateway for the bridge account:
 
 ## Built-in setup
 
+For a new install, use the [managed quickstart](quickstart.md#3-add-a-real-im-adapter):
+pass the QQ IDs and OneBot endpoints to `azimuthctl init`, then run
+`azimuthctl doctor` and `azimuthctl up`. No manual route JSON is required.
+The following manual sequence is for operators composing the individual
+services themselves. Do not run it alongside `up` for the same instance.
+
+### Manual component setup
+
 1. Install in a Linux virtualenv and initialize. This example uses an
    authenticated Codex CLI; for another harness first check that it runs
    under the same service account.
@@ -189,8 +197,25 @@ a bridge without those extensions cannot deliver a native process card.
   Standard OneBot `record` segments are supported on the canonical send API.
 - SQLite preserves records and independent consumer positions across
   restarts. An event remains pending until its matching ID and position are
-  ACKed. OneBot v11 does not guarantee WS replay for events emitted while
+  ACKed. On a subscription change, keep the same consumer ID and chat/channel:
+  the gateway updates the filter without dropping a pending event or replaying
+  already scanned history. Changing to a new ID creates a new consumer.
+  OneBot v11 does not guarantee WS replay for events emitted while
   the gateway itself is disconnected; run it independently of Core updates.
+
+## Reply presentation and progress
+
+Normal replies are sent as text. By default, structured Markdown replies use
+the renderer when configured and reachable; otherwise QQ gets the original
+readable text, including code and list content. A standalone renderer defaults
+to loopback port `18187` (override with `renderer_port`, `CORTEX_RENDER_PORT`,
+or `azimuthctl render serve --port PORT`).
+
+New default routes show 👀 for accepted input, 🛠 after tool activity, ⏳ when
+native background work is still active, and ✅ after confirmed completion.
+Terminal turn timeouts also get a short text notice. Reactions are best-effort
+and require the bridge's `set_msg_emoji_like` extension; an unsupported bridge
+still delivers replies. Route-level reaction settings remain available.
 
 ## Route isolation and turn timeouts
 

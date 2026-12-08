@@ -11,6 +11,7 @@ import inspect
 import ipaddress
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import secrets
@@ -621,7 +622,7 @@ def create_app(settings: Settings, *, update_config_path=None):
     @app.get("/health")
     async def health():
         source = app.state.source
-        return {"status": "ok", "onebot_ws_connected": source.connected,
+        return {"status": "ok", "pid": os.getpid(), "onebot_ws_connected": source.connected,
                 "recording_degraded": bool(source._recording_failures)}
 
     @app.get("/api/groups")
@@ -680,7 +681,7 @@ def create_app(settings: Settings, *, update_config_path=None):
         actors = list_of_strings(payload.get("actors", []))
         if not actors and settings.bot_user_id:
             actors = [settings.bot_user_id]
-        filters = json.dumps([modes, actors, list_of_strings(payload.get("admin_ids", []))])
+        filters = json.dumps([sorted(set(values)) for values in (modes, actors, list_of_strings(payload.get("admin_ids", [])))])
         if not await asyncio.to_thread(app.state.inbox.subscribe, identity, normalize_chat(payload.get("chat_id")),
                                        string(payload.get("channel")), filters):
             raise GatewayError(409, "consumer_binding_conflict")

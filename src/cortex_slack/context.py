@@ -7,6 +7,7 @@ import sqlite3
 from cortex.contracts import ContextSection
 from cortex.prompt_receipts import record_receipt
 from .state import connect
+from cortex.slack_identity import identity
 
 
 def history_key(harness,native,session_id):
@@ -159,7 +160,7 @@ async def history(session,item,cfg,*,web=None):
     questionnaires,gaps=((),()) if only_external or generation else await asyncio.to_thread(read_context,cfg,target.channel,stamp,scope,root,item.actor)
     pack=build_context(result,request_ts=stamp,anchor=anchor,n=settings['n'],max_chars=settings['max_chars'],seen=seen,
         own_user=cfg['bot_user_id'],questionnaires=None if only_external else questionnaires,questionnaire_gaps=gaps,
-        external_ts=unseen_ext,only_external=only_external)
+        external_ts=unseen_ext,only_external=only_external,owner_user_id=cfg.get('owner_user_id'))
     if only_external and not pack['messages'] and not pack.get('structural_context'):
         return None
     # Historical visual context reuses the same original-media cache as intake.
@@ -192,11 +193,23 @@ async def sections(session,*,box=None,generation=None):
     result=[]
     for item in box.items:
         target=item.target or session.target
-        identity={'team_id':cfg['team_id'],'channel_id':target.channel,'thread_ts':target.thread,
-            'actor':item.actor,'kind':item.kind,'message_ts':item.source_context.get('message_ts')}
-        result.append(ContextSection('request','Admitted Slack input context: '+json.dumps(identity,ensure_ascii=False),'durable platform identity'))
+        admitted={'team_id':cfg['team_id'],'channel_id':target.channel,'thread_ts':target.thread,
+            'actor':item.actor,'kind':item.kind,'message_ts':item.source_context.get('message_ts'),
+            **identity(item.actor, cfg.get('owner_user_id'), human=item.kind == 'user')}
+        if item.kind == 'c2c':
+            from cortex.slack_identity import C2C_PROVENANCES
+            provenance = item.source_context.get('c2c_provenance')
+            admitted['c2c_provenance'] = provenance if provenance in C2C_PROVENANCES else 'unverified'
+            for field, key in (('c2c_source_session', 'source_session'), ('caller_service', 'caller_service')):
+                if item.source_context.get(key):
+                    admitted[field] = item.source_context[key]
+        result.append(ContextSection('request','Admitted Slack input context: '+json.dumps(admitted,ensure_ascii=False),'durable platform identity'))
         if item.kind in {'user','c2c'} and item.source_context.get('event_id','').startswith('center-incident:'):
-            from cortex_slack.incidents.center_incidents import bind_task as bind_center
+            from cortex.extensions import ExtensionError
+            from cortex_slack.incident_hooks import callback
+            bind_center = callback(cfg, 'bind_verified')
+            if not bind_center:
+                raise ExtensionError('slack.incidents: explicit extension required for incident input')
             with closing(connect(session.config['legacy_source'])) as db:
                 task=db.execute('SELECT * FROM tasks WHERE event_id=?',(item.source_context['event_id'],)).fetchone()
                 if task is None:raise ValueError('Center input source is missing')
@@ -211,7 +224,7 @@ async def sections(session,*,box=None,generation=None):
             try:
                 task=dict(ledger.db.execute('SELECT * FROM tasks WHERE event_id=?',(item.source_context['event_id'],)).fetchone())
                 task=bind_task(task,cfg,ledger)
-                result.append(ContextSection('request',prompt(task,json.dumps(identity)),'verified owner nomination'))
+                result.append(ContextSection('request',prompt(task,json.dumps(admitted)),'verified owner nomination'))
             finally:ledger.db.close()
         prepared=await history(session,item,cfg)
         if prepared:result.append(ContextSection('history',prepared,'Slack source messages and confirmed Outbox anchors'))

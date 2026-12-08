@@ -1,11 +1,10 @@
 """Cold-start contracts shared by installed and checkout deployments."""
 from contextlib import closing
 import json
-import sys
 
 import pytest
 
-from cortex.incidents import IncidentBridge
+from cortex.extensions import ExtensionError, require_component
 from cortex.runtime.daemon import load_config
 from cortex.runtime.installed import package_version
 from cortex.store import Store
@@ -19,14 +18,24 @@ def test_installed_config_does_not_open_checkout(tmp_path):
     assert not (tmp_path / 'checkout.lock').exists()
 
 
-def test_sdk_optional_even_when_reporting_is_configured(tmp_path, monkeypatch, caplog):
-    monkeypatch.setitem(sys.modules, 'infra_incidents_sdk', None)
-    monkeypatch.setattr('cortex.incidents.CENTER', tmp_path / 'absent')
-    cfg = {'state_dir': str(tmp_path)}
-    assert IncidentBridge.from_config(None, cfg) is None
-    assert not caplog.records
-    assert IncidentBridge.from_config(None, {**cfg, 'incident_database': 'optional.sqlite3'}) is None
-    assert len(caplog.records) == 1 and 'optional incident SDK unavailable' in caplog.text
+def test_incident_reporting_requires_explicit_binding():
+    assert require_component({}, 'core.incidents', required=False) is None
+    with pytest.raises(ExtensionError, match='core.incidents: explicit extension binding required'):
+        require_component({}, 'core.incidents', required=True)
+
+
+async def test_public_core_health_without_incident_extension(tmp_path):
+    import httpx
+
+    from cortex.api import create_app
+    from cortex.egress import Delivery
+
+    with closing(Store(tmp_path / 'core.sqlite3')) as store:
+        app = create_app(store, Delivery(store, {}), run_delivery=False)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://core') as client:
+            health = (await client.get('/health')).json()
+        assert health['ok'] is True
+        assert health['incident_bridge']['configured'] is False
 
 
 async def test_missing_new_qq_history_needs_no_legacy_source(tmp_path):

@@ -305,7 +305,19 @@ def item_text(item: InputItem, *, native_images=False,image_uris=False,image_too
     from cortex.prompt_envelope import quote_message_anchors
 
     actor = ' '.join((item.actor or 'unknown').splitlines())
-    text = [f'[cortex-input:{item.item_id}] source={item.kind} actor={actor}']
+    header = f'[cortex-input:{item.item_id}] source={item.kind} actor={actor}'
+    role = item.source_context.get('actor_role')
+    owner = item.source_context.get('owner_user_id')
+    if item.kind == 'user' and role in ('owner', 'collaborator') and isinstance(owner, str) and owner.isalnum():
+        header += f' actor_role={role} owner_user_id={owner}'
+    if item.kind == 'c2c':
+        from cortex.slack_identity import C2C_PROVENANCES
+        provenance = item.source_context.get('c2c_provenance')
+        if provenance in C2C_PROVENANCES:
+            header += f' c2c_provenance={provenance}'
+            if isinstance(owner, str) and owner.isalnum():
+                header += f' owner_user_id={owner}'
+    text = [header]
     for part in item.parts:
         if part.kind in {'text', 'markdown'}:
             text.append(quote_message_anchors(part.text or ''))

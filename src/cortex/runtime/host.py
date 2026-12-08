@@ -1,14 +1,13 @@
 """Common native IM host lifecycle, independent from durable harness owners."""
 import asyncio
 from contextlib import asynccontextmanager
-from pathlib import Path
-from cortex.routes import RouteTable
+from cortex.configuration import route_table
 from cortex.health import write_snapshot
 
 class BaseNativeHost:
     def initialize_runtime(self,root,core):
         self.root,self.core=root,core
-        self.routes=RouteTable(root.get('routes_file') or Path(root['state_dir'])/'routes.json',store=core,root=root)
+        self.routes=route_table(root,store=core)
         self.tasks=[];self.admitting=set()
 
     @asynccontextmanager

@@ -4,6 +4,7 @@ from pathlib import Path
 from cortex.contracts import CortexError,Part,Target,MessageRequest,IngressContext
 from cortex.ingress import Ingress
 from cortex.ingress.messages import local_media
+from cortex.slack_identity import identity
 
 
 def candidate(payload,cfg):
@@ -17,17 +18,25 @@ def candidate(payload,cfg):
         and (event['type']!='message' or event.get('channel_type') in ('channel','group','im')))
 
 
-def public_member(web,event):
+def channel_member(web,event,*,bot_user_id,include_private=False):
+    if event.get('channel_type') in ('im', 'mpim'):return False
     result=web.conversations_info(channel=event['channel'])
     if not result.get('ok'):raise RuntimeError('channel metadata unavailable')
     channel=result['channel']
-    if (channel.get('id')!=event['channel'] or channel.get('is_channel') is not True or channel.get('is_private') is not False
-        or not channel.get('is_member') or channel.get('is_archived')):return False
+    if (channel.get('id')!=event['channel'] or channel.get('is_im') or channel.get('is_mpim')
+        or channel.get('is_archived') or channel.get('is_member') is False):return False
+    public=channel.get('is_channel') is True and channel.get('is_private') is False
+    private=channel.get('is_private') is True and (channel.get('is_channel') is True or channel.get('is_group') is True)
+    if not (public or (include_private and private)):return False
+    actor_found,bot_found=False,channel.get('is_member') is True
     cursor=None
     while True:
         page=web.conversations_members(channel=event['channel'],limit=200,cursor=cursor)
         if not page.get('ok'):raise RuntimeError('channel membership unavailable')
-        if event['user'] in page['members']:return True
+        members=page['members']
+        actor_found=actor_found or event['user'] in members
+        bot_found=bot_found or bot_user_id in members
+        if actor_found and bot_found:return True
         cursor=page.get('response_metadata',{}).get('next_cursor')
         if not cursor:return False
 
@@ -50,6 +59,10 @@ class SlackIngress:
         event=payload.get('event',payload)
         if cfg:
             if not candidate(payload,cfg):return None
+            owner=cfg.get('owner_user_id')
+            if owner and event['user'] != owner and (event['channel'].startswith('D')
+                    or event.get('channel_type') in ('im','mpim')):
+                return None
             routes = getattr(self.bindings, 'routes', None)
             if routes is not None:
                 route = routes.slack_channel(event['channel'], enabled_only=False) or {}
@@ -67,9 +80,19 @@ class SlackIngress:
             policy, reply_mode, enabled = route_policy(event['channel'], cfg)
             if not enabled or (event['type']=='message' and event.get('channel_type') != 'im' and reply_mode!='all'):
                 return None
-            if cfg.get('allowed_user_ids') and event['user'] not in cfg['allowed_user_ids']:
-                if cfg.get('public_channel_members_enabled') is not True:return None
-                if not await asyncio.to_thread(public_member,self.web,event):return None
+            member_access=cfg.get('channel_members_enabled') is True
+            public_access=cfg.get('public_channel_members_enabled') is True
+            if event['user'] != owner and (owner or cfg.get('allowed_user_ids')):
+                if not owner and event['user'] in cfg.get('allowed_user_ids', ()):
+                    pass  # Legacy configurations without a designated Slack owner.
+                else:
+                    if not (member_access or public_access) or payload.get('update_slash'):return None
+                    prior=self.store.db.execute(
+                        "SELECT item_id FROM inbox WHERE source_key=? AND actor=? AND kind IN ('user','control') LIMIT 1",
+                        ('slack:'+event['channel']+':'+event['ts'],event['user'])).fetchone()
+                    if prior:self.watch(prior['item_id']);return prior['item_id']
+                    if not await asyncio.to_thread(channel_member,self.web,event,bot_user_id=cfg['bot_user_id'],
+                                                   include_private=member_access):return None
             if getattr(self.bindings,'source',Path('/nonexistent-slack-source')).is_file() and self.bindings._has('tasks'):
                 prior=self.bindings._read('SELECT event_id FROM tasks WHERE event_id=? OR (channel=? AND message_ts=?) LIMIT 1',(payload['event_id'],event['channel'],event['ts']))
                 if prior:
@@ -109,6 +132,8 @@ class SlackIngress:
         root = None if slash else event.get('thread_ts') or str(ts)
         target=Target('slack',str(channel),root)
         source_context={**(source_context or {}),'scope':'thread','scope_thread':root,'is_top_level':not bool(event.get('thread_ts'))}
+        if cfg:
+            source_context.update(identity(event.get('user'), cfg.get('owner_user_id'), human=True))
         if event.get('thread_ts') and event.get('user'):
             from cortex.lead_handoff import redirect_input, retired_session
             with self.store.tx():
@@ -137,9 +162,18 @@ class SlackIngress:
                 from cortex.model_selection import resolve_spawn_choice
                 from cortex.contracts import ControlNotice
                 try:
-                    text,model=thread_input(text)
+                    # Collaborators keep their task text, including literal flags.
+                    # Only an authenticated owner selects a different execution route.
+                    model,template=None,None
+                    if text.startswith('-'):
+                        if cfg is None:
+                            template=getattr(self.bindings,'template',self.bindings.resolve)(Target('slack',str(channel)))
+                        owner=(cfg if cfg is not None else template.config).get('owner_user_id')
+                        if owner and event.get('user') == owner:
+                            text,model=thread_input(text)
                     if model:
-                        template=getattr(self.bindings,'template',self.bindings.resolve)(Target('slack',str(channel)))
+                        if template is None:
+                            template=getattr(self.bindings,'template',self.bindings.resolve)(Target('slack',str(channel)))
                         choice=await resolve_spawn_choice(self.store,template,target=target,model=model,catalog=self.core.catalog)
                         selected=self.core.bind(self.bindings.spawn_session(template,target,choice))
                 except (ThreadOptionError,ValueError) as exc:

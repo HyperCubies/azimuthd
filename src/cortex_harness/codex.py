@@ -61,6 +61,9 @@ class CodexHarness(Consumption):
         if self.server is not None:
             if (self.bound_session.config.get('base_instructions') == session.config.get('base_instructions')
                     and self.bound_session.config.get('developer_instructions') == session.config.get('developer_instructions')
+                    and self.bound_session.config.get('native_project_dir') == session.config.get('native_project_dir')
+                    and (self.bound_session.config.get('codex_raw_args') or ())
+                        == (session.config.get('codex_raw_args') or ())
                     and codex_route_provider(self.bound_session.config) == codex_route_provider(session.config)):
                 return
             await self.close()

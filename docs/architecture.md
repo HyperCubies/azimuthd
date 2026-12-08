@@ -48,3 +48,21 @@ the managed workers/scheduler; starting a local chat does not start them.
 
 See [portable subsystems](cortex/unified-subsystems.md) and the
 [release contract](RELEASE-SPEC.md).
+
+
+## Scenario setup and ownership
+
+The five presets in the [quickstart](quickstart.md#3-add-a-real-im-adapter)
+supply route policy and compile into one component plan. `init`, `doctor` and
+`up` use the same compiler. The supervisor starts existing services with
+their own lifecycles: Slack's source listener does not depend on the business
+host, and QQ's gateway may retain inputs while the adapters or workers are
+unavailable. A process heartbeat, a live platform socket, and a confirmed
+native message ID represent different facts. The optional renderer has a
+separate lifecycle; it is not a dependency of Core or a delivery gate.
+
+Azimuthd owns L3/L4: persistent multi-IM execution control, durable custody
+and [live layered sandbox](qq-public-sandbox.md), memory and authorization.
+It does not build a first-party L2 harness. API-only users can select
+OpenCode, Claude Code, Codex CLI or DSH. See the
+[adapter contract](writing-im-adapters.md) to implement another IM transport.

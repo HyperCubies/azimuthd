@@ -78,7 +78,8 @@ def service_url(override=None):
         active = json.loads((runtime / "active.json").read_text())
         return clean_url(active["url"]), False
     except FileNotFoundError:
-        return f"http://127.0.0.1:{int(cfg.get('renderer_port', 18186))}", False
+        port = local_config.render_port(cfg, env_port=os.environ.get('CORTEX_RENDER_PORT'))
+        return f"http://127.0.0.1:{port}", False
 
 
 def call(url, *, token=None, body=None, kind=None, limit=MIB, timeout=60):

@@ -198,14 +198,14 @@ def _report(cfg, ledger, task, record, source):
         'component_version': VERSION, 'impact': 'output_degraded'}
     emit_durable_service_incident(
         ledger, root_for(ledger, cfg) / 'pending-incidents', observation.split(':')[1] + '.json', data,
-        runtime_root=RUNTIME_ROOT, write_fn=write_json, flush_fn=lambda: flush_reports(cfg, ledger),
+        runtime_root=RUNTIME_ROOT, write_fn=write_json, config=cfg, flush_fn=lambda: flush_reports(cfg, ledger),
     )
 
 
 def flush_reports(cfg, ledger):
     from cortex_slack.ops.incident_config_guard import flush_pending_service_incidents
     flush_pending_service_incidents(
-        root_for(ledger, cfg) / 'pending-incidents',
+        root_for(ledger, cfg) / 'pending-incidents', config=cfg,
         on_error=lambda path, exc: ledger.audit(
             'images.incident_intake_failed', {'pending': str(path), 'error': type(exc).__name__}
         ),

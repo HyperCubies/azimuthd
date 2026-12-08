@@ -15,7 +15,6 @@ from fastapi import HTTPException,Request
 from fastapi.responses import JSONResponse
 from cortex.contracts import Part
 from cortex.rendering import normalize_qq_forward_meta
-from .capabilities import PATHS
 from .presentation import pack_forward_bundle
 
 
@@ -316,7 +315,7 @@ def install(app,host):
     async def legacy(operation:str,request:Request):
         await local(request);body=await request.json()
         runtime,domain,task=host.current_task(str(body.get('task_id') or ''),request.headers.get('X-QQ-Agent-Bound-Group'))
-        names={path.removeprefix('/internal/mcp/'):name for name,path in PATHS.items()}
+        names={path.removeprefix('/internal/mcp/'):name for name,path in runtime.capabilities.paths.items()}
         if operation in names:return await runtime.capabilities.operation(task,names[operation],body)
         if operation in {'final','scheduled-runs/finish'}:return await final(host,runtime,task,body)
         if operation in {'markdown-message','rich-message'}:

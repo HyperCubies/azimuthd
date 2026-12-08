@@ -133,3 +133,65 @@ def test_incremental_vacuum_page_budget_and_legacy_database(tmp_path, mode):
         assert db.execute('SELECT data FROM payloads').fetchall() == [('keep',)]
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_generated_slack_preflight_listener_and_host_use_same_config(tmp_path, capsys, monkeypatch):
+    """Works with installed modules and no checkout, real local socket custody."""
+    from cortex.cli import main
+    from cortex.configuration import read_config
+    from cortex_input.daemon import main as source_main
+    from cortex_slack import listener
+
+    data = tmp_path / 'state'
+    main(['init', '--platform', 'slack', '--data-dir', str(data), '--harness', 'mock',
+          '--team-id', 'T123', '--owner-user-id', 'U123', '--slack-bot-user-id', 'U234',
+          '--slack-channel-id', 'C123', '--json'])
+    result = json.loads(capsys.readouterr().out)
+    cfgfile = result['config_path']
+    assert any(step.startswith('azimuthctl up ') and '--host-config' not in step for step in result['next_steps'])
+    env = data / 'slack.env'
+    env.touch(mode=0o600)
+    env.write_text('SLACK_APP_TOKEN=fixture-app\nSLACK_BOT_TOKEN=fixture-bot\n')
+    monkeypatch.setattr('sys.argv', ['source', 'slack', '--config', cfgfile, '--preflight'])
+    source_main()
+    assert 'Slack listener preflight passed' in capsys.readouterr().out
+    root = read_config(Path(cfgfile))
+    assert not root.get('checkout')
+    assert 'legacy_config' not in root['providers']['slack']
+    host = NativeHost(root, root['providers']['slack']['config_file'])
+    source = Listener(root, host.cfg)
+    stop = asyncio.Event()
+    socket_stage = []
+    class Web:
+        def __init__(self, **_): pass
+        def auth_test(self): return {'team_id': 'T123', 'user_id': 'U234'}
+
+    class Socket:
+        def __init__(self, **_): self.socket_mode_request_listeners = []
+        def connect(self): socket_stage.append('connected')
+        def is_connected(self): return True
+        def close(self): socket_stage.append('closed')
+
+    monkeypatch.setattr('slack_sdk.WebClient', Web)
+    monkeypatch.setattr(listener, 'WebClient', Web)
+    monkeypatch.setattr(listener, 'SocketModeClient', Socket)
+    monkeypatch.setattr(listener, 'notify_ready', stop.set)
+    try:
+        assert source.input_socket == host.path.parent / 'source-input.sock'
+        await host.start()
+        assert source.input_socket.is_socket()
+        await source.run(stop)
+        assert socket_stage == ['connected', 'closed']
+    finally:
+        await host.close()
+
+
+def test_stale_slack_listener_heartbeat_is_not_connected(tmp_path, monkeypatch):
+    from cortex_slack import listener
+    path = tmp_path / 'slack-listener-health.json'
+    connection = listener.ListenerConnection({'state_dir': str(tmp_path)})
+    monkeypatch.setattr(listener.time, 'time', lambda: 1000)
+    for age, expected in ((0, True), (listener.HEALTH_MAX_AGE_SECONDS + 1, False), (-1, False)):
+        path.write_text(json.dumps({'running': True, 'socket_connected': True, 'heartbeat': 1000 - age}))
+        assert connection.is_connected() is expected

@@ -49,6 +49,12 @@ MAX_DISTILL_INPUT_BYTES = 60_000
 # One corrective generation using the existing adaptive per-call deadline.
 # Configurable via context_rebuild.distill_output_retries; see the mechanism doc.
 DISTILL_OUTPUT_RETRIES = 1
+# Codex kept emitting at ~82 characters/s in the incident. Reserve one
+# additional generation at that rate up to the input length; the regular
+# budget still covers startup/first output. After streaming begins, only
+# nonempty assistant text for this turn renews the idle timer.
+DISTILL_STREAM_CHARS_PER_SECOND = 82
+DISTILL_STREAM_IDLE_SECONDS = 45.0
 
 DISTILL_SCHEMA = {
     'type': 'object',
@@ -153,7 +159,22 @@ def resolve_dsh_distill_route(session, state_path=None) -> tuple[str, str]:
     return model, DEFAULT_DSH_PROVIDER
 
 
-def resolve_distill_plan(session, *, state_path=None) -> dict:
+def load_distill_roles(db_path, *, config_path=None):
+    """Read roles for this Core DB; never inherit another instance's policy."""
+    from cortex.configuration import read_config, route_table
+
+    path = paths.resolve_cortex_config_path(config_path)
+    if not path.is_file() and config_path is None:
+        return None
+    root = read_config(path)
+    if Path(root['db_path']).resolve() != Path(db_path).resolve():
+        if config_path is not None:
+            raise ValueError('distill config does not belong to this Core DB')
+        return None
+    return route_table(root).data['model_roles']
+
+
+def resolve_distill_plan(session, *, state_path=None, model_roles=None) -> dict:
     """Build ecosystem-aligned primary/fallback provider order and lightweight model map."""
     cfg = session.config or {}
     primary = session.harness if session.harness in ('codex', 'agy', 'dsh') else (
@@ -177,9 +198,10 @@ def resolve_distill_plan(session, *, state_path=None) -> dict:
         'dsh': cfg.get('dsh_executable') or DEFAULT_EXECUTABLES['dsh'],
     }
     order = distill_provider_order(primary)
-    if (cfg.get('model_roles') or {}).get('distill'):
+    roles = (cfg.get('model_roles') or {}) if model_roles is None else model_roles
+    if roles.get('distill'):
         from cortex.model_roles import role_spec
-        configured = role_spec(cfg, 'distill')
+        configured = role_spec({'model_roles': roles}, 'distill')
         chain = [configured, *configured.get('fallbacks', [])]
         picked = {}
         for spec in chain:
@@ -275,10 +297,11 @@ async def run_distill_inference(
     *,
     timeout: float = 120.0,
     state_path=None,
+    model_roles=None,
     runner=run_structured_with_failover,
 ) -> tuple[dict, str, str]:
     """Execute read-only structured distillation in an isolated temp home with cross-provider failover."""
-    plan = resolve_distill_plan(session, state_path=state_path)
+    plan = resolve_distill_plan(session, state_path=state_path, model_roles=model_roles)
     cfg = session.config or {}
     effective_state = state_path_for(cfg, explicit=state_path)
 
@@ -318,6 +341,8 @@ async def run_distill_inference(
                 effort='low',
                 attempt_timeout=attempt_timeout,
                 rpc_timeout_cap=45.0,
+                first_output_timeout=timeout,
+                stream_idle_timeout=DISTILL_STREAM_IDLE_SECONDS,
                 unexpected_tool_error='unexpected_distill_tool_call',
             )
 
@@ -337,6 +362,10 @@ async def run_distill_inference(
             state_path=effective_state,
             timeout=timeout,
             timeout_scope='provider',
+            provider_timeouts={name: timeout + len(prompt) / DISTILL_STREAM_CHARS_PER_SECOND
+                               for name in ('codex', 'agy')},
+            agy_prompt_schema=True,
+            agy_stream_idle_timeout=DISTILL_STREAM_IDLE_SECONDS,
             cwd=str(work),
             env=env,
         )
@@ -375,7 +404,8 @@ def build_distill_prompt(previous_snapshot: dict | None, delta_turns_text: str, 
 
 
 async def distill_validated_snapshot(prompt, session, *, max_bytes, output_retries=DISTILL_OUTPUT_RETRIES,
-                                      timeout=120.0, state_path=None, runner=run_structured_with_failover):
+                                      timeout=120.0, state_path=None, model_roles=None,
+                                      runner=run_structured_with_failover):
     """Prefer a compact output, retaining the smallest complete valid candidate.
 
     Each attempt retains the shared inference runner's existing adaptive timeout.
@@ -393,7 +423,8 @@ async def distill_validated_snapshot(prompt, session, *, max_bytes, output_retri
     for attempt in range(output_retries + 1):
         try:
             sections, provider, model = await run_distill_inference(
-                prompt + feedback, session, timeout=timeout, state_path=state_path, runner=runner,
+                prompt + feedback, session, timeout=timeout, state_path=state_path,
+                model_roles=model_roles, runner=runner,
             )
         except Exception:
             if best is not None:
@@ -472,6 +503,7 @@ async def maybe_distill_session(
     card_fetcher=None,
     runner=run_structured_with_failover,
     state_path=None,
+    config_path=None,
 ) -> dict:
     """Incrementally update ``session.config['context_snapshot']`` when archive threshold is met."""
     from cortex.store import Store
@@ -599,6 +631,7 @@ async def maybe_distill_session(
                 text = f'[Condensed archive; {kept}/{len(archive_turns)} recent archived turns]\n' + '\n\n'.join(blocks)
                 provider, model_used, batch_count, output_retries = 'local', 'deterministic', 0, 0
             else:
+                model_roles = load_distill_roles(db_path, config_path=config_path)
                 batch_snapshot = prev_snap; batch_count = 0; output_retries = 0
                 for first, last, fragment in distill_batches(archive_turns[covered:], delta_chunks,
                         int(settings.get('distill_input_bytes', MAX_DISTILL_INPUT_BYTES))):
@@ -607,7 +640,7 @@ async def maybe_distill_session(
                     text, provider, model_used, retries_used = await distill_validated_snapshot(
                         prompt, session, max_bytes=max_snap_bytes,
                         output_retries=int(settings.get('distill_output_retries', DISTILL_OUTPUT_RETRIES)),
-                        state_path=state_path, runner=runner,
+                        state_path=state_path, model_roles=model_roles, runner=runner,
                     )
                     output_retries += retries_used
                     batch_snapshot = {'text': text, 'covered_turns': last}
@@ -751,7 +784,7 @@ def should_spawn_distill(store, session, *, include_current_completing: bool = F
     return (archive_est - covered) >= min_new
 
 
-def spawn_detached_distill(db_path: str | Path, session_id: str, *, task_close=None) -> bool:
+def spawn_detached_distill(db_path: str | Path, session_id: str, *, task_close=None, config_path=None) -> bool:
     """Spawn background distillation without waiting for its model inference."""
     src_root = str(Path(__file__).resolve().parents[2])
     env = {
@@ -763,6 +796,9 @@ def spawn_detached_distill(db_path: str | Path, session_id: str, *, task_close=N
     env['PYTHONPATH'] = f'{src_root}:{existing_py}' if existing_py else src_root
     python_exe = sys.executable or paths.resolve_python_executable()
     argv = [python_exe, '-m', 'cortex.runtime.cli_entry', 'cortex.context_rebuild.distill', '--db', str(db_path), '--session', session_id]
+    if config_path:
+        env['CORTEX_CONFIG'] = str(config_path)
+        argv += ['--config', str(config_path)]
     if task_close:
         argv += ['--task-close', *map(str, task_close)]
     try:
@@ -786,6 +822,9 @@ def schedule_post_turn_distill(store, session, *, include_current_completing: bo
     if not db_path or str(db_path) == ':memory:':
         return False
     session = store.session(session.session_id)
+    table = getattr(store, 'event_route_table', None)
+    config_path = (getattr(table, 'root', None) or {}).get('_config_path')
+    options = {'config_path': config_path} if config_path else {}
     from .control import managed
     pending = session.config.get('context_rebuild_request') or {}
     if pending.get('mode') == 'epoch':
@@ -793,13 +832,13 @@ def schedule_post_turn_distill(store, session, *, include_current_completing: bo
     if include_current_completing and pending.get('mode') == 'task_close' and managed(session):
         boundary = (pending.get('keep_recent_turns', 1), time.time(),
                     session.config.get('context_epoch_at') or 0)
-        return spawn_detached_distill(db_path, session.session_id, task_close=boundary)
+        return spawn_detached_distill(db_path, session.session_id, task_close=boundary, **options)
     if not should_spawn_distill(store, session, include_current_completing=include_current_completing):
         return False
-    return spawn_detached_distill(db_path, session.session_id)
+    return spawn_detached_distill(db_path, session.session_id, **options)
 
 
-async def run_distill_cli(db_path, session_id, *, force=False, task_close=None):
+async def run_distill_cli(db_path, session_id, *, force=False, task_close=None, config_path=None):
     """Let CLI SIGTERM unwind inference, native children, and temporary homes."""
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
@@ -814,7 +853,8 @@ async def run_distill_cli(db_path, session_id, *, force=False, task_close=None):
 
     loop.add_signal_handler(signal.SIGTERM, terminate)
     try:
-        return await maybe_distill_session(db_path, session_id, force=force, **({'task_close': task_close} if task_close else {}))
+        return await maybe_distill_session(
+            db_path, session_id, force=force, task_close=task_close, config_path=config_path)
     except asyncio.CancelledError:
         # asyncio.Runner's SIGINT handling still converts its own cancellation.
         if terminated:
@@ -828,12 +868,14 @@ async def run_distill_cli(db_path, session_id, *, force=False, task_close=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Update rolling context snapshot for a Cortex session.')
     parser.add_argument('--db', type=Path, required=True)
+    parser.add_argument('--config', type=Path, help='Cortex deployment configuration for this DB')
     parser.add_argument('--session', required=True)
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--task-close', nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     close = (int(args.task_close[0]), float(args.task_close[1]), float(args.task_close[2])) if args.task_close else None
-    result = asyncio.run(run_distill_cli(args.db, args.session, force=args.force, task_close=close))
+    result = asyncio.run(run_distill_cli(
+        args.db, args.session, force=args.force, task_close=close, config_path=args.config))
     if os.environ.get('CORTEX_DISTILL_VERBOSE') == '1':
         print(json.dumps(result, ensure_ascii=False))
 

@@ -86,7 +86,7 @@ def managed_config(config):
     from contextlib import ExitStack
     with ExitStack() as stack:
         try:
-            url, _ = stack.enter_context(renderer(root, port=int(config.get("renderer_port", 0))))
+            url, _ = stack.enter_context(renderer(root, port=runtime.renderer_port(config, default=0)))
         except (RuntimeError, OSError, ValueError) as exc:
             log.warning("Rich rendering unavailable: %s", exc)
             yield config
@@ -147,8 +147,7 @@ def run(args):
         state, detail = diagnostics(cfg, root=root) if args.port is None else (
             "pass" if info["healthy"] else "warn", f"health at {info['service_url']}: {info['healthy']}")
         return f"{state}: {detail}\nRuntime: {root}"
-    with startup_signals(), renderer(root, port=args.port if args.port is not None else
-                                     int(cfg.get("renderer_port", runtime.DEFAULT_PORT))) as (url, process):
+    with startup_signals(), renderer(root, port=runtime.renderer_port(cfg, args.port)) as (url, process):
         print(url, flush=True)
         rc = process.wait()
         if rc:

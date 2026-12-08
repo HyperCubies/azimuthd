@@ -7,6 +7,8 @@ import sqlite3
 import time
 from cortex.contracts import CortexError, Part
 from cortex.indicators import Indicators
+from cortex.egress import Egress
+from cortex_harness.errors import TIMEOUT_CODES
 from cortex_qq.protocol.identities import signed_message_id
 from .progress_box import CoordinatorProgressReporter, strip_commentary_noise, turn_has_user_input
 
@@ -58,14 +60,25 @@ class QQActivity(Indicators):
                 if cleaned:
                     self.commentary[(event['session_id'],event['turn_id'])]={**event,'text':cleaned}
 
+    def _timeout(self, row, state):
+        if state not in {'failed', 'unknown'} or not row.get('turn_id') or not row.get('error'):
+            return False
+        return json.loads(row['error']).get('code') in TIMEOUT_CODES
+
     async def project(self,session,row,state,saved,checkpoint):
+        config=self.groups.get(session.target.channel,{})
+        process=config.get('agent_process_status_reactions',True)
+        anchor=self.anchor(session,row)
+        timed_out = process and anchor and self._timeout(row, state)
+        if timed_out:
+            # One durable hint per actual timed-out turn; no native reaction
+            # capability is needed and no direct, non-idempotent send.
+            Egress(self.store).send(session.session_id, 'qq-turn-timeout:' + row['turn_id'],
+                                   session.target, (Part('text', text='这次处理超时了。需要的话，可以再发一次。'),))
         # Keep the small marker until the business input is terminal so
         # restart/recovery does not resurrect this unavailable native anchor.
         if saved.get('unavailable'):return
-        config=self.groups.get(session.target.channel,{})
-        process=config.get('agent_process_status_reactions',True)
         if not process and config.get('working_reaction_emoji_id') is None and config.get('completion_reaction_emoji_id') is None:return
-        anchor=self.anchor(session,row)
         if not anchor:return
         turn=self.hub.turns.get((session.session_id,row['turn_id']),{})
         active=set(saved.get('active',[]))
@@ -74,6 +87,11 @@ class QQActivity(Indicators):
         # snapshots; completed tools also prove execution after a missed start.
         executing=373 in active or bool(turn.get('tools'))
         desired=373 if state in {'queued','running'} and executing else 128064 if state in {'queued','running'} else 357 if state=='interrupted' else None
+        background = any(tool.get('call_id') == 'native-background-wait'
+                         and tool.get('phase') not in {'completed', 'failed', 'interrupted'}
+                         for tool in turn.get('tools', ()))
+        if timed_out or background and state in {'queued','running'}:
+            desired = 9203  # ⏳, native background work or a terminal deadline
         if state=='completed':desired=config.get('completion_reaction_emoji_id')
         if not process:
             desired=config.get('working_reaction_emoji_id') if state in {'queued','running'} else config.get('completion_reaction_emoji_id') if state=='completed' else None
@@ -97,6 +115,7 @@ class QQActivity(Indicators):
         if (not process and config.get('working_reaction_emoji_id') is None and config.get('completion_reaction_emoji_id') is None
                 or not self.anchor(session,row) or saved.get('unavailable')):return True
         desired=config.get('completion_reaction_emoji_id') if state=='completed' else 357 if state=='interrupted' and process else None
+        if process and self._timeout(row, state):desired=9203
         return saved.get('converged') is True and saved.get('active')==([desired] if desired else [])
     async def present_current(self):
         current=set(self.hub.turns)

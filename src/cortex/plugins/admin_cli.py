@@ -12,6 +12,16 @@ from time import perf_counter
 from .client import Parser, get_result, run
 from .host_registry import commands, links, provider, read_policy, scan
 
+
+def host_links(plugins, task_entry, **options):
+    if any('azimuth-task' in command['aliases'] for _, command in commands(plugins)):
+        raise ValueError('Reserved task client name: azimuth-task')
+    generated = links(plugins, task_entry, **options)
+    # Same lease-scoped client as the existing public launcher, not a new grant.
+    generated['public']['azimuth-task'] = generated['public']['cortex-task']
+    return generated
+
+
 def write_json(path, obj, *, mode):
     with NamedTemporaryFile('w', dir=path.parent, delete=False, encoding='utf-8') as f:
         stage = Path(f.name)
@@ -52,8 +62,8 @@ def sync(args, plugins):
     only = args.workspace_filter.resolve() if args.workspace_filter else None
     routes = {path: identities for path, identities in all_routes.items()
               if not args.no_workspaces and (only is None or path == only)}
-    generated = links(plugins, args.task_entry, policy=policy, admin_entry=args.admin_entry,
-                      controllers={identity for entries in all_routes.values() for identity in entries})
+    generated = host_links(plugins, args.task_entry, policy=policy, admin_entry=args.admin_entry,
+                           controllers={identity for entries in all_routes.values() for identity in entries})
     workspaces = {path: cards(plugins, identities, policy) for path, identities in routes.items()}
     if getattr(args, 'workspace_cards_only', False):
         selected = {path: files for path, files in workspaces.items() if 'context-controls.md' in files}
@@ -119,8 +129,8 @@ def verify(args, plugins):
     from .workspace_index import workspace_routes
 
     routes = workspace_routes(args.routes)
-    generated = links(plugins, args.task_entry, policy=read_policy(args.policy), admin_entry=args.admin_entry,
-                      controllers={identity for entries in routes.values() for identity in entries})
+    generated = host_links(plugins, args.task_entry, policy=read_policy(args.policy), admin_entry=args.admin_entry,
+                           controllers={identity for entries in routes.values() for identity in entries})
     checks = []
     primary = {cmd["bin"] for _, cmd in commands(plugins)} | {"cortex-task", "cortex-plugin"}
     for scope, items in generated.items():

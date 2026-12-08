@@ -659,6 +659,10 @@ def for_turn(
         cfg = getattr(session, 'config', {}) or {}
         if cfg.get('public') or cfg.get('ephemeral') or box is None:
             return ''
+        if session.target.platform == 'slack':
+            from cortex.slack_identity import collaborator_input
+            if any(collaborator_input(session, item) for item in box.items):
+                return ''
         user_texts = _extract_user_texts(box)
         if not user_texts:
             return ''

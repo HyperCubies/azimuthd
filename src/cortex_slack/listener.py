@@ -5,6 +5,7 @@ import json
 import logging
 from pathlib import Path
 import signal
+import time
 
 from slack_sdk import WebClient
 from slack_sdk.socket_mode.response import SocketModeResponse
@@ -13,10 +14,12 @@ from cortex.health import write_snapshot
 from cortex_input.queue import PendingInputs
 from cortex_input.service import notify_ready
 from cortex_input.wire import request
+from .settings import config_path
 from .socket import SocketModeClient, event_receiver
 
 log = logging.getLogger(__name__)
 HEALTH_INTERVAL_SECONDS = 5  # Existing Cortex heartbeat cadence.
+HEALTH_MAX_AGE_SECONDS = 3 * HEALTH_INTERVAL_SECONDS
 RETRY_INITIAL_SECONDS = 1
 RETRY_MAX_SECONDS = 30  # Existing intake/reconnect retry policy, not a queue cap.
 
@@ -32,8 +35,10 @@ class ListenerConnection:
             return False
         try:
             state = json.loads((Path(self.root['state_dir']) / 'slack-listener-health.json').read_text())
-            return bool(state.get('running') and state.get('socket_connected'))
-        except (OSError, ValueError):
+            return (isinstance(state, dict) and state.get('running') is True
+                    and state.get('socket_connected') is True
+                    and 0 <= time.time() - state['heartbeat'] <= HEALTH_MAX_AGE_SECONDS)
+        except (OSError, ValueError, KeyError, TypeError):
             return False
 
     def close(self):
@@ -51,7 +56,7 @@ class Listener:
         self.capture_error = None
         self.admitted_count = 0
         self.workers = {}
-        self.input_socket = Path(root['providers']['slack']['legacy_config']).parent / 'source-input.sock'
+        self.input_socket = config_path(root.get('providers', {}).get('slack', {})).parent / 'source-input.sock'
 
     async def capture(self, payload):
         # Core will still apply identity, membership and route policy. This is
@@ -153,9 +158,9 @@ class Listener:
                 return asyncio.run_coroutine_threadsafe(owner.forward_interaction(client, req), loop)
         self.socket.socket_mode_request_listeners.append(event_receiver(loop, self.capture, Interactions()))
         relay = asyncio.create_task(self.relay(stop), name='slack-source-relay')
-        await asyncio.to_thread(self.socket.connect)
         ready = False
         try:
+            await asyncio.to_thread(self.socket.connect)
             while not stop.is_set():
                 if relay.done():
                     relay.result()
@@ -185,7 +190,7 @@ class Listener:
 
 
 async def run(root):
-    cfg = json.loads(Path(root['providers']['slack']['legacy_config']).read_text())
+    cfg = json.loads(config_path(root.get('providers', {}).get('slack', {})).read_text())
     lock = (Path(root['state_dir']) / 'slack-listener.lock').open('a+')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     stop = asyncio.Event()

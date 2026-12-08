@@ -34,7 +34,7 @@ class BusinessMigration:
         core.db.executescript(files('cortex_qq').joinpath('business_schema.sql').read_text())
         ensure_schedule_model_choice_column(core.db)
 
-    async def source_on_host(self, path, group_id, *, pr_workflow=False):
+    async def source_on_host(self, path, group_id, *, migrate_extension=None):
         # Wait only for SQLite writer contention, inside the existing Store
         # budget. The source read and destination transaction are replayable.
         # A new route has no legacy state to migrate. The shared destination
@@ -43,7 +43,7 @@ class BusinessMigration:
         path = Path(path)
         if not path.exists() and not path.is_symlink():
             return {'source': str(path.resolve()), 'group_id': str(group_id), 'tables': {}}
-        return await retry_sqlite_write(self.core, self.source, path, group_id, pr_workflow=pr_workflow)
+        return await retry_sqlite_write(self.core, self.source, path, group_id, migrate_extension=migrate_extension)
 
     def insert(self,source,table,row,result):
         target='qq_'+table
@@ -59,7 +59,7 @@ class BusinessMigration:
         if inserted:result[table]['column_bytes']+=row_bytes({'origin_source':source,**row})
         self.core.db.execute("INSERT OR IGNORE INTO imports VALUES(?,?,?,?)",(source,'qq-business:'+table,key,dumps({'origin_source':source,**original_key})))
 
-    def source(self,path,group_id,*,pr_workflow=False):
+    def source(self,path,group_id,*,migrate_extension=None):
         path=Path(path).resolve(strict=True)
         if path==Path(self.core.path).resolve():raise ValueError('business history source must differ from destination')
         source=str(path);result={}
@@ -67,7 +67,7 @@ class BusinessMigration:
             db.row_factory=sqlite3.Row;db.execute('BEGIN')
             tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             plans=[dict(r) for r in db.execute('SELECT * FROM scheduled_tasks')] if 'scheduled_tasks' in tables else []
-            if not plans and not (pr_workflow and 'pr_jobs' in tables):
+            if not plans and not migrate_extension:
                 return {'source':source,'group_id':str(group_id),'tables':result}
             with self.core.tx():
                 for plan in plans:
@@ -88,29 +88,12 @@ class BusinessMigration:
                         row=db.execute('SELECT * FROM scheduled_taskbooks WHERE plan_id=? AND version=?',(plan['plan_id'],version)).fetchone()
                         if row is None:raise ValueError('referenced schedule version missing: '+plan['plan_id']+'/'+str(version))
                         self.insert(source,'scheduled_taskbooks',dict(row),result)
-                if pr_workflow and 'pr_jobs' in tables:
-                    pending={r['job_key'] for r in db.execute("SELECT job_key FROM pr_effects WHERE status IN ('sending','unknown')")}
-                    jobs={r['job_key']:dict(r) for r in db.execute("SELECT * FROM pr_jobs WHERE state NOT IN ('merged','superseded')")}
-                    for key in pending:
-                        row=db.execute('SELECT * FROM pr_jobs WHERE job_key=?',(key,)).fetchone()
-                        if row:jobs[key]=dict(row)
-                    for key,job in jobs.items():
-                        self.insert(source,'pr_jobs',job,result)
-                        # Confirmed effects can still be consumed by resume,
-                        # release and notices. Preserve this dependency closure.
-                        for table in ('pr_effects','pr_notices','pr_decisions'):
-                            if table in tables:
-                                for row in db.execute('SELECT * FROM '+table+' WHERE job_key=?',(key,)):
-                                    self.insert(source,table,dict(row),result)
-                        data=json.loads(job['data_json'] or '{}')
-                        for task in [data.get('ordinary_task_id'),*(entry.get('task_id') for entry in data.get('resume_history',[]))]:
-                            if task:self.core.db.execute("INSERT OR IGNORE INTO imports VALUES(?,'qq-business-task',?,?)",(source,task,task))
-                    # Historical worker liveness is not a current heartbeat; do
-                    # not migrate it as evidence that an execution is alive.
+                if migrate_extension:
+                    migrate_extension(self, db, source, tables, result)
             db.rollback()
         return {'source':source,'group_id':str(group_id),'tables':result}
 
-    def routes(self,routes):
+    def routes(self, routes, *, migrate_extension=None):
         results=[];sources={}
         for gid,route in routes['qq']['groups'].items():
             if not route.get('enabled',True):continue
@@ -126,7 +109,11 @@ class BusinessMigration:
             workflow=config.get('pr_workflow') or {}
             entry['pr_workflow']|=bool(workflow) and str(workflow.get('group_id',gid))==str(gid)
         for source,entry in sources.items():
-            result=self.source(source,entry['groups'][0],pr_workflow=entry['pr_workflow'])
+            if entry['pr_workflow'] and not migrate_extension:
+                from cortex.extensions import ExtensionError
+                raise ExtensionError('qq.source: PR workflow migration requires the bound source extension')
+            result = self.source(source, entry['groups'][0],
+                                 migrate_extension=migrate_extension if entry['pr_workflow'] else None)
             result['route_group_ids']=entry['groups']
             if result['tables']:results.append(result)
         return results

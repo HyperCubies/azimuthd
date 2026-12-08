@@ -1,8 +1,21 @@
 {
   "name": "dsh-plugin-azimuthd",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Connect a DeepSeek Harness profile to the Azimuthd agent control plane",
-  "keywords": ["dsh-plugin", "deepseek-harness", "cordis", "azimuthd", "agent-control-plane", "coding-agent", "slack", "onebot", "qq", "codex", "sqlite", "self-hosted"],
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "azimuthd",
+    "agent-control-plane",
+    "coding-agent",
+    "slack",
+    "onebot",
+    "qq",
+    "codex",
+    "sqlite",
+    "self-hosted"
+  ],
   "homepage": "https://github.com/iceglint/azimuthd#readme",
   "repository": {
     "type": "git",
@@ -30,11 +43,17 @@
   },
   "icon": "./icon.svg",
   "files": [
-    "lib",
+    "LICENSE",
+    "README.md",
+    "README.zh.md",
     "cordis.patch.yml",
     "icon.svg",
-    "README*.md",
-    "LICENSE"
+    "lib/control.js",
+    "lib/index.js",
+    "lib/runtime.js",
+    "lib/setup.js",
+    "lib/types/index.d.ts",
+    "lib/update.js"
   ],
   "publishConfig": {
     "access": "public"

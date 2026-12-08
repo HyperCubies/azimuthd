@@ -3,16 +3,14 @@
   "host": "127.0.0.1",
   "port": 18184,
   "hold_timeout": 30,
-  "state_dir": "/srv/cortex",
-  "checkout": "/opt/cortex/checkout",
-  "db_path": "/srv/cortex/core.sqlite3",
-  "routes_file": "/srv/cortex/routes.json",
-  "router_config": "/srv/cortex/router.json",
-  "router_pid_file": "/srv/cortex/router-pid.json",
-  "message_http_socket": "/srv/cortex/message-http.sock",
-  "control_socket": "/srv/cortex/control.sock",
-  "control_backend_socket": "/srv/cortex/control-backend.sock",
-  "python": "/opt/cortex/bin/python",
+  "state_dir": "./cortex-data",
+  "db_path": "./cortex-data/core.sqlite3",
+  "routes_file": "./cortex-data/routes.json",
+  "router_config": "./cortex-data/router.json",
+  "router_pid_file": "./cortex-data/router-pid.json",
+  "message_http_socket": "./cortex-data/message-http.sock",
+  "control_socket": "./cortex-data/control.sock",
+  "control_backend_socket": "./cortex-data/control-backend.sock",
   "preferred_harness": "dsh",
   "team_id": "REPLACE_WITH_SLACK_TEAM_ID",
   "owner_user_id": "REPLACE_WITH_OWNER_USER_ID",
@@ -20,8 +18,8 @@
     "REPLACE_WITH_OWNER_USER_ID",
     "REPLACE_WITH_COLLABORATOR_USER_ID"
   ],
-  "profile_preferences_file": "/srv/cortex/profile-preferences.json",
-  "shared_docs_dir": "/srv/cortex/shared-docs",
+  "profile_preferences_file": "./cortex-data/profile-preferences.json",
+  "shared_docs_dir": "./cortex-data/shared-docs",
   "infrastructure_guide": "",
   "incident_database": "",
   "components": {
@@ -37,10 +35,10 @@
     "slack": {
       "factory": "cortex_slack.provider:create_provider",
       "binding_factory": "cortex_slack.bindings:create_bindings",
-      "credential_file": "/var/lib/cortex/.config/cortex/slack.env",
-      "legacy_config": "/srv/cortex/slack-adapter/config.json",
+      "credential_file": "./cortex-data/slack.env",
+      "legacy_config": "./cortex-data/slack-adapter/config.json",
       "legacy_db_paths": [
-        "/srv/cortex/slack-adapter/state.sqlite3"
+        "./cortex-data/slack-adapter/state.sqlite3"
       ],
       "team_id": "REPLACE_WITH_SLACK_TEAM_ID"
     }

@@ -10,7 +10,7 @@
 dsh plugin --profile tui add dsh-plugin-azimuthd
 ```
 
-若 npm 不可用，可从 [GitHub Releases](https://github.com/iceglint/azimuthd/releases) 下载插件 tarball，将绝对路径传给 `dsh plugin --profile tui add`。
+若 npm 不可用，可从 v0.4.0 起的稳定版 [GitHub Releases](https://github.com/iceglint/azimuthd/releases) 下载插件 tarball，将绝对路径传给 `dsh plugin --profile tui add`。
 
 打开同一 profile，说「帮我安装 Azimuthd，把当前工作区接到 DSH」。如果该 profile 已启用 DSH 插件管理工具，也可以先让它按包名安装插件。
 

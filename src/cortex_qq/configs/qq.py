@@ -188,25 +188,6 @@ class GroupBinding(FrozenConfigModel):
     )
     execution_resources: ExecutionResourcesConfig | None = None
 
-    @model_validator(mode="before")
-    @classmethod
-    def normalize_site_keys(cls, value):
-        try:
-            from cortex.site_defaults import LEGACY_QQ_BINDING_KEYS
-        except ModuleNotFoundError as exc:
-            if exc.name != "cortex.site_defaults":
-                raise
-            return value
-        if not isinstance(value, dict):
-            return value
-        result = dict(value)
-        for old, new in LEGACY_QQ_BINDING_KEYS.items():
-            if old in result:
-                if new in result:
-                    raise ValueError(f"configure only {new}")
-                result[new] = result.pop(old)
-        return result
-
     @field_validator("qq_text_forward_threshold", mode="before")
     @classmethod
     def require_valid_text_forward_threshold(cls, value: Any) -> int | None:

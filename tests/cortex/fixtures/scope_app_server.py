@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+import time
 import uuid
 
 history = []
@@ -25,8 +26,19 @@ for line in sys.stdin:
         result = {'turn': {'id': turn}}
     print(json.dumps({'id': request['id'], 'result': result}), flush=True)
     if turn:
+        answer = 'SCOPE_OK ' + native
+        if 'STAGE1_STRUCTURED' in line:
+            time.sleep(1.2)
+            tool = {'type': 'commandExecution', 'id': 'local-check', 'command': 'printf fixture',
+                    'status': 'inProgress'}
+            print(json.dumps({'method': 'item/started', 'params': {'threadId': native, 'turnId': turn,
+                  'item': tool}}), flush=True)
+            # Allow the local activity consumer to present the observed tool
+            # milestone before emitting the terminal result.
+            time.sleep(2)
+            answer = 'STRUCTURED_OK\n\n- list-one\n- list-two\n\n```python\nprint("code-ok")\n```'
         items = [{'type': 'userMessage', 'id': 'input-' + turn, 'clientId': params['clientUserMessageId']},
-                 {'type': 'agentMessage', 'id': 'answer-' + turn, 'phase': 'final_answer', 'text': 'SCOPE_OK ' + native}]
+                 {'type': 'agentMessage', 'id': 'answer-' + turn, 'phase': 'final_answer', 'text': answer}]
         history.append({'id': turn, 'status': 'completed', 'items': items})
         print(json.dumps({'method': 'turn/completed', 'params': {'threadId': native, 'turnId': turn,
             'turn': {'id': turn, 'status': 'completed', 'items': items}}}), flush=True)

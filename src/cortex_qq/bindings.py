@@ -323,6 +323,11 @@ def _build_persistent_qq_base(
             raw_binding.get('commentary_projection', True),
         )
     )
+    for key in ('managed_capabilities', 'audience_context'):
+        if key in route:
+            cfg[key] = route[key]
+        else:
+            cfg.pop(key, None)
     is_semi_public = str(route.get('access') or raw_binding.get('access') or '') == 'semi_public' or bool(cfg.get('semi_public'))
     cfg['developer_instructions'] = native_text(
         cfg['developer_instructions'],
@@ -460,6 +465,9 @@ def _enrich_qq_session_config(
             'PATH': str(resource.analysis_environment / 'bin') + ':' + os.environ.get('PATH', ''),
             'VIRTUAL_ENV': str(resource.analysis_environment),
         }
+    cfg.pop('native_project_dir', None)
+    if not (binding.is_public or binding.is_semi_public) and route.get('project_dir'):
+        cfg['native_project_dir'] = route['project_dir']
     from cortex_qq.native_roots import native_writable_roots
     if binding.is_public:
         from .policy import public_policy
@@ -472,23 +480,36 @@ def _enrich_qq_session_config(
         if base_instructions is not None:
             cfg['base_instructions'] = base_instructions
     if binding.sandbox_mode == 'workspace-write':
-        cfg['additional_directories'] = [str(p) for p in native_writable_roots(binding)[1:]]
-    if binding.is_public:
-        from .native_policy import public_codex
-        cfg.update(public_codex(config, binding, root, codex_home=cfg.get('codex_home')))
+        dirs = [str(p) for p in native_writable_roots(binding)[1:]]
+        if cfg.get('native_project_dir'):
+            dirs.append(cfg['native_project_dir'])
+        cfg['additional_directories'] = list(dict.fromkeys(dirs))
     # Per-group native DSH home keeps one group's session store and image
     # attachments out of every other group's reach; the public policy that
     # seals controller state then also seals this store.
     state_dir = root.get('state_dir') if isinstance(root, dict) else None
     if state_dir:
-        cfg.setdefault('dsh_home', str(Path(state_dir) / 'dsh-home' / gid))
+        dsh_home = str(Path(state_dir) / 'dsh-home' / gid)
+        if binding.is_public:
+            from cortex_harness.cold_home import require_private_native_paths
+            require_private_native_paths(dsh_home, 'sessions')
+            cfg['dsh_home'] = dsh_home
+        else:
+            cfg.setdefault('dsh_home', dsh_home)
     if binding.is_public:
-        from .native_policy import dsh_public_fence
-        cfg['dsh_public_fence'] = dsh_public_fence(
-            config, binding, root, codex_home=cfg.get('codex_home'))
+        from .native_policy import public_codex, public_layout
+        layout = public_layout(config, binding, route)
+        cfg.update(public_codex(config, binding, root, codex_home=cfg.get('codex_home'), route=route, layout=layout))
+        cfg['dsh_public_fence'] = layout.wire()
+        cfg['public_web_search'] = route.get('public_web_search', True)
+        cfg['qq_shared_views'] = dict(route.get('_shared_views', {}))
     if config.agy:
         from .native_policy import agy_capabilities
         cfg.update(agy_capabilities(config, binding))
+        if binding.is_public:
+            cfg['agy_readable_directories'] = [
+                *cfg.get('agy_readable_directories', ()), *cfg['qq_shared_views'].values()]
+            cfg['agy_readonly_overlays'] = [rule.path for rule in layout.rules if rule.mode == 'overlay']
         cfg.update(
             agy_executable=str(config.agy.executable),
             agy_project_id=config.agy.project_id,
@@ -518,6 +539,9 @@ def _enrich_qq_session_config(
                 'CORTEX_TASK_HTTP_PROXY': 'managed' if backend == 'codex' else 'direct',
             }
         cfg['environment'] = cfg.get('harnesses', {}).get(base.harness, {}).get('environment', cfg.get('environment', {}))
+    # Only this host context provider receives its configuration.
+    cfg['extensions'] = {name: value for name, value in root.get('extensions', {}).items()
+                         if name in {'qq.context', 'task.published-service'}}
     for field in ('group_behavior', 'workspace_tuning'):
         spec = getattr(config, field)
         cfg.pop(field, None)

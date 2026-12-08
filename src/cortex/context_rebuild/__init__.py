@@ -272,6 +272,12 @@ def _scheduled_taskbook_signature(card: dict, text: str) -> str | None:
 
 def _card_identity(card: dict) -> str:
     identity = card.get('actor') or card.get('input_source') or ''
+    if card.get('input_source') == 'c2c':
+        from cortex.slack_identity import C2C_PROVENANCES
+        provenance = card.get('c2c_provenance')
+        return f'{identity} c2c_provenance={provenance}' if provenance in C2C_PROVENANCES else identity
+    if card.get('actor_role'):
+        return f"{identity} actor_role={card['actor_role']} owner_user_id={card['owner_user_id']}"
     if card.get('is_owner'):
         identity = ('owner ' + identity).strip()
     return identity
@@ -784,6 +790,11 @@ def render(
 
 def _render_session(cards, session, *, until=None, **overrides):
     cfg = session.config.get('context_rebuild') or {}
+    if session.target.platform == 'slack' and (owner := session.config.get('owner_user_id')):
+        from cortex.slack_identity import identity
+        cards = [{**card, **identity(card.get('actor'), owner, human=True)}
+                 if card.get('kind') == 'user' and card.get('input_source') == 'user'
+                 else card for card in cards]
     options = dict(
         snapshot=session.config.get('context_snapshot'),
         recent_turns=cfg.get('recent_turns', RECENT_VERBATIM_TURNS),

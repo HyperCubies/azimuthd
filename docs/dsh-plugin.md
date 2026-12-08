@@ -9,7 +9,7 @@ Use Node **>=24.9**, pnpm on PATH, and a DSH version matching
 dsh plugin --profile tui add dsh-plugin-azimuthd
 ```
 
-If npm is unavailable, download the plugin tarball from [GitHub Releases](https://github.com/iceglint/azimuthd/releases) and pass its absolute path to `dsh plugin --profile tui add`.
+If npm is unavailable, stable releases from v0.4.0 onward include a plugin tarball on [GitHub Releases](https://github.com/iceglint/azimuthd/releases) and pass its absolute path to `dsh plugin --profile tui add`.
 
 Install the Python CLI on the DSH host with `python -m pip install azimuthd` before applying
 setup; the plugin calls `azimuthctl` on PATH. In the chosen profile, ask DSH to

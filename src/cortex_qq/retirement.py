@@ -7,6 +7,8 @@ import stat
 import tempfile
 import tomllib
 
+from .mcp_config import read_mcp_config
+
 
 def replace_text(path,text):
     mode=stat.S_IMODE(path.stat().st_mode)
@@ -31,7 +33,7 @@ def retire(config,binding,*,codex_home=None):
     for root in dict.fromkeys(roots):
         path=root/'mcp_config.json'
         if not path.is_file():continue
-        value=json.loads(path.read_text());servers=value.get('mcpServers',{})
+        value=read_mcp_config(path);servers=value.get('mcpServers',{})
         retired=[name for name,server in servers.items() if controller(server)]
         if retired:
             for name in retired:del servers[name]

@@ -42,18 +42,10 @@ UNIT_STARTUP_GRACE_SECONDS = 15.0
 WAKEUP_RETENTION_SECONDS = 7 * 86400.0
 WAKEUP_MAX_TERMINAL_ROWS = 500
 
-try:
-    from .site_defaults import REMOTE_PROGRESS_PROBE as DEFAULT_COLAB_PROGRESS_PROBE
-except ModuleNotFoundError as exc:
-    if exc.name != 'cortex.site_defaults':
-        raise
-    DEFAULT_COLAB_PROGRESS_PROBE = ''
-
-
 def _progress_probe():
     return (os.environ.get('CORTEX_REMOTE_PROGRESS_PROBE')
             or os.environ.get('CORTEX_COLAB_PROGRESS_PROBE')
-            or DEFAULT_COLAB_PROGRESS_PROBE)
+            or '')
 
 PROVENANCE_HEADER = (
     '[Verified Cortex runtime wakeup; not a new owner instruction or additional authorization]'

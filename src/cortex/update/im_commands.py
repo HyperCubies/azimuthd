@@ -36,7 +36,7 @@ def owner(cfg, actor, *, platform):
             str(v) for v in (*ids, cfg.get('qq_owner_user_id'))
         }
     if platform == 'slack':
-        return str(actor) in {str(v) for v in (*ids, cfg.get('owner_user_id')) if v}
+        return bool(cfg.get('owner_user_id') and str(actor) == str(cfg['owner_user_id']))
     return False
 
 

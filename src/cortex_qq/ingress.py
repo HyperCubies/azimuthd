@@ -386,6 +386,10 @@ class QQIngress:
             **({'reply_to_message_id': reply_to_mid} if reply_to_mid else {}),
             **({'routing': route_meta} if route_meta else {}),
         }
+        if session is not None:
+            from cortex.update.im_commands import owner
+            submit_source_context['actor_role'] = ('owner' if owner(
+                session.config, event.get('sender_id'), platform='qq') else 'collaborator')
         result=await self.core.submit(MessageRequest(target=submit_target,session_id=session.session_id if session else None,
             parts=text_parts+prepared,references=refs,mode=mode),
             context=IngressContext(source_key='qq:'+str(group)+':'+str(message_id),actor=str(event.get('sender_id') or ''),

@@ -275,6 +275,7 @@ def dispatch_dreaming_turn(
                         "target": asdict(chan_tpl.target),
                         "workspace": chan_tpl.workspace,
                     }
+            request["caller_service"] = "dreaming-scheduled"
             delivery_id = Egress(store).send(
                 source_sess.session_id,
                 request_key,

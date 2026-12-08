@@ -293,6 +293,8 @@ def test_scheduled_session_probe_preserves_private_owner_and_pending_cursor(tmp_
             conn.execute("INSERT INTO inbox VALUES (?,?,?,?,?,?,?,?)",
                          (name, name, name, "completed", "user", "owner", parts, 3))
         conn.execute("INSERT INTO inbox VALUES (?,?,?,?,?,?,?,?)",
+                     ("collaborator", "team", "team", "completed", "user", "non-owner", '[{"kind":"text","text":"not owner evidence"}]', 4))
+        conn.execute("INSERT INTO inbox VALUES (?,?,?,?,?,?,?,?)",
                      ("pending", "other", "b", "queued", "user", "owner", "[]", 5))
         conn.execute("INSERT INTO sessions VALUES (?,?)", ("other", json.dumps({
             "target": {"platform": "slack", "channel": "team"}, "config": {},

@@ -1,6 +1,10 @@
 """QQ presentation policy over the shared Cortex Part pipeline."""
 from dataclasses import dataclass,replace
 import json
+import logging
+import zipfile
+
+import httpx
 from pathlib import Path
 import re
 from cortex.contracts import CortexError,Part,part_media_paths
@@ -9,6 +13,8 @@ from cortex.rendering import is_markdown_image_part, normalize_qq_forward_meta, 
 from cortex_qq.configs.qq import DEFAULT_QQ_SCHEDULED_IMAGE_FORWARD_THRESHOLD
 from cortex_qq.protocol.math_auto_render import detect_formulas,normalize_markdown_math
 from cortex.rendering.markdown import fenced_parts,part as span_part
+
+log = logging.getLogger(__name__)
 
 MAX_QQ_SEGMENT_CHARS = 3500
 _SENTENCE_BREAK = re.compile(r'[。！？；!?]|[.!;](?=[ \t\r\n])')
@@ -117,7 +123,19 @@ def split_qq_text(text, *, max_chars=MAX_QQ_SEGMENT_CHARS):
 @dataclass(frozen=True)
 class Presentation(PresentationProfile):
     async def parts(self,part,**kwargs):
-        result=await super().parts(part,**kwargs)
+        try:
+            result = await super().parts(part, **kwargs)
+        except (CortexError, httpx.HTTPError, ImportError, zipfile.BadZipFile, KeyError, ValueError) as exc:
+            if kwargs.get('force_markdown_images') or part.kind not in {'text', 'markdown', 'diff'}:
+                raise
+            if isinstance(exc, CortexError) and exc.category != 'presentation':
+                raise
+            if self.renderer is not None:
+                log.warning('QQ automatic rendering degraded to text: %s', type(exc).__name__)
+            # A fresh profile skips the optional parser and renderer, while
+            # retaining the normal turn-diff and text segmentation policy.
+            profile = PresentationProfile(turn_diff=self.turn_diff, markdown_images=False, formula_images=False)
+            result = await profile.parts(part, **kwargs)
         if result and part.source.startswith('qq:presentation:'):
             result=(replace(result[0],source=part.source),*result[1:])
         return result
@@ -282,7 +300,9 @@ async def prepare_parts(session,parts,*,force_markdown_images=False,allow_image_
             raise CortexError('qq_forward_transport_unavailable', category='configuration')
         meta = normalize_qq_forward_meta(session.config.get('_delivery_qq_forward_meta'))
         return (pack_forward_bundle(parts, reason='explicit', meta=meta, source_part_count=len(parts)),)
-    profile = Presentation(turn_diff=bool(session.config.get('turn_diff',False)),renderer=renderer_for(session))
+    renderer = renderer_for(session)
+    profile = Presentation(turn_diff=bool(session.config.get('turn_diff',False)), renderer=renderer,
+                           markdown_images=renderer is not None, formula_images=renderer is not None)
     expanded = []
     raw_threshold = text_forward_threshold if text_forward_threshold is not None else session.config.get('qq_text_forward_threshold')
     effective_text_threshold = int(raw_threshold) if (raw_threshold is not None and int(raw_threshold) > 0) else None

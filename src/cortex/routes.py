@@ -145,7 +145,22 @@ def validate_routes_payload(raw: Any, *, root=None) -> dict[str, Any]:
 
 def _check_public_roots(groups, channels, defaults, slack, root):
     def roots(entry):
-        return [Path(entry[key]).resolve() for key in ('workspace', 'codex_home', 'agy_home') if entry.get(key)]
+        return [Path(entry[key]).resolve() for key in ('workspace', 'project_dir', 'codex_home', 'agy_home') if entry.get(key)]
+
+    shared = {Path(value) for entry in groups.values() for value in entry.get('_shared_views', {}).values()}
+    for entry in (*groups.values(), *channels.values(), slack.get('default_workspace') or {}):
+        for path in roots(entry):
+            if any(path.is_relative_to(view) or view.is_relative_to(path) for view in shared):
+                raise ValueError('QQ shared resource overlaps a route workspace or native home')
+    for entry in groups.values():
+        for key in ('db_path', 'archive_source', 'media_root'):
+            if not entry.get(key):
+                continue
+            state = Path(entry[key]).resolve()
+            if any(state.is_relative_to(view) for view in shared):
+                raise ValueError('QQ shared resource contains group state')
+            if entry.get('access') == 'public' and state.is_relative_to(Path(entry['workspace']).resolve()):
+                raise ValueError('QQ public group state cannot be stored in its execution workspace')
 
     reserved = [Path.home().joinpath(name).resolve() for name in ('.codex','.config','.ssh')]
     reserved.extend(Path(name).resolve() for name in ('/etc','/proc','/sys','/dev','/boot','/usr','/root'))

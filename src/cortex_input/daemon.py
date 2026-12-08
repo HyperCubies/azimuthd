@@ -12,8 +12,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('platform', choices=('qq', 'slack'))
     parser.add_argument('--config', type=Path, required=True)
+    parser.add_argument('--preflight', action='store_true', help='validate Slack listener inputs without connecting')
     args = parser.parse_args()
     root = json.loads(args.config.read_text())
+    if args.preflight:
+        if args.platform != 'slack':
+            parser.error('--preflight is available for the Slack listener')
+        preflight = importlib.import_module('cortex_' + args.platform + '.settings').preflight
+        try:
+            print(f'Slack listener preflight passed: {preflight(root)}')
+        except (ValueError, OSError, KeyError) as exc:
+            parser.error(str(exc))
+        return
     # Capture version and eagerly load the small, source-only dependency graph
     # under the same checkout lock. Later Core checkout switches do not reload
     # the running source process or read its implementation from disk again.

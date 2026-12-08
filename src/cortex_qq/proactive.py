@@ -257,10 +257,13 @@ class GroupActivityRunner:
             return False
 
         async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+            from cortex.egress.activity_auth import headers
             st_resp = await client.get(
-                f"{self.api_base_url}/cortex/v1/groups/{self.group_id}/activity-state"
+                f"{self.api_base_url}/cortex/v1/groups/{self.group_id}/activity-state",
+                headers=headers(self.core_config, self.api_base_url),
             )
-            if st_resp.status_code == 200 and st_resp.json().get("busy", False):
+            st_resp.raise_for_status()
+            if st_resp.json().get("busy", False):
                 self.stats["busy_skips"] += 1
                 return False
 

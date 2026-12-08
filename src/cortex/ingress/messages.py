@@ -5,13 +5,14 @@ import asyncio
 import inspect
 import logging
 import re
+import sqlite3
 import time
 from urllib.parse import urlsplit
 from pathlib import Path
 import httpx
 from cortex.contracts import CortexError,Part,Session,Target
 from cortex.source_events import admit_ingress, ingress_event
-from cortex.store import LIVE_INBOX_STATES
+from cortex.store import LIVE_INBOX_STATES, dumps
 from cortex.transport import invoke
 
 log = logging.getLogger(__name__)
@@ -123,6 +124,8 @@ class MessageIntake:
                         'SELECT default_mode FROM sessions WHERE session_id=?',(session.session_id,),
                     ).fetchone()[0]
                     self.store.put_session(session,default_mode=default_mode)
+            if session.config.get('input_parts_retention') == 'source':
+                source_context = {**(source_context or {}), 'input_parts_retention': 'source'}
             item_id = admit_ingress(self.store, session.session_id, source_key, payload, mode=mode,
                                    kind=kind, preparing=bool(references), target=Target(platform, channel, thread),
                                    actor=actor, control=control, source_context=source_context)
@@ -134,20 +137,33 @@ class MessageIntake:
         row = self.store.db.execute("SELECT * FROM inbox WHERE item_id=? AND state='preparing'", (item_id,)).fetchone()
         if row is None:
             return False
-        payload = tuple(Part(**p) for p in json.loads(row['parts']))
-        marker = '[待准备媒体引用] '
-        if not payload or not payload[-1].text.startswith(marker):
-            raise CortexError('media_preparation_reference_missing', category='media')
-        references = tuple(json.loads(payload[-1].text[len(marker):]))
-        if self.prepare_media is None:
-            raise CortexError('media_preparer_unavailable', category='media', retryable=True)
-        session = self.store.session(row['session_id'])
-        prepared = await invoke(self.prepare_media, session, references, raw or {'recovery': True, 'source_key': row['source_key']})
-        # Downloader reuses its existing cache/source association. The stable
-        # refs, rather than the now-dead callback frame, drive restart recovery.
-        final = payload[:-1] + tuple(prepared)
-        if not final:
-            raise CortexError('media_preparation_empty', category='media', retryable=True)
+        try:
+            payload = tuple(Part(**p) for p in json.loads(row['parts']))
+            marker = '[待准备媒体引用] '
+            if not payload or not payload[-1].text.startswith(marker):
+                raise CortexError('media_preparation_reference_missing', category='media')
+            references = tuple(json.loads(payload[-1].text[len(marker):]))
+            if self.prepare_media is None:
+                raise CortexError('media_preparer_unavailable', category='media', retryable=True)
+            session = self.store.session(row['session_id'])
+            prepared = tuple(await invoke(self.prepare_media, session, references,
+                                          raw or {'recovery': True, 'source_key': row['source_key']}))
+            # Downloader reuses its existing cache/source association. The stable
+            # refs, rather than the now-dead callback frame, drive restart recovery.
+            final = payload[:-1] + prepared
+            if not prepared:
+                raise CortexError('media_preparation_empty', category='media')
+        except (sqlite3.Error, OSError) as exc:
+            # A shared store or filesystem failure does not prove the input bad.
+            if not isinstance(exc, FileNotFoundError):
+                raise
+            self.fail_preparation(item_id, preparation_error(exc))
+            raise
+        except Exception as exc:
+            error = preparation_error(exc)
+            if not error['retryable']:
+                self.fail_preparation(item_id, error)
+            raise
         with self.store.tx():
             live = self.store.db.execute("SELECT state FROM inbox WHERE item_id=?", (item_id,)).fetchone()
             if not live or live['state'] != 'preparing':
@@ -169,6 +185,16 @@ class MessageIntake:
                         public_payload=info['public_payload'], existing_item_id=item_id,
                         retry_until=time.time())
         return True
+
+    def fail_preparation(self, item_id, error):
+        # A concurrent successful preparer wins. Persist diagnostics before the
+        # failed item leaves take_box's ordered live prefix.
+        with self.store.tx():
+            changed = self.store.db.execute(
+                "UPDATE inbox SET state='failed',error=? WHERE item_id=? AND state='preparing'",
+                (dumps(error), item_id))
+            if changed.rowcount:
+                self.store.incident('ingress-media:' + item_id, {**error, 'item_id': item_id})
 
     async def recover_preparing(self, *, session_id=None, limit=100):
         query = (f"SELECT item_id FROM inbox WHERE state IN {LIVE_INBOX_STATES} AND state='preparing' "
@@ -228,7 +254,8 @@ class MediaRecoveryFailures:
                 continue
             # Retain one sample per changed diagnostic, not a new incident pulse
             # or growing sample for every identical retry/elapsed-time value.
-            if error != state['reported']:
+            failed = self.store.db.execute("SELECT state FROM inbox WHERE item_id=?", (item,)).fetchone()
+            if error != state['reported'] and not (failed and failed[0] == 'failed'):
                 self.store.incident('ingress-media:'+item, error)
                 state['reported'] = dict(error)
         for item in tuple(self.pending):

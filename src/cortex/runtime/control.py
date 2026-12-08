@@ -146,19 +146,25 @@ class Control:
                 return {'ok':True,'extended':self.store.extend_lease(raw['task_id'],ttl=ttl)}
             context={'pid':pid,'birth':row['birth'],'public':session.config.get('public',False),
                      'default_target':json.loads(turn['target']) if turn['target'] else None}
+            from ..managed_actions import make_lease, managed
+            if managed(session):
+                context['origin_lease'] = make_lease(self.store, session, raw['task_id']).encode()
             # The previous connection may have closed after COMMIT but before
             # its response arrived. The same authenticated owner gets the
             # same unexpired lease, including across message-service restart.
             token=self._registration_token(session.session_id,raw['task_id'],ttl,context)
-            return {'ok':True,'task_token':token,'api_base_url':self.api_base_url}
+            return {'ok':True,'task_token':token,'api_base_url':self.api_base_url,
+                    **({'turn_origin': context['origin_lease']['turn_origin']} if 'origin_lease' in context else {})}
 
     def _registration_token(self,session_id,task_id,ttl,context):
         row=self.store.db.execute(
             """SELECT token FROM leases WHERE session_id=? AND task_id=? AND active=1 AND expires>?
                AND json_extract(context,'$.pid')=? AND json_extract(context,'$.birth')=?
                AND json_extract(context,'$.public')=?
+               AND json_extract(context,'$.origin_lease') IS json_extract(?,'$.origin_lease')
                ORDER BY expires DESC LIMIT 1""",
-            (session_id,task_id,time.time(),context['pid'],context['birth'],bool(context['public']))).fetchone()
+            (session_id,task_id,time.time(),context['pid'],context['birth'],bool(context['public']),
+             json.dumps(context, ensure_ascii=False, separators=(',', ':')))).fetchone()
         return row['token'] if row else self.store.issue_lease(session_id,task_id,ttl=ttl,context=context)
 
     async def close(self):

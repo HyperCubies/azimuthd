@@ -172,14 +172,6 @@ def send_oob_slack_alert(config, *, text, thread_ts=None):
         'Content-Type': 'application/json; charset=utf-8',
     }
     proxy = config.get('watchdog_slack_proxy')
-    if 'watchdog_slack_proxy' not in config:
-        try:
-            from cortex.site_defaults import WATCHDOG_ALERT_PROXY
-        except ModuleNotFoundError as exc:
-            if exc.name != 'cortex.site_defaults':
-                raise
-        else:
-            proxy = WATCHDOG_ALERT_PROXY
     attempts = [('direct', urllib.request.ProxyHandler({}), 8)]
     if proxy:
         attempts.append(('proxy', urllib.request.ProxyHandler({'https': proxy, 'http': proxy}), 10))

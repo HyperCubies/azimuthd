@@ -357,6 +357,9 @@ class Store:
             if session is None:
                 raise KeyError(session_id)
             mode = mode or ('queue' if kind in {'observation','provider','automatic'} else 'steer' if kind != 'user' else session['default_mode'])
+            if mode == 'interrupt' and kind == 'user' and target and target.platform == 'slack' and (
+                    source_context or {}).get('actor_role') == 'collaborator':
+                mode = 'queue'
             if mode not in {'steer', 'interrupt','queue'}:
                 raise ValueError('invalid input mode')
             if kind == 'user' and mode != 'queue' and target and target.platform == 'qq':
@@ -547,18 +550,20 @@ class Store:
                                    'ORDER BY created,rowid', (session_id,)).fetchall()
             rows = []
             session = self.session(session_id)
-            personalized = bool(session.config.get('profile_preferences_file'))
+            from .managed_actions import managed
+            managed_binding = managed(session)
+            speaker_boundary = (managed_binding or session.config.get('profile_preferences_file') or
+                                (session.target.platform == 'slack' and session.config.get('owner_user_id')))
             principal = None
             for row in pending:
                 if (row["actor"] or "").startswith(("cortex:event", "cortex:wakeup", "companion:")):
                     from .events.settlement import authorize_input
                     if not authorize_input(self, row):continue
                 if row['state'] == 'preparing' or row['control']: break
-                if personalized:
-                    actor = self._inbox_calibration_actor(row)
-                    if rows and actor != principal:
-                        break
-                    principal = actor
+                actor = self._admission_boundary(row, managed=managed_binding, humans=speaker_boundary)
+                if rows and actor != principal:
+                    break
+                principal = actor
                 rows.append(row)
             if not rows:
                 return None
@@ -626,13 +631,29 @@ class Store:
                               and not row['control'] and row['deferred_turn_id'] != turn_id)
 
     @staticmethod
-    def _inbox_calibration_actor(row):
+    def _inbox_calibration_actor(row, *, humans=True):
         # Match InputItem's normalized kind, including legacy scheduled users.
         kind = row['kind']
+        if kind == 'c2c':
+            context = json.loads(row['source_context'] or '{}')
+            provenance = context.get('c2c_provenance')
+            if provenance in ('collaborator', 'owner'):
+                # Neither selects a human personal calibration profile.
+                return ('c2c', provenance)
+        if not humans:
+            return None
         if kind == 'user':
             context = json.loads(row['source_context']) if row['source_context'] else {}
             kind = _input_kind(kind, row['source_key'], row['actor'], context)
         return input_actor(kind, row['actor'])
+
+    @classmethod
+    def _admission_boundary(cls, row, *, managed, humans):
+        calibration = cls._inbox_calibration_actor(row, humans=humans)
+        if managed:
+            from .managed_actions import admission_principal
+            return admission_principal(row), calibration
+        return calibration
 
     @classmethod
     def steer_calibration_boundary(cls, db, session_id, turn_id, config):
@@ -641,17 +662,20 @@ class Store:
         Used by both staging and reconciliation. No anchor means no evidence
         of a calibration barrier; an anchor with actor None is a neutral turn.
         """
-        if not config.get('profile_preferences_file'):
-            return None
+        managed_binding = 'managed_capabilities' in config
         anchor = db.execute(
-            "SELECT kind,actor,source_key,source_context FROM inbox "
+            "SELECT kind,actor,source_key,source_context,target FROM inbox "
             "WHERE session_id=? AND turn_id=? ORDER BY created,rowid LIMIT 1",
             (session_id, turn_id),
         ).fetchone()
         if anchor is None:
             return None
-        principal = cls._inbox_calibration_actor(anchor)
-        return lambda row: cls._inbox_calibration_actor(row) != principal
+        humans = (config.get('profile_preferences_file') or
+                  (config.get('owner_user_id') and json.loads(anchor['target'] or '{}').get('platform') == 'slack'))
+        def boundary(row):
+            return cls._admission_boundary(row, managed=managed_binding, humans=humans)
+        principal = boundary(anchor)
+        return lambda row: boundary(row) != principal
 
     @classmethod
     def _steer_matches(cls, row, turn_id, default, expected, calibration_boundary):
@@ -767,12 +791,18 @@ class Store:
 
     def force_stop(self, session_id: str, *, expected_turn_id: str | None = None,
                    cutoff_ts: float | None = None, force_close_owner: bool = False,
-                   expected_owner: dict | None = None) -> dict:
+                   expected_owner: dict | None = None, member_actor: str | None = None,
+                   member_starter: str | None = None) -> dict:
         """Immediately terminate active/pending session work in SQLite without waiting on worker RPC."""
         from .runtime.pool import alive
         now = time.time()
         cutoff = now if cutoff_ts is None else float(cutoff_ts)
         with self.tx():
+            if member_actor is not None:
+                from cortex.slack_identity import may_interrupt
+                if not may_interrupt(self, self.session(session_id), member_actor, expected_turn_id,
+                                     verified_starter=member_starter):
+                    return {'forbidden': True}
             if expected_owner is None:
                 snapshot = self.force_stop_snapshot(session_id, expected_turn_id=expected_turn_id, cutoff_ts=cutoff)
                 expected_owner = snapshot['expected_owner']
@@ -822,8 +852,9 @@ class Store:
 
             pending_rows = self.db.execute(
                 "SELECT item_id FROM inbox WHERE session_id=? AND turn_id IS NULL AND control IS NULL "
-                "AND state IN ('preparing','queued','staged') AND created<=?",
-                (session_id, cutoff + 1e-6),
+                "AND state IN ('preparing','queued','staged') AND created<=? "
+                "AND (? IS NULL OR (kind='user' AND actor=?))",
+                (session_id, cutoff + 1e-6, member_actor, member_actor),
             ).fetchall()
             cancelled_items = [r['item_id'] for r in pending_rows]
             if cancelled_items:
@@ -833,7 +864,7 @@ class Store:
                     [(err_json, iid) for iid in cancelled_items],
                 )
 
-            wakeup_rows = self.db.execute(
+            wakeup_rows = () if member_actor is not None else self.db.execute(
                 "SELECT wakeup_id, runtime_state FROM wakeups WHERE session_id=? AND state='armed' AND created_at<=?",
                 (session_id, cutoff + 1e-6),
             ).fetchall()

@@ -2,24 +2,28 @@
 
 [简体中文](README.zh.md)
 
-Install Azimuthd and its Slack dependencies. Use the example JSON files as templates;
-replace workspace paths, executable locations and credential-file paths before use.
-Install cortex-config.example.json as /srv/cortex/config.json,
-slack-config.example.json as /srv/cortex/slack-adapter/config.json, and
-profile-preferences.v1.json as /srv/cortex/profile-preferences.json. Create the
-workspace and Codex home directories named in the Slack config. Copy the workspace
-template to that workspace. Set CORTEX_CONFIG when selecting another config file.
-The examples enable the selected channel, not all joined channels. Make runtime configuration
-and credential files readable only by the service account.
+Create and install the Slack app using the [manifest](slack-app-manifest.yaml),
+enable Socket Mode, and invite the bot to the selected channel. Run as the
+service account, replacing the example IDs. **Before preflight**, save
+`SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN` as separate `KEY=value` lines in
+`./cortex-data/slack.env` with mode `0600`. Do not pass tokens on the command line.
 
-Create a Slack app from slack-app-manifest.yaml, enable Socket Mode, install the
-app and invite it to the intended channels. Configure the app and bot tokens in
-the service user's ~/.config/cortex/slack.env. The setup helper is a repository script, not a wheel entry point. Download
-[cortex-setup-slack](https://raw.githubusercontent.com/iceglint/azimuthd/v0.3.1/deploy/standalone/cortex-setup-slack)
-and run `python ./cortex-setup-slack --help` in the virtualenv where
-`azimuthd[slack]` is installed; set `CORTEX_CONFIG` to the prepared Core config
-when running the helper. Only explicitly selected collaborators should administer
-shared server credentials. Start the configured listeners and workers separately.
+```sh
+python -m pip install 'azimuthd[slack]'
+azimuthctl init --platform slack --data-dir ./cortex-data \
+  --team-id T_YOUR_TEAM --owner-user-id U_YOUR_USER \
+  --slack-bot-user-id U_YOUR_BOT --slack-channel-id C_YOUR_CHANNEL
+azimuthctl doctor --config ./cortex-data/config.json
+azimuthctl up --config ./cortex-data/config.json
+```
+
+Doctor checks local configuration and reports the observed state. The
+managed command starts Core, workers, an independent listener and a Slack host.
+The listener verifies the bot's identity with
+Slack at connection time. No checkout or handwritten JSON is required.
+Use `--slack-credential-file` to point to an existing credential file.
+The example JSON files are for manual migrations; their relative paths are
+resolved from the processes' working directory.
 
 The workspace-template directory provides a status command and headless login
 instructions. Test the selected channel with !help before
@@ -110,7 +114,7 @@ fails, setup reports system-font fallback. The runtime lives in
 stops it at shutdown. Set `renderer_port` to select a fixed port, e.g. for
 another process. An explicit `renderer_url` wins; `renderer_enabled: false`
 disables local autostart. If setup is absent, Core still accepts text.
-`azimuthctl render serve --port 18186` runs the renderer separately; set
+`azimuthctl render serve --port 18187` runs the renderer separately; set
 `renderer_url` in separately launched Slack/QQ adapter configurations when
 using that deployment mode. Slack's local formula fallback discovers this
 same source and runtime unless explicitly overridden.

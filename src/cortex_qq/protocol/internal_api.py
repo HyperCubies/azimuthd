@@ -16,12 +16,6 @@ from cortex_qq.protocol.attachments import (
     AttachmentTransferLimit,
     AttachmentUnavailable,
 )
-from cortex_qq.protocol.group_behavior import (
-    GroupBehaviorStore,
-    GroupCandidateStore,
-    GroupMemoryReader,
-    GroupPublicationClient,
-)
 from cortex_qq.protocol.c2c import task_controller_actor
 from cortex_qq.protocol.client import QQClient
 from cortex_qq.protocol.history import load_history
@@ -35,7 +29,6 @@ from cortex_qq.protocol.public_pdf import (
     PublicPdfUnavailable,
 )
 from cortex_qq.protocol.social_replies import SocialReaction, reaction_emoji_id
-from cortex_qq.protocol.workspace_tuning import WorkspaceTuningStore
 
 if TYPE_CHECKING:
     from cortex_qq.business_store import BusinessStore
@@ -122,80 +115,6 @@ class PublicPdfDownloadRequest(BaseModel):
     url: str = Field(min_length=1)
 
 
-class GroupCandidateRequest(BaseModel):
-    task_id: str = Field(min_length=1)
-    candidate_id: str = Field(min_length=1, max_length=128)
-    preview: str = Field(min_length=1)
-    based_on_snapshot_id: str = Field(min_length=1)
-    adjustment_id: str = Field(min_length=1, max_length=128)
-    operation: Literal["add", "replace", "remove"]
-    adjustment_markdown: str = ""
-    sources: list[str] = Field(default_factory=list, max_length=100)
-
-
-class GroupCandidatePublishRequest(BaseModel):
-    task_id: str = Field(min_length=1)
-    candidate_id: str = Field(min_length=1, max_length=128)
-    publication_id: str = Field(min_length=1, max_length=128)
-
-
-class GroupCandidateConfirmRequest(BaseModel):
-    task_id: str = Field(min_length=1)
-    candidate_id: str = Field(min_length=1, max_length=128)
-
-
-class GroupPublicationResultRequest(BaseModel):
-    task_id: str = Field(min_length=1)
-    publication_id: str = Field(min_length=1, max_length=128)
-
-
-class GroupMemoryQueryRequest(BaseModel):
-    task_id: str = Field(min_length=1)
-    query: str = ""
-    qq_id: str = ""
-    topic: str = ""
-    limit: int = Field(default=20, ge=1, le=100)
-    path: str = ""
-
-
-class GroupStateRequest(BaseModel):
-    task_id: str = Field(min_length=1)
-
-
-class GroupPublishRequest(BaseModel):
-    publication_id: str = Field(min_length=1, max_length=128)
-    based_on_snapshot_id: str = Field(min_length=1)
-    adjustment_id: str = Field(min_length=1, max_length=128)
-    operation: Literal["add", "replace", "remove"]
-    adjustment_markdown: str = ""
-    preview: str = ""
-    sources: list[str] = Field(default_factory=list, max_length=100)
-
-
-class WorkspaceTuningCandidateRequest(BaseModel):
-    task_id: str = Field(min_length=1)
-    candidate_id: str = Field(min_length=1, max_length=128)
-    preview: str = Field(min_length=1)
-    based_on_version_id: str = Field(min_length=1)
-    category: Literal["identity", "tone", "nickname", "group-culture", "interaction", "member-specific"]
-    content: str = Field(min_length=1)
-    sources: list[str] = Field(default_factory=list, max_length=100)
-
-
-class WorkspaceTuningCandidateAction(BaseModel):
-    task_id: str = Field(min_length=1)
-    candidate_id: str = Field(min_length=1, max_length=128)
-
-
-class WorkspaceTuningPublishRequest(WorkspaceTuningCandidateAction):
-    publication_id: str = Field(min_length=1, max_length=128)
-
-
-class WorkspaceTuningPublicationResultRequest(BaseModel):
-    task_id: str = Field(min_length=1)
-    publication_id: str = Field(min_length=1, max_length=128)
-
-
 def create_internal_app(
     store: BusinessStore,
     qq: QQClient,
@@ -217,13 +136,7 @@ def create_internal_app(
     transcribe_history_voice: Callable[
         [dict[str, Any], str, str, int], Awaitable[dict[str, Any]]
     ] | None = None,
-    group_behavior_store: GroupBehaviorStore | None = None,
-    group_candidate_store: GroupCandidateStore | None = None,
-    group_memory_reader: GroupMemoryReader | None = None,
-    group_publication_client: GroupPublicationClient | None = None,
-    group_backstage_group_id: str = "",
-    workspace_tuning_store: WorkspaceTuningStore | None = None,
-    workspace_tuning_group_id: str = "",
+    mount_extension: Callable | None = None,
     **_unused: Any,
 ) -> FastAPI:
     app = FastAPI(title="QQ Agent Controller internal capability API")
@@ -310,225 +223,8 @@ def create_internal_app(
             )
         return target_group, source_alias, None
 
-    def backstage_task(task_id: str, bound_group: str | None):
-        task, rejection = bound_task(task_id, bound_group)
-        if rejection is not None:
-            return None, rejection
-        if not group_backstage_group_id or str(task["group_id"]) != group_backstage_group_id:
-            return None, JSONResponse(status_code=403, content={"status": "group_backstage_required"})
-        return task, None
-
-    def workspace_tuning_task(task_id: str, bound_group: str | None):
-        task, rejection = bound_task(task_id, bound_group)
-        if rejection is not None:
-            return None, rejection
-        if not workspace_tuning_group_id or str(task["group_id"]) != workspace_tuning_group_id:
-            return None, JSONResponse(status_code=403, content={"status": "workspace_tuning_required"})
-        return task, None
-
-    @app.post("/internal/mcp/workspace-tuning/state")
-    async def workspace_tuning_state(req: GroupStateRequest, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        _, rejection = workspace_tuning_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if workspace_tuning_store is None:
-            return JSONResponse(status_code=503, content={"status": "workspace_tuning_unavailable"})
-        return {"status": "ok", **workspace_tuning_store.active()}
-
-    @app.post("/internal/mcp/workspace-tuning/candidates")
-    async def save_workspace_tuning_candidate(req: WorkspaceTuningCandidateRequest, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        task, rejection = workspace_tuning_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if workspace_tuning_store is None:
-            return JSONResponse(status_code=503, content={"status": "workspace_tuning_unavailable"})
-        assert task is not None
-        try:
-            value = req.model_dump(exclude={"task_id", "candidate_id"})
-            value["accepted_at"] = float(task["received_at"])
-            record = workspace_tuning_store.save_candidate(
-                req.candidate_id,
-                value,
-                task_id=req.task_id,
-                message_id=str(task["source_message_id"]),
-                sender_id=str(task["sender_id"]),
-            )
-        except ValueError as exc:
-            return JSONResponse(status_code=409, content={"status": "candidate_rejected", "error": str(exc)})
-        return {"status": "ok", "candidate": record}
-
-    @app.post("/internal/mcp/workspace-tuning/candidates/confirm")
-    async def confirm_workspace_tuning_candidate(req: WorkspaceTuningCandidateAction, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        task, rejection = workspace_tuning_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if workspace_tuning_store is None:
-            return JSONResponse(status_code=503, content={"status": "workspace_tuning_unavailable"})
-        assert task is not None
-        try:
-            candidate = workspace_tuning_store.get_candidate(req.candidate_id)
-            if candidate is None:
-                raise ValueError("unknown candidate")
-            created_task_id = str(candidate.get("created", {}).get("task_id") or "")
-            created_task = store.get_task(created_task_id) if created_task_id else None
-            preview = str(candidate.get("preview") or "")
-            preview_delivered = bool(
-                created_task
-                and created_task.get("state") == "completed"
-                and created_task.get("final_message_id")
-                and preview
-                and preview in str(created_task.get("final_text") or "")
-            )
-            record = workspace_tuning_store.confirm(
-                req.candidate_id,
-                task_id=req.task_id,
-                message_id=str(task["source_message_id"]),
-                sender_id=str(task["sender_id"]),
-                accepted_at=float(task["received_at"]),
-                preview_delivered=preview_delivered,
-            )
-        except ValueError as exc:
-            return JSONResponse(status_code=409, content={"status": "candidate_confirmation_rejected", "error": str(exc)})
-        return {"status": "ok", "candidate": record}
-
-    @app.post("/internal/mcp/workspace-tuning/publish")
-    async def publish_workspace_tuning_candidate(req: WorkspaceTuningPublishRequest, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        _, rejection = workspace_tuning_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if workspace_tuning_store is None:
-            return JSONResponse(status_code=503, content={"status": "workspace_tuning_unavailable"})
-        try:
-            status, result = workspace_tuning_store.publish(req.candidate_id, req.publication_id)
-        except ValueError as exc:
-            return JSONResponse(status_code=409, content={"status": "publication_rejected", "error": str(exc)})
-        return result if status == 200 else JSONResponse(status_code=status, content=result)
-
-    @app.post("/internal/mcp/workspace-tuning/publication-result")
-    async def workspace_tuning_publication_result(req: WorkspaceTuningPublicationResultRequest, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        _, rejection = workspace_tuning_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if workspace_tuning_store is None:
-            return JSONResponse(status_code=503, content={"status": "workspace_tuning_unavailable"})
-        try:
-            status, result = workspace_tuning_store.publication_result(req.publication_id)
-        except ValueError as exc:
-            return JSONResponse(status_code=422, content={"status": "invalid_publication", "error": str(exc)})
-        return result if status == 200 else JSONResponse(status_code=status, content=result)
-
-    @app.get("/internal/group/behavior")
-    async def group_behavior_state():
-        if group_behavior_store is None:
-            return JSONResponse(status_code=404, content={"status": "group_behavior_unavailable"})
-        return {"status": "ok", **group_behavior_store.active()}
-
-    @app.post("/internal/group/behavior/publish")
-    async def group_behavior_publish(req: GroupPublishRequest):
-        if group_behavior_store is None:
-            return JSONResponse(status_code=404, content={"status": "group_behavior_unavailable"})
-        status, result = group_behavior_store.publish(req.model_dump())
-        return result if status == 200 else JSONResponse(status_code=status, content=result)
-
-    @app.get("/internal/group/behavior/publications/{publication_id}")
-    async def group_behavior_result(publication_id: str):
-        if group_behavior_store is None:
-            return JSONResponse(status_code=404, content={"status": "group_behavior_unavailable"})
-        status, result = group_behavior_store.publication_result(publication_id)
-        return result if status == 200 else JSONResponse(status_code=status, content=result)
-
-    @app.post("/internal/mcp/group/candidates")
-    async def save_group_candidate(req: GroupCandidateRequest, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        _, rejection = backstage_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if group_candidate_store is None:
-            return JSONResponse(status_code=503, content={"status": "group_candidate_store_unavailable"})
-        try:
-            record = group_candidate_store.save(req.candidate_id, req.model_dump(exclude={"task_id", "candidate_id"}))
-        except ValueError as exc:
-            return JSONResponse(status_code=409, content={"status": "candidate_conflict", "error": str(exc)})
-        return {"status": "ok", "candidate": record}
-
-    @app.post("/internal/mcp/group/candidates/confirm")
-    async def confirm_group_candidate(req: GroupCandidateConfirmRequest, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        task, rejection = backstage_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if group_candidate_store is None:
-            return JSONResponse(status_code=503, content={"status": "group_candidate_store_unavailable"})
-        assert task is not None
-        try:
-            record = group_candidate_store.confirm(
-                req.candidate_id,
-                task_id=req.task_id,
-                message_id=str(task["source_message_id"]),
-                sender_id=str(task["sender_id"]),
-            )
-        except ValueError as exc:
-            return JSONResponse(status_code=409, content={"status": "candidate_confirmation_rejected", "error": str(exc)})
-        return {"status": "ok", "candidate": record}
-
-    @app.post("/internal/mcp/group/publish")
-    async def publish_group_candidate(req: GroupCandidatePublishRequest, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        _, rejection = backstage_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if group_candidate_store is None or group_publication_client is None:
-            return JSONResponse(status_code=503, content={"status": "group_publication_unavailable"})
-        candidate = group_candidate_store.get(req.candidate_id)
-        if candidate is None:
-            return JSONResponse(status_code=404, content={"status": "unknown_candidate"})
-        if candidate.get("status") != "confirmed":
-            return JSONResponse(status_code=409, content={"status": "candidate_not_confirmed"})
-        body = {**candidate, "publication_id": req.publication_id}
-        try:
-            status, result = await group_publication_client.publish(body)
-        except Exception as exc:
-            return JSONResponse(status_code=502, content={"status": "unknown", "error_kind": type(exc).__name__})
-        if status == 200 and result.get("outcome") == "confirmed":
-            group_candidate_store.mark_published(req.candidate_id, result)
-            return result
-        return JSONResponse(status_code=status, content=result)
-
-    @app.post("/internal/mcp/group/state")
-    async def read_group_state(req: GroupStateRequest, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        _, rejection = backstage_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if group_publication_client is None:
-            return JSONResponse(status_code=503, content={"status": "group_publication_unavailable"})
-        try:
-            return await group_publication_client.state()
-        except Exception as exc:
-            return JSONResponse(status_code=502, content={"status": "unknown", "error_kind": type(exc).__name__})
-
-    @app.post("/internal/mcp/group/publication-result")
-    async def read_group_publication_result(req: GroupPublicationResultRequest, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        _, rejection = backstage_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if group_publication_client is None:
-            return JSONResponse(status_code=503, content={"status": "group_publication_unavailable"})
-        try:
-            status, result = await group_publication_client.result(req.publication_id)
-        except Exception as exc:
-            return JSONResponse(status_code=502, content={"status": "unknown", "error_kind": type(exc).__name__})
-        return result if status == 200 else JSONResponse(status_code=status, content=result)
-
-    @app.post("/internal/mcp/group/memory")
-    async def query_group_memory(req: GroupMemoryQueryRequest, bound_group: str | None = Header(default=None, alias="X-QQ-Agent-Bound-Group")):
-        _, rejection = backstage_task(req.task_id, bound_group)
-        if rejection is not None:
-            return rejection
-        if group_memory_reader is None:
-            return JSONResponse(status_code=503, content={"status": "group_memory_unavailable"})
-        try:
-            if req.path:
-                return {"status": "ok", "result": group_memory_reader.read(req.path)}
-            return {"status": "ok", "results": group_memory_reader.query(req.query, qq_id=req.qq_id, topic=req.topic, limit=req.limit)}
-        except (ValueError, FileNotFoundError) as exc:
-            return JSONResponse(status_code=404, content={"status": "group_memory_not_found", "error": str(exc)})
+    if mount_extension is not None:
+        mount_extension(app, bound_task)
 
     @app.post("/internal/mcp/reaction")
     async def add_reaction(

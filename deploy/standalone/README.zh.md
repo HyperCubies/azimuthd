@@ -2,9 +2,26 @@
 
 [English](README.md) · [中文文档目录](../../docs/README.zh.md)
 
-安装 Azimuthd 及 Slack 依赖。使用示例 JSON 作为模板，替换工作区、可执行文件和凭据文件路径。将 `cortex-config.example.json`、`slack-config.example.json`、`profile-preferences.v1.json` 分别配置到 `/srv/cortex/config.json`、`/srv/cortex/slack-adapter/config.json`、`/srv/cortex/profile-preferences.json`。创建 Slack 配置中引用的工作区和 Codex home，将 `workspace-template` 复制到工作区。使用其他配置位置时，设置 `CORTEX_CONFIG`。示例只启用选定的频道，不会启用全部已加入频道；确保仅服务用户能读取运行配置和凭据文件。
+先用 [应用清单](slack-app-manifest.yaml) 创建并安装 Slack 应用，启用 Socket Mode，
+邀请机器人加入目标频道。在服务账号下运行以下命令，把示例 ID 换成你的实际 ID。
+运行诊断和启动命令**之前**，将 `SLACK_APP_TOKEN` 和 `SLACK_BOT_TOKEN` 分别以
+`KEY=value` 形式保存到 `./cortex-data/slack.env`（权限 `0600`）。不要把令牌作为命令行参数。
 
-根据 [Slack 应用清单](slack-app-manifest.yaml)创建应用、启用 Socket Mode，并将安装好的应用邀请到目标频道。在服务用户的 `~/.config/cortex/slack.env` 填写应用令牌和机器人令牌。`cortex-setup-slack` 是仓库脚本，不是 wheel 命令。下载 [脚本](https://raw.githubusercontent.com/iceglint/azimuthd/v0.3.1/deploy/standalone/cortex-setup-slack)，在已安装 `azimuthd[slack]` 的虚拟环境运行 `python ./cortex-setup-slack --help`，正式运行时用 `CORTEX_CONFIG` 指向已准备好的 Core 配置。只授权明确选定的协作者管理共享服务器凭据，分别启动已配置的监听器和工作进程。
+```sh
+python -m pip install 'azimuthd[slack]'
+azimuthctl init --platform slack --data-dir ./cortex-data \
+  --team-id T_YOUR_TEAM --owner-user-id U_YOUR_USER \
+  --slack-bot-user-id U_YOUR_BOT --slack-channel-id C_YOUR_CHANNEL
+azimuthctl doctor --config ./cortex-data/config.json
+azimuthctl up --config ./cortex-data/config.json
+```
+
+`doctor` 核对本地输入和运行状态；`up` 托管 Core、Worker、独立监听及 Slack 宿主。
+监听启动时会向 Slack 验证机器人身份。配置由 `init` 生成，
+不需要 Git 检出或手写 JSON。也可通过 `--slack-credential-file` 选用已有凭据文件。
+示例 JSON 仅供手工迁移参考；它们的相对路径以进程工作目录为基准。
+
+`workspace-template` 复制到工作区。使用其他配置位置时，设置 `CORTEX_CONFIG`。示例只启用选定的频道，不会启用全部已加入频道；确保仅服务用户能读取运行配置和凭据文件。
 
 `workspace-template` 提供状态命令和无界面登录说明。使用已认证的执行后端前，先在选定频道用 `!help` 验证。
 
@@ -65,7 +82,7 @@ md-render render report.md --layout landscape -o ./images
 `azimuthctl serve` 在可用时自动启动本机渲染器、退出时回收；未安装仍能正常
 处理文本。端口默认由系统选取，也可用 `renderer_port` 固定。显式
 `renderer_url` 优先，`renderer_enabled: false` 则关闭自动启动。
-独立部署可用 `azimuthctl render serve --port 18186` 并为各 Slack/QQ
+独立部署可用 `azimuthctl render serve --port 18187` 并为各 Slack/QQ
 进程配置 `renderer_url`；Slack 局部公式默认发现同一份源码和运行时。
 
 默认 Compose 镜像仍不安装浏览器。可通过 `renderer_url` 接入私网渲染器，

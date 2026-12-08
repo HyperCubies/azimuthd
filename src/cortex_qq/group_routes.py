@@ -97,3 +97,34 @@ def candidate(raw, root, gid, *, action, access=None, mode=None, workspace=None,
                'workspace': route['workspace'], 'model': {k: spec[k] for k in ('harness', 'model', 'effort') if k in spec},
                'model_source': source, 'model_role': role}
     return document, preview, previous
+
+
+async def check_runtime(root, route):
+    """Read own native host health without posting into the group."""
+    import asyncio
+    import httpx
+
+    scope = route['scope']
+    socket = root.get('qq_' + scope + '_http_socket')
+    base_url = root.get('qq_' + scope + '_url')
+    if not (socket or base_url):
+        return 'route_validated_runtime_pending'
+    transport = httpx.AsyncHTTPTransport(uds=str(socket)) if socket else None
+    async with httpx.AsyncClient(base_url=base_url or 'http://localhost', transport=transport,
+                                 timeout=1.5, trust_env=False) as client:
+        for delay in (0, .5, 1.5):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                response = await client.get('/groups/' + route['group_id'] + '/health')
+                if response.is_success:
+                    result = response.json()
+                    if (result.get('group_id') == route['group_id'] and result.get('scope') == scope
+                            and all(result.get(k) == route.get(k) for k in ('session_mode', 'qq_thread_mode'))):
+                        if result.get('status') == 'degraded':
+                            return 'mounted_degraded'
+                        if result.get('intake_registered') is True:
+                            return 'mounted'
+            except (httpx.HTTPError, ValueError):
+                continue
+    return 'route_validated_runtime_pending'
