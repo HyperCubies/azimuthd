@@ -115,7 +115,7 @@ async def test_ingress_socket_operation_mcp_outbox_and_wire_revocation(tmp_path,
                 return response.text, response.is_error
             monkeypatch.setattr(tools, 'request', request)
             mcp = server(tools)
-            assert set(mcp.tools) == {'help', 'request', 'plugin'}
+            assert set(mcp.tools) == {'help', 'request', 'plugin', 'view_image'}
             result = await mcp.tools['plugin'][0]('search', ['青山'])
             assert not result.isError and json.loads(result.content[0].text)[0]['id'] == '1'
 

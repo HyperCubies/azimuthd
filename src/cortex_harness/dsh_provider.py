@@ -103,3 +103,12 @@ def route_provider(config: dict | None) -> str:
     if not value and isinstance(route, dict):
         value = route.get('provider')
     return str(value or DEFAULT_DSH_PROVIDER)
+
+
+def model_capabilities(spec, model, config):
+    """Explicit declarations; native ACP still has the final say."""
+    aliases = (spec.custom or {}).get('model_capacities') or {}
+    model_spec = aliases.get(model) or {}
+    configured = (config.get('dsh_model_capabilities') or {}).get(model) or {}
+    capabilities = {**model_spec, **configured}
+    return capabilities.get('input_modalities'), capabilities.get('reasoning_efforts')

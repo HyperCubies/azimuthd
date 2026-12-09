@@ -132,23 +132,27 @@ class SlackActivity(Indicators):
         if saved.get('unavailable'):return
         anchor=self.anchor(session,row)
         if not anchor:return
-        desired=EMOJI.get(state,'warning');active=set(saved.get('active',[]));confirmed=saved.get('confirmed')
-        if confirmed==desired and active=={desired}:return
-        active.add(desired);await checkpoint({'active':sorted(active)})
+        desired=None if state=='quiet_terminal' else EMOJI.get(state,'warning')
+        active=set(saved.get('active',[]));confirmed=saved.get('confirmed')
+        shown = {desired} if desired else set()
+        if confirmed==desired and active==shown:return
+        if desired:
+            active.add(desired);await checkpoint({'active':sorted(active)})
         payload={'channel':anchor[0],'timestamp':anchor[1]}
         try:
-            await self.reaction('reactions.add',harmless='already_reacted',name=desired,**payload)
-            for old in active-{desired}:await self.reaction('reactions.remove',harmless='no_reaction',name=old,**payload)
+            if desired:
+                await self.reaction('reactions.add',harmless='already_reacted',name=desired,**payload)
+            for old in active-shown:await self.reaction('reactions.remove',harmless='no_reaction',name=old,**payload)
         except CortexError as error:
             if error.code!='slack:message_not_found':raise
             await checkpoint({'unavailable':{'code':error.code}})
             return
-        await checkpoint({'active':[desired],'confirmed':desired})
+        await checkpoint({'active':sorted(shown),'confirmed':desired})
 
     def settled(self,session,row,state,saved):
         if not self.anchor(session,row) or saved.get('unavailable'):return True
-        desired=EMOJI.get(state,'warning')
-        return saved.get('confirmed')==desired and saved.get('active')==[desired]
+        desired=None if state=='quiet_terminal' else EMOJI.get(state,'warning')
+        return saved.get('confirmed')==desired and saved.get('active',[])==([desired] if desired else [])
 
     def _persisted_cards(self):
         out={}

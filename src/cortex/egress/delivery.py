@@ -6,14 +6,13 @@ from contextlib import contextmanager
 import fcntl
 import json
 from pathlib import Path
-import re
 from cortex.model_roles import pack_session
 from dataclasses import asdict,replace
 import time
 from ..store import dumps, sqlite_busy, without_busy_wait
 
 from ..contracts import CortexError, Part, ReadbackPending, Target, part_media_paths
-from ..rendering import is_markdown_image_part, normalize_qq_forward_meta
+from ..rendering import is_markdown_image_part
 from ..transport import media_boundary
 
 # Several backoff cycles for eventual consistency, below the 900s production
@@ -36,49 +35,9 @@ def _slack_work_thread_parts(parts):
     return (root, *body)
 
 
-_QQ_LINK = re.compile(
-    r'!?\[(?P<label>[^\]\n]*)\]\(<?(?P<md>https?://[^\s<>()]+)>?(?:[ \t]+["\x27][^"\x27\n]*["\x27])?\)'
-    r'|<(?P<slack>https?://[^\s<>|]+)(?:\|(?P<title>[^>\n]*))?>'
-    r'|(?P<bare>https?://[^\s<>\x60"\[\]()，。；！？、「」《》]+)',
-    re.IGNORECASE,
-)
-_INTERNAL_SLACK = re.compile(r'https?://app\.slack\.com/(?:archives|client)/[^/?#]', re.IGNORECASE)
-_BARE_LINK_TEXT_END = re.compile(r'[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]')
-
-
-def _qq_display_text(text):
-    """Keep usable links and prose, but not Slack workspace coordinates in links."""
-    def project(match):
-        url = match['md'] or match['slack'] or match['bare']
-        if not _INTERNAL_SLACK.match(url):
-            return match[0]
-        if match['bare']:
-            end = _BARE_LINK_TEXT_END.search(url)
-            prefix = url[:end.start()] if end else url
-            return url[len(prefix.rstrip('.,;:!?')):]
-        label = match['label'] or match['title'] or ''
-        return _qq_display_text(label) if label else ''
-
-    return _QQ_LINK.sub(project, text)
-
-
-def _qq_display_parts(parts):
-    visible = []
-    for part in parts:
-        if part.kind in {'text', 'markdown'}:
-            cleaned = _qq_display_text(part.text)
-            if cleaned != part.text:
-                if not cleaned.strip():
-                    continue
-                part = replace(part, text=cleaned)
-        visible.append(part)
-    # A URL-only message cannot go to the transport as an empty payload.
-    return tuple(visible) or (Part('text', text='此处无可直接打开的内容。'),)
-
-
 class Delivery:
     def __init__(self, store, providers, *, incident_sink=None, max_attempts=20, session_bindings=None,
-                 renderer_url=None, state_dir=None, live_policy=None):
+                 renderer_url=None, state_dir=None, live_policy=None, bound_actions=None):
         self.store, self.providers = store, providers
         self.incident_sink = incident_sink
         limits = max_attempts.values() if isinstance(max_attempts, dict) else (max_attempts,)
@@ -90,6 +49,7 @@ class Delivery:
         self.state_dir = state_dir
         self.media_config = {}
         self.live_policy = live_policy
+        self.bound_actions = dict(bound_actions or {})
         self.wake = asyncio.Event()
         self.stop = asyncio.Event()
 
@@ -150,6 +110,11 @@ class Delivery:
             fresh=(factory(base,target,model_choice) if model_choice is not None else factory(base,target)) if factory else derive_session(self.store,base,target,model_choice,reuse_target=True)
         source_sid = str(delivery.get('source_session') or '').strip()
         extra_cfg: dict = {}
+        origin = request.get('origin_wakeup')
+        if origin:
+            extra_cfg['origin_wakeup'] = {**origin, 'delivery_id': delivery['delivery_id']}
+            if fresh.config.get('origin_wakeup') not in (None, extra_cfg['origin_wakeup']):
+                raise CortexError('wakeup_recipient_binding_conflict', category='routing')
         if (not request.get('lead_handoff') and delivery.get('mode') == 'c2c' and source_sid and source_sid != fresh.session_id
                 and not source_sid.startswith('companion:') and not fresh.config.get('c2c_parent_session_id')):
             extra_cfg['c2c_parent_session_id'] = source_sid
@@ -211,6 +176,9 @@ class Delivery:
                     saved_data['config'] = saved_cfg
                     self.store.db.execute('UPDATE sessions SET data=? WHERE session_id=?',
                                           (dumps(saved_data), fresh.session_id))
+            if origin:
+                self.store.db.execute('UPDATE wakeup_origins SET recipient_session=? WHERE delivery_id=?',
+                                      (fresh.session_id, delivery['delivery_id']))
             request={**request,'thread_bound':True,'target_session':fresh.session_id}
             self.store.db.execute('UPDATE deliveries SET target=?,request=?,version=version+1 WHERE delivery_id=?',
                                   (dumps(asdict(target)),dumps(request),delivery['delivery_id']))
@@ -326,9 +294,34 @@ class Delivery:
                         c2c_probe = self.store.session(request['template_session'])
                     except KeyError:
                         c2c_probe = None
+            timer_opening = opening and request.get('system_notice') == 'wakeup_timer'
+            if timer_opening:
+                if (c2c_probe is None or c2c_probe.config.get('public')
+                        or (target.platform == 'qq' and c2c_probe.config.get('qq_thread_mode') != 'coordinator')):
+                    raise CortexError('timer_target_binding_changed', category='routing')
+                if root := request.get('same_workspace_root'):
+                    if (str(Path(c2c_probe.workspace).resolve()) != root
+                            or str(Path(self.store.session(request['origin_wakeup']['origin_session']).workspace).resolve()) != root):
+                        raise CortexError('timer_target_binding_changed', category='routing')
+                if not self.store.db.execute(
+                        'SELECT 1 FROM wakeup_origins WHERE delivery_id=?', (delivery_id,)).fetchone():
+                    content = None
+                    if brief := request.get('brief_path'):
+                        from ..wakeups import capture_thread_brief
+                        source_root, target_root = request['brief_workspaces']
+                        if str(Path(c2c_probe.workspace).resolve()) != target_root:
+                            raise CortexError('timer_target_binding_changed', category='routing')
+                        try:
+                            content = capture_thread_brief(brief, source_root, target_root)
+                        except ValueError as exc:
+                            raise CortexError(str(exc), category='routing') from exc
+                    with self.store.tx():
+                        self.store.db.execute('INSERT OR IGNORE INTO wakeup_origins(delivery_id,brief) VALUES(?,?)',
+                                              (delivery_id, content))
             hide_c2c_push = await self._should_hide_c2c_push(delivery, target, provider, c2c_probe) if delivery['mode'] == 'c2c' else False
             if not delivery['prepared']:
-                qq_display = target.platform == 'qq' and delivery['mode'] == 'display'
+                from .audience import Audience, project_human, visibility
+                from ..rendering import normalize_qq_forward_meta
                 session=replace(self.store.session(delivery['source_session']),target=target)
                 root_cfg=getattr(provider,'root_config',None) or {}
                 fallback_renderer=self.renderer_url or root_cfg.get('renderer_url')
@@ -344,20 +337,27 @@ class Delivery:
                         cfg['artifact_dir']=str(Path(fallback_state_dir)/'artifacts'/session.session_id.replace('/','_'))
                     if isinstance(request,dict) and request.get('qq_forward'):
                         cfg['_delivery_qq_forward']=True
-                    if isinstance(request,dict) and request.get('qq_forward_meta'):
-                        meta=normalize_qq_forward_meta(request['qq_forward_meta']) if qq_display else request['qq_forward_meta']
-                        cfg['_delivery_qq_forward_meta']=(
-                            {k: [_qq_display_text(s) for s in v] if k == 'news' else _qq_display_text(v)
-                             for k,v in meta.items()} if qq_display and meta else meta)
                     session=replace(session,config=cfg)
                 original=tuple(Part(**p) for p in delivery['parts'])
                 visible = (_slack_work_thread_parts(original)
                            if target.platform == 'slack' and new_thread_req and delivery['mode'] == 'c2c'
                            else original)
+                if timer_opening and target.platform == 'slack' and c2c_probe.config.get('semi_public'):
+                    # A native root is needed for the Slack thread; the work
+                    # brief belongs in the agent Inbox, not in the shared IM.
+                    visible = (original[0],)
                 if isinstance(request, dict) and request.get('lead_forwarded_from'):
                     visible = (Part('markdown', text=f"接棒转发：[原主导帖]({request['lead_forwarded_from']})"), *visible)
-                if qq_display:
-                    visible = _qq_display_parts(visible)
+                if not hide_c2c_push:
+                    audience_session = source_session if source_session.target == target else c2c_probe
+                    if audience_session is None and self.session_bindings:
+                        audience_session = self.session_bindings.template(target)
+                    meta = normalize_qq_forward_meta(request['qq_forward_meta']) if (
+                        isinstance(request, dict) and request.get('qq_forward_meta')) else None
+                    visible, meta = project_human(
+                        visible, meta, Audience(target, source_session.target, visibility(audience_session)))
+                    if meta:
+                        session = replace(session, config={**session.config, '_delivery_qq_forward_meta': meta})
                 forced=isinstance(request,dict) and request.get('legacy_reconstruction')=='markdown_images_full'
                 transform=getattr(provider,'prepare_parts',None)
                 planned=original if hide_c2c_push else (await transform(target,visible,session=session,force_markdown_images=forced) if transform and not (isinstance(request,dict) and request.get('replace_message_id')) else visible)
@@ -459,7 +459,22 @@ class Delivery:
                             try:
                                 if self.live_policy is None:
                                     raise PermissionError('task_policy_unavailable')
-                                self.live_policy.require(origin, authority['capability'], target=target)
+                                snapshot = authority.get('binding')
+                                if snapshot is not None:
+                                    from ..managed_actions import check_action_files
+                                    action = self.bound_actions.get(snapshot['binding_id'])
+                                    if (action is None or action.encode() != snapshot or action.target != target
+                                            or asdict(action.source_target) != delivery['source_target']):
+                                        raise PermissionError('task_capability_denied')
+                                    originals = tuple(Part(**p) for p in request['original_parts'])
+                                    if any(p.kind not in action.allowed_parts for p in originals):
+                                        raise PermissionError('task_capability_denied')
+                                    check_action_files(source_session, originals)
+                                    with self.live_policy.commit(origin, authority['capability'],
+                                                                 target=action.source_target):
+                                        self.live_policy._require(origin, action.capability, target=action.source_target)
+                                else:
+                                    self.live_policy.require(origin, authority['capability'], target=target)
                             except PermissionError as exc:
                                 raise CortexError(str(exc), category='authorization',
                                                   retryable=str(exc) == 'task_policy_unavailable') from None
@@ -625,6 +640,12 @@ class Delivery:
             self.store.set_delivery(delivery_id, state, error=error, delay=delay)
             self.store.incident('delivery:'+delivery_id,error)
             if state == 'delivery_failed':
+                if operation == 'inspect' or error.get('readback_only'):
+                    from ..notices import Notice, project_notice
+                    project_notice(self.store, Notice(
+                        'delivery_readback', error['code'], None, target, {'delivery_id': delivery_id}),
+                        source_session=delivery['source_session'], key='delivery-readback:' + delivery_id,
+                        projection='local_only')
                 await self._report(delivery, error)
         finally:
             if boundary_token is not None:

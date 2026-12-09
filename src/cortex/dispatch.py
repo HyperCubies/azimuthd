@@ -47,6 +47,8 @@ class Dispatcher:
     def __init__(self,store,pool,*,worker_config=None,factory='cortex.runner:WorkerHandler',bindings=None):
         self.store,self.pool=store,pool
         self.config={'db_path':store.path,**(worker_config or {})}
+        from .live_policy import policy_from_config
+        self.live_policy = policy_from_config(self.config)
         self.factory=factory; self.jobs={}; self.stop=asyncio.Event();self.capacity_due={}
         self.submissions={};self.worker_failures={}
         self.controls={}
@@ -191,18 +193,18 @@ class Dispatcher:
         self.ledger.stage('turn:' + turn_id, self.store.incident, 'turn:' + turn_id, error)
         self.ledger.flush(defer_busy=True)
         effective_target = target or session.target
-        if should_post_session_notice(session):
-            notice_text = (
-                f'⚠️ {error["detail"]}'
-                if error['code'] == 'session_oom_killed'
-                else f'⚠️ Cortex 执行域异常中断（worker_lost）：当前轮未完成且未自动重放。'
-            )
-            Egress(self.store).send(
-                session.session_id,
-                'worker-lost:' + turn_id,
-                effective_target,
-                (Part('text', text=notice_text),),
-            )
+        from .notices import Notice, notice_projection, project_notice
+        notice_text = (
+            f'⚠️ {error["detail"]}'
+            if error['code'] == 'session_oom_killed'
+            else '⚠️ Cortex 执行域异常中断（worker_lost）：当前轮未完成且未自动重放。'
+        )
+        project_notice(self.store, Notice('worker_lost', error['code'], turn_id, effective_target,
+                                         {'incident': 'turn:' + turn_id}), source_session=session.session_id,
+                       key='worker-lost:' + turn_id, summary=notice_text,
+                       projection=notice_projection(session, target=effective_target, policy=self.live_policy,
+                                                    default='user_summary' if should_post_session_notice(session)
+                                                    else 'local_only'))
         parent_summary = (
             f'🚨 [Cortex 子线程异常终止] 子线程 `{session.session_id}` 在轮次 `{turn_id}` 发生 `{error["code"]}` 已中断：'
             f'{error["detail"]}\n'
@@ -237,15 +239,19 @@ class Dispatcher:
             if not self.store.fail_turn(turn_id, error, unknown=error['uncertain']):
                 return
             self.store.incident('turn:' + turn_id, error)
-            if should_post_session_notice(session):
-                row = self.store.db.execute('SELECT target FROM turns WHERE turn_id=?', (turn_id,)).fetchone()
-                target = Target(**json.loads(row['target'])) if row['target'] else session.target
-                message = (
-                    '⚠️ Cortex 本轮在模型启动前失败，未自动重试。'
-                    if prestart else '⚠️ Cortex 本轮未能确认执行结果，未自动重放。'
-                )
-                Egress(self.store).send(session.session_id, 'turn-error:' + turn_id, target,
-                                        (Part('text', text=message),))
+            from .notices import Notice, notice_projection, project_notice
+            row = self.store.db.execute('SELECT target FROM turns WHERE turn_id=?', (turn_id,)).fetchone()
+            target = Target(**json.loads(row['target'])) if row['target'] else session.target
+            message = (
+                '⚠️ Cortex 本轮在模型启动前失败，未自动重试。'
+                if prestart else '⚠️ Cortex 本轮未能确认执行结果，未自动重放。'
+            )
+            project_notice(self.store, Notice('worker_lost', error['code'], turn_id, target,
+                                             {'incident': 'turn:' + turn_id}), source_session=session.session_id,
+                           key='turn-error:' + turn_id, summary=message,
+                           projection=notice_projection(session, target=target, policy=self.live_policy,
+                                                        default='user_summary' if should_post_session_notice(session)
+                                                        else 'local_only'))
             log.warning('Settling turn %s for %s: %s (%s)', turn_id, session.session_id, error['code'], error['detail'])
 
         self.ledger.stage(('run-settlement', turn_id), settle)

@@ -247,6 +247,13 @@ class TaskTools:
         return result
 
     def historical_image(self, reference):
+        if self.bound_platform()[1]:
+            result, failed = self.request('POST', '/cortex/v1/operation',
+                                          {'operation': 'media.read', 'payload': {'reference': reference}})
+            if failed:
+                raise ValueError(result)
+            part = next(p for p in json.loads(result)['parts'] if p['kind'] == 'image')
+            return ImageContent(type='image', mimeType=part['media_type'], data=part['data']), None
         # Reuse the same bound media endpoint, authorization and transfer budget
         # as an explicit download. The caller cannot supply a local path.
         if not re.match(r'\A-?[0-9]+(?:/[^:{}\s]+)?:[0-9]+(?::|\Z)', reference):
@@ -394,7 +401,7 @@ def server(tools=None):
             if image_index is not None:
                 raise ValueError('Use either reference or image_index')
             image, path = tools.historical_image(reference)
-            detail = f' Downloaded local path: {path}'
+            detail = f' Downloaded local path: {path}' if path else ''
         else:
             image = tools.view_image(0 if image_index is None else image_index)
             detail = ''
@@ -412,6 +419,12 @@ def server(tools=None):
     if managed:
         for name in ('published_service', 'input_images', 'view_image'):
             del mcp.tools[name]
+
+        @mcp.tool()
+        def view_image(reference: str) -> CallToolResult:
+            """See an image by the opaque reference issued by this conversation's adapter."""
+            image, _ = tools.historical_image(reference)
+            return CallToolResult(content=[image])
     if tools is None:
         # An unbound instance is introspection only, including direct tools/call.
         def unbound(**_):

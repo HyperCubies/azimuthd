@@ -10,6 +10,12 @@ from typing import Callable, Mapping
 
 
 @dataclass(frozen=True)
+class PolicyField:
+    """A behavior-only JSON Schema (Draft 2020-12), owned by one adapter."""
+    value_schema: dict
+
+
+@dataclass(frozen=True)
 class PlatformAdapter:
     name: str
     validate_routes: Callable | None = None
@@ -27,6 +33,13 @@ class PlatformAdapter:
     commentary_sink: Callable | None = None
     # receipt name -> (configuration key, callable(source configuration, epoch))
     ticks: Mapping[str, tuple[str, Callable]] = field(default_factory=dict)
+    policy_fields: Mapping[str, PolicyField] = field(default_factory=dict)
+    # Host-owned resolution from the current binding to a scheduled session.
+    job_binding: Callable | None = None
+    display_references: Callable | None = None
+    resolve_display_ref: Callable | None = None
+    present_human: Callable | None = None
+    member_preferences: Callable | None = None
 
 
 _registry = {name: PlatformAdapter(name) for name in ('mock', 'cli', 'slack', 'qq')}
@@ -68,7 +81,10 @@ def activate(name):
     extension = _extensions().get(name)
     if extension:
         try:
-            return register(extension.load())
+            adapter = extension.load()
+            if adapter.name != name:
+                raise ValueError(f'platform entry point {name} returned a different platform')
+            return register(adapter)
         except ModuleNotFoundError as exc:
             if exc.name != extension.module.partition('.')[0]:
                 raise

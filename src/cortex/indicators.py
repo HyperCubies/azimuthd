@@ -179,6 +179,10 @@ class Indicators:
                         self.store.db.execute("UPDATE imports SET dest_id=? WHERE source=? AND kind='indicator' AND source_id=?",(dumps(saved),self.source,intent['source_id']))
                         self.store.db.execute("DELETE FROM imports WHERE source=? AND kind='indicator' AND source_id=?",(self.source,child_id))
             state,terminal=self.outcome(row)
+            if terminal and state in {'failed', 'unknown'}:
+                from .notices import fault_is_local_only
+                if fault_is_local_only(self.store, session, dict(row)):
+                    state = 'quiet_terminal'
             if terminal and not saved.get('terminal_since'):
                 saved['terminal_since']=time.time()
                 self._write("UPDATE imports SET dest_id=? WHERE source=? AND kind='indicator' AND source_id=?",(dumps(saved),self.source,intent['source_id']))

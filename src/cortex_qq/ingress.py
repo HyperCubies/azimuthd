@@ -390,10 +390,13 @@ class QQIngress:
             from cortex.update.im_commands import owner
             submit_source_context['actor_role'] = ('owner' if owner(
                 session.config, event.get('sender_id'), platform='qq') else 'collaborator')
+        from cortex.contracts import AuthorInput
         result=await self.core.submit(MessageRequest(target=submit_target,session_id=session.session_id if session else None,
             parts=text_parts+prepared,references=refs,mode=mode),
             context=IngressContext(source_key='qq:'+str(group)+':'+str(message_id),actor=str(event.get('sender_id') or ''),
-                source_context=submit_source_context),session=session)
+                source_context=submit_source_context,
+                author_input=AuthorInput(clean_body, reply_prefix) if session and
+                'managed_capabilities' in session.config else None),session=session)
         return result.item_id
 
     async def submit(self,payload,*,origin_source=None):

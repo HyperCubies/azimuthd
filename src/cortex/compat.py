@@ -100,6 +100,8 @@ class Bridge:
             elif value.get('share_ts'):
                 messages.append({**value, 'ts': value['share_ts']})
         raw = json.loads(turn['result']) if turn and turn['result'] else {'parts': sent['parts']}
+        if raw.get('summary', {}).get('kind') == 'turn_audit':
+            raw = {'parts': sent['parts']}
         return {'state': 'completed', 'text': '\n\n'.join(p.get('text', '') for p in raw['parts'] if p.get('text')),
                 'messages': messages, 'delivery_id': delivery[0], 'no_reply': False}
 

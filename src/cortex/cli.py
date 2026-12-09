@@ -508,7 +508,15 @@ def main(argv=None):
         sp.add_argument("--config", type=Path, default=Path(os.environ.get("CORTEX_CONFIG", DEFAULT_CONFIG)))
 
     wt_p = watch_sub.add_parser("timer", help="Arm a one-shot or lifecycle-bound periodic post-turn timer")
-    wt_p.add_argument("--delay", dest="delay_seconds", type=float, required=True, help="Seconds from now until wakeup")
+    timing = wt_p.add_mutually_exclusive_group(required=True)
+    timing.add_argument("--delay", dest="delay_seconds", help="Seconds or duration (30m, 24h, 2d, 1h30m)")
+    timing.add_argument("--at", help="Future ISO-8601 date/time; timestamps without offset are UTC")
+    wt_p.add_argument("--new-thread", action="store_true", help="One-shot C2C to a new Slack or QQ coordinator thread")
+    wt_p.add_argument("--title", help="Title of the new thread")
+    wt_p.add_argument("--brief-path", help="Startup document path inside the source and destination workspace")
+    wt_p.add_argument("--channel", help="Destination channel ID (current platform), or slack:ID / qq:ID")
+    wt_p.add_argument("--harness")
+    wt_p.add_argument("--model")
     wt_p.add_argument("--message", "-m", required=True, help="Wakeup prompt/context delivered when timer fires")
     wt_p.add_argument("--key", dest="request_key", default=None, help="Idempotent request_key (defaults to timer:<hash>)")
     wt_p.add_argument("--cancel-on-user-turn", action="store_true", help="Auto-cancel if owner sends a new user message first")
@@ -555,6 +563,12 @@ def main(argv=None):
     wl_p.add_argument("--json", action="store_true", help="Original full JSON output")
     _add_watch_common(wl_p)
 
+    wb_p = watch_sub.add_parser("brief", help="Read this thread's delivered startup document snapshot")
+    wb_p.add_argument("--api-url", default=os.environ.get("CORTEX_API_BASE_URL", "http://127.0.0.1:18184"))
+    wb_p.add_argument("--token", default=os.environ.get("CORTEX_TASK_TOKEN", ""))
+    wb_p.set_defaults(session_id=None, service="")
+    wb_p.add_argument("--json", action="store_true")
+
     wx_p = watch_sub.add_parser("cancel", help="Cancel an armed wakeup by request_key or wakeup_id")
     wx_p.add_argument("key_or_id", help="request_key or wakeup_id")
     _add_watch_common(wx_p)
@@ -569,7 +583,8 @@ def main(argv=None):
     serve_cmd = sub.add_parser("serve", help="Run standalone Core and manage an installed local renderer")
     serve_cmd.add_argument("--config", type=Path)
     from .adapters import mock_cli
-    for module in (policy_packs, dream_cli, plugins_cli, events_cli, onboarding, mock_cli, render_cli, update_cli, route_cli):
+    from .preferences import cli as pref_cli
+    for module in (policy_packs, dream_cli, plugins_cli, events_cli, onboarding, mock_cli, render_cli, update_cli, route_cli, pref_cli):
         module.register(sub)
     args = parser.parse_args(argv)
     if args.command == "serve":
@@ -661,27 +676,54 @@ def main(argv=None):
                 from .watch_view import format_watch_list
                 print(format_watch_list(res["wakeups"]))
                 return
+        elif args.watch_action == "brief":
+            res = _call_wakeup_http("GET", "/cortex/v1/wakeups/origin/brief")
+            if not args.json:
+                print(res["document"], end="" if res["document"].endswith("\n") else "\n")
+                return
         elif args.watch_action == "cancel":
             qs = ("?session_id=" + urllib.parse.quote(target_sid, safe="")) if target_sid else ""
             res = _call_wakeup_http("DELETE", "/cortex/v1/wakeups/" + urllib.parse.quote(args.key_or_id, safe="") + qs)
         elif args.watch_action == "timer":
-            rkey = args.request_key or ("timer:" + hashlib.sha1(f"{args.delay_seconds}:{args.message}".encode("utf-8")).hexdigest()[:12])
-            body = {
-                "request_key": rkey,
-                "kind": "timer",
-                "spec": {
-                    "delay_seconds": args.delay_seconds,
-                    "message": args.message,
-                    "cancel_on_user_turn": bool(args.cancel_on_user_turn),
-                    "input_mode": args.input_mode,
-                },
+            from .wakeups import parse_timer_at, parse_timer_delay
+            try:
+                due = parse_timer_at(args.at) if args.at is not None else None
+                if due is not None and due <= time.time():
+                    raise ValueError('timer_due_must_be_future')
+                delay = parse_timer_delay(args.delay_seconds) if due is None else None
+            except ValueError as exc:
+                wt_p.error(str(exc))
+            extra = {name: getattr(args, name) for name in ('title', 'brief_path', 'harness', 'model')
+                     if getattr(args, name) is not None}
+            if not args.new_thread and (extra or args.channel is not None):
+                wt_p.error('--title/--brief-path/--harness/--model/--channel require --new-thread')
+            if args.channel is not None:
+                platform, sep, channel = args.channel.partition(':')
+                if not sep:
+                    channel = platform
+                    platform = (target_sid or os.environ.get('CORTEX_SESSION_ID', '')).split(':', 1)[0]
+                if platform not in {'slack', 'qq'} or not channel:
+                    wt_p.error('use --channel slack:ID or qq:ID if the current platform is unknown')
+                extra['target'] = {'platform': platform, 'channel': channel}
+            spec = {
+                **({'due_at': due} if due is not None else {'delay_seconds': delay}),
+                'message': args.message,
+                'cancel_on_user_turn': args.cancel_on_user_turn,
+                'input_mode': args.input_mode,
+                **extra,
             }
-            for field in ("interval_seconds", "max_fires", "until_child_session_id", "until_unit_name", "label"):
+            if args.new_thread:
+                spec['destination'] = 'new_thread'
+                if any(getattr(args, name) is not None for name in ('interval_seconds', 'until_child_session_id',
+                                                                    'until_unit_name', 'label')) or args.max_fires not in (None, 1):
+                    wt_p.error('--new-thread is for one-shot timers')
+            for field in ('interval_seconds', 'max_fires', 'until_child_session_id', 'until_unit_name', 'label'):
                 if (value := getattr(args, field)) is not None:
-                    body["spec"][field] = value
-            if not args.request_key and args.interval_seconds is not None:
-                identity = json.dumps(body["spec"], sort_keys=True)
-                body["request_key"] = "timer:" + hashlib.sha1(identity.encode()).hexdigest()[:12]
+                    spec[field] = value
+            identity = (f'{delay}:{args.message}' if due is None and not args.new_thread and args.interval_seconds is None
+                        else json.dumps(spec, sort_keys=True))
+            rkey = args.request_key or ('timer:' + hashlib.sha1(identity.encode()).hexdigest()[:12])
+            body = {'request_key': rkey, 'kind': 'timer', 'spec': spec}
             if target_sid:
                 body["session_id"] = target_sid
             res = _call_wakeup_http("POST", "/cortex/v1/wakeups", body)

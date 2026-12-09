@@ -27,7 +27,7 @@ Azimuthd installed in your environment:
 
 ```sh
 plugins="$PWD/examples/plugins"
-export PATH="$plugins/reading-reuse:$plugins/independent-review:$PATH"
+export PATH="$plugins/reading-reuse:$plugins/independent-review:$plugins/deferred-revisit:$PATH"
 workspace="$(mktemp -d)"
 
 azimuthctl plugins list --plugins-dir "$plugins" --controller-id local --access-tier private
@@ -36,6 +36,7 @@ azimuthctl plugins verify --plugins-dir "$plugins" --controller-id local --acces
 
 azimuth-reading-reuse stats --workspace "$workspace"
 azimuth-independent-review dispatch --dry-run --title "Example" --draft "Review this change."
+azimuth-revisit schedule --workspace "$workspace" --dry-run --in 48h --title "Follow up" --goal "Verify the result"
 ```
 
 `list` shows the eligible manifest operations, `sync` projects the catalog
@@ -47,7 +48,7 @@ examples-only sync can replace cards from a previous projection. Projection
 does not install binaries or grant permission. Use the PATH configured for
 the actual runner when installing its commands.
 
-## Two patterns to copy
+## Three patterns to copy
 
 - [Reading reuse](../examples/plugins/reading-reuse/): store only completed
   reading in SQLite. Filter by workspace even in a shared database. Validate
@@ -61,7 +62,11 @@ the actual runner when installing its commands.
   `display` for a verdict that should not wake the requester and `c2c` when
   the requester must handle findings. A delivery ID is not a delivery receipt.
 
-Both examples use only Python's standard library. They ship with the source
+- [Deferred revisit](../examples/plugins/deferred-revisit/): use a durable
+  timer to open a fresh thread with a startup document. Keep the round limit
+  and workflow state in the local ledger, not in Core.
+
+All three examples use only Python's standard library. They ship with the source
 tree (including the source archive), and are not installed into the wheel or
 enabled by `azimuthctl init`. Treat generated prompts as documentation, not
 permission checks. For managed invocation, the host authorizes the actual

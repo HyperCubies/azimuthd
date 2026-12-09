@@ -75,14 +75,14 @@ class Egress:
         self.store = store
 
     def _send(self, source_session, request_key, target, parts, mode='display', request=None,
-              source_target=None, prepared=False, *, integration_jobs=()):
+              source_target=None, prepared=False, *, integration_jobs=(), frozen_provenance=None):
         existing=self.resolve_retry(source_session,request_key,target,parts,mode=mode,request=request)
         if existing:return existing
         payload = dumps([asdict(p) for p in parts])
         target_json = dumps(asdict(target))
         now, delivery_id = time.time(), uid()
         if mode == 'c2c':
-            from ..slack_identity import delivery_provenance
+            from ..slack_identity import C2C_PROVENANCES, delivery_provenance
             if isinstance(request, dict):
                 request = dict(request)
             else:
@@ -91,6 +91,11 @@ class Egress:
             if integration_jobs:
                 from ..integration import escalation_provenance
                 provenance = escalation_provenance(self.store, integration_jobs)
+            elif frozen_provenance is not None:
+                # Only host code can supply a provenance captured at admission.
+                if frozen_provenance not in C2C_PROVENANCES:
+                    raise ValueError('invalid_frozen_c2c_provenance')
+                provenance = frozen_provenance
             else:
                 provenance = delivery_provenance(self.store, source_session, request)
             request['c2c_provenance'] = provenance
@@ -115,7 +120,8 @@ class Egress:
 
     def send(self, source_session: str, request_key: str, target: Target, parts: tuple[Part, ...], *,
              mode: Literal['display', 'c2c'] = 'display', request=None,
-             source_target: Target | None = None, prepared: bool = False, integration_jobs=()) -> str:
+             source_target: Target | None = None, prepared: bool = False, integration_jobs=(),
+             frozen_provenance: str | None = None) -> str:
         if not parts:
             raise ValueError('empty outbound message')
         if mode not in {'display', 'c2c'}:
@@ -125,7 +131,7 @@ class Egress:
                      'original_parts':request.get('original_parts',[asdict(p) for p in parts])}
         with self.store.tx():
             return self._send(source_session, request_key, target, parts, mode, request,
-                              source_target, prepared, integration_jobs=integration_jobs)
+                              source_target, prepared, integration_jobs=integration_jobs, frozen_provenance=frozen_provenance)
 
     def resolve_retry(self, source_session: str, request_key: str, target: Target | None,
                       parts: tuple[Part, ...], *, mode='display', request=None,

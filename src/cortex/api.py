@@ -15,7 +15,7 @@ from typing import Literal
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .contracts import CortexError, Part, Target, part_media_paths
 from . import scoped_message_producer
@@ -619,12 +619,21 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             await permitted(context, session.target, body.operation, session_id=session.session_id)
             adapter = activate(session.target.platform)
             operations = adapter.task_operations(store, session) if adapter and adapter.task_operations else {}
+            if adapter and adapter.job_binding:
+                from .managed_jobs import job_operations
+                operations = {**operations, **job_operations(store, session)}
+            if session.config.get('member_preferences') or adapter and adapter.member_preferences:
+                from .member_preferences import binding_for, member_operations
+                if binding := binding_for(session):
+                    operations = {**operations, **member_operations(binding)}
             try:
                 controls = getattr(app.state, 'qq_managed_controls', None)
                 if controls and session.target.platform == 'qq' and body.operation in controls:
                     return await controls[body.operation](x_cortex_task, body.payload)
-                result = ManagedActions(store, getattr(delivery, 'live_policy', None), delivery).invoke(
-                    context, session, body.operation, body.payload, operations)
+                actions = ManagedActions(store, getattr(delivery, 'live_policy', None), delivery)
+                if body.operation == 'media.read':
+                    return await actions.read_media(context, session, body.payload, operations)
+                result = actions.invoke(context, session, body.operation, body.payload, operations)
                 if controls and session.target.platform == 'qq' and body.operation == 'catalog':
                     result['operations'].extend(await app.state.qq_managed_catalog(x_cortex_task))
                 return result
@@ -644,10 +653,72 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             raise HTTPException(404,detail={'code':'adapter_operation_unavailable'})
         return await provider.operation(context,session,body.operation,body.payload)
 
+    async def bind_c2c(body, context, source, target, request, *, delayed=False):
+        template_factory=getattr(session_bindings,'template',None)
+        channel_template=(template_factory(Target(target.platform,target.channel))
+            if template_factory and target.platform in {'slack','qq'} and body.destination=='new_thread' else None)
+        if delayed and channel_template and channel_template.config.get('public'):
+            raise HTTPException(403, detail={'code': 'public_wakeup_target'})
+        if channel_template is not None and channel_template.config.get('public'):
+            channel_template=None
+        matches=([channel_template] if channel_template else
+            [s for s in store.route_sessions() if not s.config.get('ephemeral') and s.target==target])
+        cutover_route = (route_table.route(target.platform, target.channel)
+                         if route_table and target.platform in {'slack','qq'} else None)
+        if (not channel_template and session_bindings and
+                ((cutover_route or {}).get('workspace_generation') or
+                 any(s.config.get('workspace_generation') for s in matches))):
+            binding = session_bindings.resolve(target)
+            matches = [binding] if binding else []
+            if binding:
+                request.update(target_session=binding.session_id, source_turn_id=context['task_id'])
+        # Core-created threads already own their exact binding;
+        # the legacy router may only know the channel session.
+        if not matches and session_bindings and target.platform in {'slack','qq'}:
+            session_bindings.resolve(target)
+            matches=[s for s in store.route_sessions() if not s.config.get('ephemeral') and s.target==target]
+        if (target.platform=='slack' and not matches
+                and (not scoped_service or context.get('caller_service') != scoped_service)):
+            matches=[s for s in store.route_sessions() if not s.config.get('ephemeral')
+                     and s.target==Target('slack',target.channel)
+                     and (body.destination=='new_thread' or s.config.get('session_scope','channel')=='channel')]
+        if target.platform=='qq' and body.destination=='new_thread':
+            if not matches:
+                matches=[s for s in store.route_sessions() if not s.config.get('ephemeral')
+                         and s.target==Target('qq',target.channel)]
+            matches=[s for s in matches if not s.config.get('public')]
+        if len(matches)!=1:
+            raise HTTPException(409,detail={'code':'c2c_target_session_not_unique_or_public'})
+        if delayed:
+            base = matches[0]
+            if base.config.get('public'):
+                raise HTTPException(403, detail={'code': 'public_wakeup_target'})
+            if target.platform == 'qq' and base.config.get('qq_thread_mode') != 'coordinator':
+                raise HTTPException(422, detail={'code': 'new_thread_requires_qq_coordinator'})
+        if body.destination=='new_thread':
+            if channel_template:
+                request['channel_binding']={'target':asdict(channel_template.target),'workspace':channel_template.workspace}
+            else:
+                request['template_session']=matches[0].session_id
+            from .model_selection import resolve_spawn_choice,default_choice
+            choice=await resolve_spawn_choice(store,matches[0],target=target,model=body.model,harness=body.harness,catalog=catalog)
+            if (choice is None and source.target.platform == target.platform == 'qq'
+                    and target.channel == source.target.channel
+                    and source.config.get('qq_thread_mode') == 'coordinator'):
+                from .model_roles import as_choice, role_spec
+                roles = route_table.data['model_roles'] if route_table else source.config.get('model_roles') or {}
+                role = 'worker' if 'worker' in roles else 'default'
+                spec = role_spec({'model_roles': roles}, role)
+                choice = as_choice(spec, 'model_roles:' + role, role)
+            request['model_choice']=choice or default_choice(store,matches[0],target)
+        elif matches[0].target!=target:
+            request['target_session'] = matches[0].session_id
+        return matches[0]
+
     async def submit(body, context):
         from .egress.native_quote import FORWARD_KEY_PREFIX, FORWARD_PART_PREFIX
         if (body.request_key.startswith(FORWARD_KEY_PREFIX)
-                or body.request_key.startswith(('lead-handoff:', 'lead-handoff-guide:', 'lead-handoff-human:'))
+                or body.request_key.startswith(('lead-handoff:', 'lead-handoff-guide:', 'lead-handoff-human:', 'wakeup-timer:'))
                 or any(p.source.startswith(FORWARD_PART_PREFIX) for p in body.parts)):
             raise HTTPException(422, detail={'code': 'internal_output_fields_forbidden'})
         source=store.session(context['session_id'])
@@ -776,57 +847,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                                 except FileError as exc:
                                     raise HTTPException(exc.status, detail={'code': exc.code}) from None
                 if body.mode=='c2c':
-                    template_factory=getattr(session_bindings,'template',None)
-                    channel_template=(template_factory(Target(target.platform,target.channel))
-                        if template_factory and target.platform in {'slack','qq'} and body.destination=='new_thread' else None)
-                    if channel_template is not None and channel_template.config.get('public'):
-                        channel_template=None
-                    matches=([channel_template] if channel_template else
-                        [s for s in store.route_sessions() if not s.config.get('ephemeral') and s.target==target])
-                    cutover_route = (route_table.route(target.platform, target.channel)
-                                     if route_table and target.platform in {'slack','qq'} else None)
-                    if (not channel_template and session_bindings and
-                            ((cutover_route or {}).get('workspace_generation') or
-                             any(s.config.get('workspace_generation') for s in matches))):
-                        binding = session_bindings.resolve(target)
-                        matches = [binding] if binding else []
-                        if binding:
-                            request={**request,'target_session':binding.session_id,'source_turn_id':context['task_id']}
-                    # Core-created threads already own their exact binding;
-                    # the legacy router may only know the channel session.
-                    if not matches and session_bindings and target.platform in {'slack','qq'}:
-                        session_bindings.resolve(target)
-                        matches=[s for s in store.route_sessions() if not s.config.get('ephemeral') and s.target==target]
-                    if (target.platform=='slack' and not matches
-                            and (not scoped_service or context.get('caller_service') != scoped_service)):
-                        matches=[s for s in store.route_sessions() if not s.config.get('ephemeral')
-                                 and s.target==Target('slack',target.channel)
-                                 and (body.destination=='new_thread' or s.config.get('session_scope','channel')=='channel')]
-                    if target.platform=='qq' and body.destination=='new_thread':
-                        if not matches:
-                            matches=[s for s in store.route_sessions() if not s.config.get('ephemeral')
-                                     and s.target==Target('qq',target.channel)]
-                        matches=[s for s in matches if not s.config.get('public')]
-                    if len(matches)!=1:
-                        raise HTTPException(409,detail={'code':'c2c_target_session_not_unique_or_public'})
-                    if body.destination=='new_thread':
-                        if channel_template:
-                            request['channel_binding']={'target':asdict(channel_template.target),'workspace':channel_template.workspace}
-                        else:
-                            request['template_session']=matches[0].session_id
-                        from .model_selection import resolve_spawn_choice,default_choice
-                        choice=await resolve_spawn_choice(store,matches[0],target=target,model=body.model,harness=body.harness,catalog=catalog)
-                        if (choice is None and source.target.platform == target.platform == 'qq'
-                                and target.channel == source.target.channel
-                                and source.config.get('qq_thread_mode') == 'coordinator'):
-                            from .model_roles import as_choice, role_spec
-                            roles = route_table.data['model_roles'] if route_table else source.config.get('model_roles') or {}
-                            role = 'worker' if 'worker' in roles else 'default'
-                            spec = role_spec({'model_roles': roles}, role)
-                            choice = as_choice(spec, 'model_roles:' + role, role)
-                        request['model_choice']=choice or default_choice(store,matches[0],target)
-                    elif matches[0].target!=target:
-                        request={**request,'original_parts':original,'target_session':matches[0].session_id,'source_turn_id':context['task_id']}
+                    await bind_c2c(body, context, source, target, request)
                 # All message types use the same durable Outbox. Formatting is
                 # background work as well; no renderer can hold a file POST open.
                 delivery_id=Egress(store).send(context['session_id'],body.request_key,target,parts,mode=body.mode,
@@ -1252,6 +1273,51 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                 key.startswith(prefix) and len(key) > len(prefix) for prefix in prefixes)):
             raise HTTPException(403, detail={'code':'companion_wakeup_key_forbidden'})
 
+    async def plan_thread_timer(ctx, session, body, spec):
+        from unicodedata import category
+        from .wakeups import prepare_thread_timer
+        source = store.session(ctx['session_id'])
+        if source.config.get('public'):
+            raise HTTPException(403, detail={'code': 'wakeup_requires_private_work_session'})
+        raw_title = spec.get('title') or ''
+        if not isinstance(raw_title, str):
+            raise ValueError('invalid_timer_title')
+        title = ' '.join(''.join(' ' if category(ch).startswith('C') else ch
+                                 for ch in raw_title).split())[:200]
+        out = SendBody(
+            request_key=str(body.get('request_key') or ''), parts=[{'kind':'text', 'text':str(spec.get('message') or '')}],
+            mode='c2c', destination='new_thread', title=title, target=spec.get('target'),
+            model=spec.get('model'), harness=spec.get('harness'),
+        )
+        if out.target and out.target.thread:
+            raise ValueError('new_thread_requires_channel_target')
+        # Explicitly normalise the channel address before running the same
+        # source, target and service checks as immediate C2C.
+        default = ctx['context'].get('default_target') if session.session_id == source.session_id else None
+        origin = Target(**default) if default else session.target
+        target = delivery.normalize_target(Target(out.target.platform, out.target.channel) if out.target
+                                           else Target(origin.platform, origin.channel))
+        if target.platform not in {'slack', 'qq'} or target.platform not in delivery.providers or not target.channel:
+            raise ValueError('unsupported_new_thread_target')
+        from .preferences.notify import SERVICE as preference_service
+        if ctx.get('caller_service') and ctx['caller_service'] in (scoped_service, preference_service):
+            raise HTTPException(403, detail={'code': 'scoped_message_forbidden'})
+        from .service_auth import restricted_c2c_allowed
+        scope = service_specs.get(ctx.get('caller_service'), {}).get('restricted_c2c')
+        if scope is not None and not restricted_c2c_allowed(scope, out, target):
+            raise HTTPException(403, detail={'code': 'restricted_service_c2c_forbidden'})
+        await permitted(ctx, target, 'c2c')
+        request = {'destination': 'new_thread', 'title': title}
+        for name in ('model', 'harness'):
+            if (value := getattr(out, name)) is not None:
+                request[name] = value
+        base = await bind_c2c(out, ctx, source, target, request, delayed=True)
+        same_workspace = spec.get('same_workspace', False)
+        if not isinstance(same_workspace, bool) or ('workspace' in spec and not same_workspace):
+            raise ValueError('invalid_same_workspace')
+        return prepare_thread_timer(store, source, base, target, request, ctx, spec.get('brief_path'),
+                                    same_workspace=same_workspace, workspace=spec.get('workspace'))
+
     @app.post('/cortex/v1/wakeups', status_code=201)
     async def create_wakeup(
         request: Request,
@@ -1335,6 +1401,15 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                     if public_caller:
                         raise HTTPException(404, detail={'code': 'watch_session_not_found'}) from exc
                     raise
+        thread_plan = None
+        if kind == 'timer' and spec.get('destination') == 'new_thread':
+            try:
+                thread_plan = await plan_thread_timer(ctx, target_session, body, spec)
+            except ValidationError as exc:
+                raise HTTPException(422, detail={'code': 'invalid_new_thread_timer_fields'}) from exc
+            except ValueError as exc:
+                from .events.http import event_error
+                raise event_error(exc) from exc
         def arm(_mutate):
             return arm_wakeup(
                 store,
@@ -1342,8 +1417,10 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                 request_key=body.get('request_key', ''),
                 kind=kind,
                 spec=spec,
-                replace_existing=bool(body.get('replace', True)),
+                replace_existing=bool(body.get('replace', thread_plan is None)),
                 idempotency_token=body.get('idempotency_token'),
+                thread_plan=thread_plan,
+                replace_wakeup_id=body.get('replace_wakeup_id'),
             )
         try:
             if principal and principal.config.get('revisioned_wakeups') is True:
@@ -1362,15 +1439,35 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         session_id: str | None = None,
         active_only: bool = True,
         limit: int = 100,
+        wakeup_id: str | None = None,
         x_cortex_task: str | None = Header(None),
     ):
-        from .wakeups import list_wakeups
+        from .wakeups import list_wakeups, received_wakeup, row_to_wakeup_dict
         ctx = authenticated(request, x_cortex_task)
         target_session = await _resolve_wakeup_session(ctx, session_id, 'status')
-        return {
-            'session_id': target_session.session_id,
-            'wakeups': list_wakeups(store, target_session.session_id, active_only=active_only, limit=limit),
-        }
+        sid = target_session.session_id
+        if wakeup_id is not None:
+            row = store.db.execute(
+                'SELECT * FROM wakeups WHERE session_id=? AND wakeup_id=?', (sid, wakeup_id),
+            ).fetchone()
+            watches = [row_to_wakeup_dict(row)] if row and (not active_only or row['state'] == 'armed') else []
+        else:
+            watches = list_wakeups(store, sid, active_only=active_only, limit=limit)
+        result = {'session_id': sid, 'wakeups': watches}
+        if sid == ctx['session_id'] and not ctx.get('caller_service'):
+            receipt, _ = received_wakeup(store, target_session)
+            if receipt is not None:
+                result['origin_wakeup'] = receipt
+        return result
+
+    @app.get('/cortex/v1/wakeups/origin/brief')
+    async def get_wakeup_brief(x_cortex_task: str | None = Header(None)):
+        from .wakeups import received_wakeup
+        session = store.session(lease(x_cortex_task)['session_id'])
+        receipt, brief = received_wakeup(store, session, with_brief=True)
+        if receipt is None or brief is None or session.config.get('public'):
+            raise HTTPException(404, detail={'code': 'wakeup_brief_not_found'})
+        return {'origin_wakeup': receipt, 'document': brief}
 
     @app.delete('/cortex/v1/wakeups/{key_or_id:path}')
     async def delete_wakeup(
@@ -1386,6 +1483,22 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         ctx = service_context(principal) if principal else lease(x_cortex_task)
         require_wakeup_key(principal, key_or_id)
         target_session = await _resolve_wakeup_session(ctx, session_id, 'send')
+        # The receipt still names the old lead after an armed timer moves.
+        # Follow only that captured origin, and reauthorize the new owner.
+        if target_session.config.get('superseded_by') and not principal:
+            from .lead_handoff import successor
+            current = successor(store, target_session)
+            moved = store.db.execute(
+                "SELECT 1 FROM wakeups WHERE session_id=? AND (request_key=? OR wakeup_id=?) "
+                "AND json_extract(spec,'$.destination')='new_thread' AND json_extract(spec,'$.origin_session')=?",
+                (current.session_id, key_or_id, key_or_id, target_session.session_id),
+            ).fetchone()
+            original = store.db.execute(
+                'SELECT 1 FROM wakeups WHERE session_id=? AND (request_key=? OR wakeup_id=?)',
+                (target_session.session_id, key_or_id, key_or_id),
+            ).fetchone()
+            if moved and not original:
+                target_session = await _resolve_wakeup_session(ctx, current.session_id, 'send')
         def cancel_timer(_mutate):
             try:
                 row = store.db.execute('SELECT kind FROM wakeups WHERE session_id=? AND request_key=?',

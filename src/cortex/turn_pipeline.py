@@ -350,6 +350,18 @@ async def run(self,payload,emit):
     execution_started=False
     capacity_task=None
     fallback_attempts=[]
+    from .live_policy import policy_from_config
+    from .notices import Notice, notice_projection, project_notice
+    from .web_authority import TurnWebAuthorizer, current_web_authorizer
+    notice_policy = None
+    web_context = current_web_authorizer.set(None)
+
+    def send_notice(kind, code, key, summary, *, default, detail=None):
+        notice = Notice(kind, code, box.turn_id, session.target, detail or {})
+        return project_notice(self.store, notice, source_session=session.session_id, key=key,
+                              projection=notice_projection(session, policy=notice_policy, default=default),
+                              summary=summary)
+
     self.memory.active=True
     try:
         if self.config.get('control_socket') and not observer_turn:
@@ -403,11 +415,15 @@ async def run(self,payload,emit):
                 metrics['review_activity'] = review_activity
             await annotate_context(metrics)
 
+        notice_policy = policy_from_config({**session.config, **self.config})
+        if 'managed_capabilities' in session.config:
+            current_web_authorizer.set(TurnWebAuthorizer(
+                self.store, notice_policy, session.session_id, box.turn_id))
         capacity_noticed = False
 
         async def publish_capacity(eta):
             nonlocal capacity_noticed
-            if capacity_noticed or 'managed_capabilities' in session.config:
+            if capacity_noticed:
                 return
             remaining = max(0, round(eta - time.time()))
             if not remaining:
@@ -417,9 +433,10 @@ async def run(self,payload,emit):
             began = '是' if review_activity['tools_started'] else '否'
             text = f'独立审阅正在等待同模型容量，预计北京时间 {retry_at}（约 {remaining} 秒后）续试。已开始执行工具：{began}。'
             try:
-                await retry_sqlite_write(self.store, Egress(self.store).send,
-                                         session.session_id, 'review-capacity:' + box.turn_id,
-                                         session.target, (Part('text', text=text),), mode='display')
+                await retry_sqlite_write(self.store, send_notice, 'capacity', 'capacity_wait',
+                                         'review-capacity:' + box.turn_id, text,
+                                         default='local_only' if 'managed_capabilities' in session.config else 'user_summary',
+                                         detail={'retry_at': eta, 'tools_started': review_activity['tools_started']})
                 capacity_noticed = True
             except Exception as exc:
                 log.debug('review capacity notice unavailable: %s', type(exc).__name__)
@@ -455,7 +472,7 @@ async def run(self,payload,emit):
                     box=effective
                 self.session=session
         else:self.execution=self.harness
-        profile = None
+        profile = plan = None
         if effective.items:
             from .prompts import build_plan_async
             gen = getattr(self, 'generation', None)
@@ -520,7 +537,9 @@ async def run(self,payload,emit):
             from .egress.commentary import for_turn
             try:
                 projection = for_turn(self.store, session, box.turn_id,
-                                      self.config.get('live_policy_file') or session.config.get('live_policy_file'))
+                                      self.config.get('live_policy_file') or session.config.get('live_policy_file'),
+                                      policy_platforms=self.config.get('live_policy_platforms',
+                                                                       session.config.get('live_policy_platforms', ())))
             except Exception:
                 log.warning('Could not open configured commentary projection', exc_info=True)
 
@@ -536,6 +555,9 @@ async def run(self,payload,emit):
                 log.warning('Commentary projection failed; continuing the turn', exc_info=True)
 
         personal_actor = profile.metadata.get('actor') if profile else None
+        if plan and plan.get('bound_member_preferences'):
+            from .calibration.isolation import turn_actor
+            personal_actor = turn_actor(effective)
         prepared_routes={}
         prepared_inputs={}
         prepared_sessions={}
@@ -691,13 +713,15 @@ async def run(self,payload,emit):
                 fallback_attempts.append(redact_credential(
                     {key: data[key] for key in ('from', 'to', 'code', 'detail') if key in data},
                     session.config.get('environment', {}).get('CORTEX_TASK_TOKEN')))
-                if (box.turn_id not in self.interrupting
-                        and not _suppress_channel_error_notice(session, box, {'code': str(data.get('code') or '')}, store=self.store)):
+                if box.turn_id not in self.interrupting:
                     key = ('fallback-notice:' + box.turn_id + ':' + str(data.get('from'))
                            + ':' + str(data.get('to')))
+                    code = str(data.get('code') or 'fallback')
+                    hidden = _suppress_channel_error_notice(session, box, {'code': code}, store=self.store)
                     await retry_sqlite_write(
-                        self.store, Egress(self.store).send, session.session_id, key, session.target,
-                        (Part('text', text=_format_fallback_notice(data)),))
+                        self.store, send_notice, 'fallback', code, key, _format_fallback_notice(data),
+                        default='local_only' if hidden else 'user_summary',
+                        detail={k: data[k] for k in ('from', 'to') if k in data})
                 return
             if value.kind=='consumed':
                 known_ids = tuple(
@@ -1073,14 +1097,19 @@ async def run(self,payload,emit):
                         return False
                     incident_error = {**error, 'fallbacks': fallback_attempts} if fallback_attempts else error
                     self.store.incident('turn:'+box.turn_id,incident_error)
-                    if not _suppress_channel_error_notice(session, box, error, store=self.store):
-                        Egress(self.store).send(session.session_id,'turn-error:'+box.turn_id,session.target,
-                                              (Part('text',text=_format_channel_error_notice(session, error)),))
+                    code = str(error.get('code') or 'turn_failed')
+                    hidden = _suppress_channel_error_notice(session, box, error, store=self.store)
+                    structured = code.lower() in CONTENT_REFUSAL_CODES
+                    send_notice('provider_refusal' if structured else 'turn_error', code,
+                                'turn-error:' + box.turn_id, _format_channel_error_notice(session, error),
+                                default='local_only' if hidden else 'user_summary',
+                                detail={'incident': 'turn:' + box.turn_id, 'uncertain': bool(error.get('uncertain'))})
                     return True
             failed=await retry_sqlite_write(self.store,record_failure)
             if failed and publisher:await publisher.publish({'kind':'lifecycle','phase':'failed','error':error})
         raise
     finally:
+        current_web_authorizer.reset(web_context)
         if capacity_task is not None:
             capacity_task.cancel()
             await asyncio.gather(capacity_task, return_exceptions=True)

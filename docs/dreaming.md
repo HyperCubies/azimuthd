@@ -76,3 +76,29 @@ overwritten by this maintenance pass. A revision conflict means re-read and
 reconsider; there is no default expiry, schedule, or automatic inference of
 equivalence. Legacy AGENTS.md workspaces can use the foreground path as-is; the
 batch primitive only operates on opted-in profiles.
+
+## Manage local preferences
+
+Use `azimuthctl pref --help` to inspect, edit or roll back a local preference store.
+`azimuthctl memory` still manages session memory resources. For example:
+
+```sh
+azimuthctl pref list --root ./state/memory --scope common
+azimuthctl pref set --root ./state/memory --scope common --key output-style \
+  --text 'Lead with the result' --why 'Make changes easier to scan'
+azimuthctl pref history --root ./state/memory --json
+azimuthctl pref rollback --root ./state/memory --to 1 --scope common --key output-style
+```
+
+The CLI recognizes a transaction domain or the legacy three-file profile store.
+If discovery finds multiple stores, select one using `--format` or `--root`.
+Legacy scopes are `global`, `tag:NAME` and `channel:ID`; edits preserve the
+existing hot-card shape and write cold metadata and a revision backup. Member
+domain scopes and keys are their original JSON tuple strings. Use
+`--value-json` for typed domain values.
+
+Writes default to `--source backend` and accept `immediate` or `dreaming` for
+entries from those sources. `--actor` and `--why` record attribution and
+motivation, not permission. Historical entries without evidence remain
+`legacy`. A rollback creates a new revision and keeps the restored content's
+original provenance. Omit the key and scope to restore the whole store.

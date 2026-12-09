@@ -60,3 +60,33 @@ mtime 仅作线索；群记忆应指向唯一对应的群历史。
 任务可传入相矛盾的键和可选的陈旧截止时间。归并不覆盖已确认条目和本人撤销，
 修订冲突须重读重判。软件不默认设过期天数、不新增定时器，也不猜测语义等价。
 仅使用旧 `AGENTS.md` 的工作区仍可当场写入，不运行此批处理。
+
+## 用命令行管理偏好
+
+`azimuthctl pref` 管理本机磁盘上的偏好，不占用会话内存配额命令
+`azimuthctl memory`。不指定 `--root` 时搜索当前状态目录；同时发现多个库时，
+用 `--format domain|legacy` 或直接用 `--root` 指向目标库。
+
+```sh
+azimuthctl pref list --root ./state --source legacy
+azimuthctl pref show output-style --root ./state/memory --scope common --json
+azimuthctl pref set --root ./state/memory --scope common --key output-style \
+  --text '先说结论' --why '统一输出顺序'
+azimuthctl pref history --root ./state/memory --limit 5
+azimuthctl pref rollback --root ./state/memory --to 1 --scope common --key output-style
+```
+
+- 写入默认标记为 `backend`，可用 `--source immediate|dreaming|backend` 覆盖。
+  `--actor` 默认是本机运行账号，可显式记录操作者；来源和操作者是溯源字段，不授予权限。
+  不明来源的旧记录显示为 `legacy`，不自动改写。回滚生成新修订，并保留恢复内容的原始来源。
+- 事务库用 `--scope` 选条目所在作用域，或用 `--scopes` 限定发现范围；
+  多个同名条目需明确指定。已有 member 库使用原始地址（JSON 元组字符串）；
+  布尔、数值等类型的偏好用 `--value-json`，不应转成字符串。
+- 旧单源库用 `--scope global|tag:NAME|channel:ID`，亦可用
+  `--layer global|tag|channel --target NAME`。不新增标签或频道注册。热卡仍是
+  `id/text/sources` 三键；冷卡、修订备份、变更日志另存。若写入意外中断，
+  下一次写操作会先完成已准备的修订；若另一旧客户端已经抢先改到新的修订，
+  命令会报告冲突，不覆盖该客户端的内容。
+- `rollback --to REVISION` 恢复整库；只恢复一个条目时还要给 `--key`，有重名时
+  也要给 `--scope`。旧库只能回到已有备份的修订。标准输出默认给人阅读，
+  加 `--json` 可供脚本消费。

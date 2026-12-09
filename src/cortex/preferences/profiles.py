@@ -52,7 +52,7 @@ def _blocks(value):
             _string(source, 'source')
 
 
-def validate(data):
+def validate(data, *, channel_validator=_channel):
     expected = {'schema_version', 'revision', 'team_id', 'owner_user_id',
                 'profiles', 'global', 'tags', 'channels'}
     if not isinstance(data, dict) or set(data)-{'rule_history', 'users'} != expected or data['schema_version'] != 1:
@@ -80,7 +80,7 @@ def validate(data):
     PROFILE_REQUIRED_KEYS = {'name', 'aliases', 'tags'}
     names = set()
     for channel, record in data['profiles'].items():
-        _channel(channel)
+        channel_validator(channel)
         if (not isinstance(record, dict)
                 or not (PROFILE_REQUIRED_KEYS <= set(record) <= (PROFILE_REQUIRED_KEYS | PROFILE_OPTIONAL_BOOL_KEYS))):
             raise ValueError('profile requires name, aliases, tags')
@@ -103,7 +103,7 @@ def validate(data):
             if tag not in data['tags']:
                 raise ValueError('unknown profile tag')
     for channel, blocks in data['channels'].items():
-        _channel(channel)
+        channel_validator(channel)
         if channel not in data['profiles']:
             raise ValueError('channel text requires registered profile')
         _blocks(blocks)

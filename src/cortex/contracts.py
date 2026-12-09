@@ -36,6 +36,17 @@ class Target:
 
 
 @dataclass(frozen=True)
+class AuthorInput:
+    """Host-normalized message evidence, not text reconstructed from a prompt."""
+    author_text: str
+    quoted_text: str = ''
+
+    def __post_init__(self):
+        if not isinstance(self.author_text, str) or not isinstance(self.quoted_text, str):
+            raise TypeError('author evidence must be text')
+
+
+@dataclass(frozen=True)
 class Part:
     kind: str
     text: str = ""
@@ -287,6 +298,7 @@ class IngressContext:
     kind: str = 'user'
     source_context: dict[str, Any] = field(default_factory=dict)
     presenter: str | None = None
+    author_input: AuthorInput | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

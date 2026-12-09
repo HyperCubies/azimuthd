@@ -315,6 +315,9 @@ async def test_host_workspace_media_roots_at_admission_and_upload(store, tmp_pat
 
 @pytest.mark.parametrize('history,allowed', [
     ('clean', True), ('c2c_owner', True), ('qq_owner_ids', True), ('qq_owner', True),
+    ('legacy_host', True), ('unverified_host', True),
+    ('legacy_unbacked', False), ('unverified_late_owner', False),
+    ('invalid_host', False), ('collaborator_host', False),
     ('collaborator', False), ('service', False), ('unverified', False),
     ('no_anchor', False), ('current_service', False), ('current_observation', False),
 ])
@@ -343,6 +346,23 @@ async def test_pure_runtime_turn_inherits_only_clean_owner_lineage(store, monkey
         complete('owner', 'c2c', context={'c2c_provenance': 'owner'})
     elif history != 'no_anchor':
         complete('owner', actor=actor)
+    if history in {'legacy_host', 'unverified_host', 'legacy_unbacked', 'unverified_late_owner',
+                   'invalid_host', 'collaborator_host'}:
+        origin = session(store, 'origin')
+        part = Part('text', text='fixture')
+        if history != 'unverified_late_owner':
+            store.ingest('origin', 'before-send', (part,), actor='owner')
+        did = Egress(store).send('origin', 'send', s.target, (part,), mode='c2c')
+        if history == 'unverified_late_owner':
+            store.ingest('origin', 'after-send', (part,), actor='owner')
+        ctx = {'source_session': origin.session_id}
+        if history != 'legacy_unbacked':
+            ctx['delivery_id'] = did
+        if history.startswith('unverified'):
+            ctx['c2c_provenance'] = 'unverified'
+        elif history in {'invalid_host', 'collaborator_host'}:
+            ctx['c2c_provenance'] = history.removesuffix('_host')
+        complete('old-edge', 'c2c', context=ctx)
     if history == 'collaborator':
         complete('collab', actor='guest', context={'actor_role': 'collaborator'})
     if history in ('service', 'unverified'):
@@ -370,6 +390,47 @@ async def test_pure_runtime_turn_inherits_only_clean_owner_lineage(store, monkey
                 'commit': 'abcdef0123456789'})
     assert reply.status_code == (202 if allowed else 403), reply.text
     assert bool(calls) == allowed
+
+
+def test_owner_integration_reuses_upstream_snapshot_only_within_one_check(store):
+    from cortex.contracts import TurnResult
+    from cortex.slack_identity import owner_integration_turn
+
+    origin, dest = (session(store, sid) for sid in ('origin', 'dest'))
+    part = Part('text', text='fixture')
+    store.ingest('origin', 'owner', (part,), actor='owner')
+
+    def complete(key, kind, context=None):
+        store.ingest('dest', key, (part,), kind=kind, source_context=context)
+        box = store.take_box('dest')
+        store.consumed(box.turn_id, [item.item_id for item in box.items])
+        Egress(store).finish(box.turn_id, TurnResult(()))
+        return box.turn_id
+
+    def relay(key):
+        did = Egress(store).send('origin', key, dest.target, (part,), mode='c2c')
+        complete(key, 'c2c', {'delivery_id': did, 'c2c_provenance': 'unverified'})
+
+    relay('one')
+    relay('two')
+    turn = complete('wake', 'automatic')
+
+    # Both receipts have different send times but the same visible Owner
+    # frontier. Integration must read that upstream inbox just once.
+    statements = []
+    store.db.set_trace_callback(statements.append)
+    try:
+        assert owner_integration_turn(store, dest, turn)
+    finally:
+        store.db.set_trace_callback(None)
+    reads = [stmt for stmt in statements if stmt.startswith('SELECT rowid,created,kind,')
+             and "session_id='origin'" in stmt]
+    assert len(reads) == 1
+
+    store.ingest('origin', 'collaborator', (part,), actor='guest')
+    relay('three')
+    assert not owner_integration_turn(store, dest, complete('wake-again', 'automatic'))
+    assert owner_integration_turn(store, dest, turn)  # no later input at the old cutoff
 
 
 @pytest.mark.asyncio

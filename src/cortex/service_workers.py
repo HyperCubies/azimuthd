@@ -29,16 +29,22 @@ async def worker_heartbeat(config, stop, *, interval=5, dispatcher=None):
 
 
 async def workers(config):
+    from .logging_setup import configure_logging
+    configure_logging('workers')
     store=open_store(config)
     from .configuration import session_bindings
     from .resources import PoolMemorySupervisor
     from .wakeups import WakeupSupervisor
+    from .live_policy import policy_from_config
     bindings=session_bindings(config,store)
     pool=WorkerPool(config.get('checkout'),config['state_dir'],config.get('python'),store=store,idle_seconds=config.get('worker_idle_seconds',600))
     dispatcher=Dispatcher(store,pool,bindings=bindings,worker_config={'control_socket':config.get('control_socket',str(Path(config['state_dir'])/'control.sock')),'components':config.get('components',{}), 'routes_file':str(bindings.routes.path),
-        'route_root':{k:config[k] for k in ('state_dir','data_dir','db_path','_config_path') if k in config}})
-    mem_supervisor=PoolMemorySupervisor(store)
-    wakeup_supervisor=WakeupSupervisor(store,interval=float(config.get('wakeup_poll_seconds',2.0)))
+        'route_root':{k:config[k] for k in ('state_dir','data_dir','db_path','_config_path') if k in config},
+        **{k:config[k] for k in ('live_policy_file','live_policy_platforms') if k in config}})
+    policy=policy_from_config(config)
+    mem_supervisor=PoolMemorySupervisor(store,live_policy=policy)
+    wakeup_supervisor=WakeupSupervisor(store,interval=float(config.get('wakeup_poll_seconds',2.0)),
+                                      live_policy=policy)
     scheduler=wakeup_supervisor
     if config.get('unified_scheduler'):
         from .scheduling.unified import UnifiedScheduler

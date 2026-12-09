@@ -515,3 +515,141 @@ async def test_service_and_integration_escalation_have_distinct_provenance(flow)
     flow.add(source, actor='U2')  # Prior approval is not purity at escalation time.
     from cortex.integration import escalation_provenance
     assert escalation_provenance(flow.store, [pure_job]) == 'collaborator'
+
+
+@pytest.mark.parametrize(('tainted', 'expected'), [
+    (None, 'owner'), ('lead', 'collaborator'), ('worker', 'collaborator'),
+])
+def test_c2c_round_trip_can_revisit_earlier_frontier_of_same_turn(flow, tainted, expected):
+    from cortex.slack_identity import classify_c2c_provenance as classify
+
+    lead, worker = (flow.session(s) for s in ('lead', 'worker'))
+    db = flow.store.db
+    lead_input = flow.add(lead, actor='U2' if tainted == 'lead' else 'U1')
+    lead_turn = flow.box(lead).turn_id
+    outbound = flow.egress.send('lead', 'go', worker.target, (Part('text', text='go'),),
+                                mode='c2c', request={'source_turn_id': lead_turn})
+    worker_input = flow.add(worker, kind='c2c', ctx={'delivery_id': outbound})
+    if tainted == 'worker':
+        member_input = flow.add(worker, actor='U2')
+    worker_turn = flow.box(worker).turn_id
+    returned = flow.egress.send('worker', 'done', lead.target, (Part('text', text='done'),),
+                                mode='c2c', request={'source_turn_id': worker_turn})
+    # Model the host state after the second C2C is steered into the still-running lead turn.
+    steer = flow.add(lead, kind='c2c', ctx={'delivery_id': returned})
+    db.execute('UPDATE inbox SET turn_id=?,created=5 WHERE item_id=?', (lead_turn, steer))
+    db.executemany('UPDATE inbox SET created=? WHERE item_id=?', [(1, lead_input), (3, worker_input)])
+    db.executemany('UPDATE deliveries SET created=? WHERE delivery_id=?', [(2, outbound), (4, returned)])
+    if tainted == 'worker':
+        db.execute('UPDATE inbox SET turn_id=?,created=3 WHERE item_id=?', (worker_turn, member_input))
+    assert classify(flow.store, 'lead', source_turn_id=lead_turn, as_of=6) == expected
+
+    if not tainted:
+        # Same apparent history at every step: this is a genuine cycle.
+        db.execute('UPDATE inbox SET created=5')
+        db.execute('UPDATE deliveries SET created=5')
+        assert classify(flow.store, 'lead', source_turn_id=lead_turn, as_of=6) == 'unverified'
+
+
+def test_legacy_handoff_diamonds_are_memoized_and_depth_bounded(flow, monkeypatch):
+    from cortex import slack_identity
+
+    flow.add(flow.session('origin'), actor='U1')
+    previous = ['origin']
+    for layer in range(16):
+        nodes = [f'{layer}-a', f'{layer}-b']
+        for sid in nodes:
+            s = flow.session(sid)
+            for upstream in previous:
+                flow.add(s, kind='c2c', ctx={'source_session': upstream})
+        previous = nodes
+    root = flow.session('latest-lead')
+    for upstream in previous:
+        flow.add(root, kind='c2c', ctx={'source_session': upstream})
+    calls = 0
+    original = slack_identity.bisect_right
+
+    def count(*args):
+        nonlocal calls
+        calls += 1
+        return original(*args)
+
+    monkeypatch.setattr(slack_identity, 'bisect_right', count)
+    classify = slack_identity.classify_c2c_provenance
+    assert classify(flow.store, root.session_id) == 'owner'
+    assert 32 <= calls <= 65  # 64 edges, not the 2**16 causal paths.
+    assert classify(flow.store, root.session_id, max_depth=16) == 'unverified'
+    assert classify(flow.store, root.session_id, max_depth=17) == 'owner'
+
+
+def test_memoized_shallow_visit_cannot_authorize_same_frontier_at_greater_depth(flow):
+    from cortex.slack_identity import classify_c2c_provenance as classify
+
+    root, relay, shared, owner = (flow.session(s) for s in ('root', 'relay', 'shared', 'owner'))
+    flow.add(owner, actor='U1')
+    flow.add(shared, kind='c2c', ctx={'source_session': 'owner'})
+    flow.add(relay, kind='c2c', ctx={'source_session': 'shared'})
+    flow.add(root, kind='c2c', ctx={'source_session': 'shared'})
+    flow.add(root, kind='c2c', ctx={'source_session': 'relay'})
+    assert classify(flow.store, 'root', max_depth=2) == 'unverified'
+    assert classify(flow.store, 'root', max_depth=3) == 'owner'
+
+
+def test_400_hop_c2c_chain_is_stack_safe_and_respects_explicit_budget(flow):
+    from cortex.slack_identity import classify_c2c_provenance as classify
+
+    flow.add(flow.session('origin'), actor='U1')
+    previous = 'origin'
+    for hop in range(1, 401):
+        relay = flow.session(f'relay-{hop}')
+        flow.add(relay, kind='c2c', ctx={'source_session': previous})
+        previous = relay.session_id
+    assert classify(flow.store, previous) == 'owner'
+    assert classify(flow.store, previous, max_depth=399) == 'unverified'
+    assert classify(flow.store, previous, max_depth=400) == 'owner'
+
+
+def test_service_only_wakeup_does_not_poison_owner_history(flow):
+    from cortex.slack_identity import classify_c2c_provenance as classify
+
+    service, owner = (flow.session(s) for s in ('service', 'owner'))
+    flow.add(service, kind='c2c', ctx={'c2c_provenance': 'service'})
+    flow.stop(flow.box(service))
+    flow.add(service, kind='automatic', actor='cortex:wakeup')
+    service_turn = flow.box(service)
+    assert classify(flow.store, 'service', source_turn_id=service_turn.turn_id) == 'service'
+
+    flow.add(owner, actor='U1')
+    flow.stop(flow.box(owner))
+    did = flow.enqueue(service, owner, box=service_turn)
+    flow.add(owner, kind='c2c', ctx={'delivery_id': did, 'c2c_provenance': 'unverified'})
+    receive = flow.box(owner)
+    assert classify(flow.store, 'owner', source_turn_id=receive.turn_id) == 'service'
+    flow.stop(receive)
+    flow.add(owner, kind='automatic', actor='cortex:wakeup')
+    assert classify(flow.store, 'owner', source_turn_id=flow.box(owner).turn_id) == 'owner'
+
+
+@pytest.mark.parametrize(('stamp', 'evidence', 'expected'), [
+    ('unverified', 'host', 'owner'),
+    ('unverified', 'absent', 'unverified'),
+    ('unverified', 'display', 'unverified'),
+    ('unverified', 'too_early', 'unverified'),
+    ('invalid', 'host', 'unverified'),
+    (None, 'host', 'unverified'),  # explicit null, not a legacy row
+    ('collaborator', 'host', 'collaborator'),
+])
+def test_only_delivery_backed_unverified_stamp_can_be_rechecked(flow, stamp, evidence, expected):
+    from cortex.slack_identity import classify_c2c_provenance as classify
+
+    source, dest = (flow.session(s) for s in ('source', 'dest'))
+    if evidence != 'too_early':
+        flow.add(source, actor='U1')
+    did = flow.enqueue(source, dest)
+    if evidence == 'too_early':
+        flow.add(source, actor='U1')
+    if evidence == 'display':
+        flow.store.db.execute("UPDATE deliveries SET mode='display' WHERE delivery_id=?", (did,))
+    flow.add(dest, kind='c2c', ctx={'c2c_provenance': stamp, 'source_session': 'source',
+                                   **({'delivery_id': did} if evidence != 'absent' else {})})
+    assert classify(flow.store, 'dest', source_turn_id=flow.box(dest).turn_id) == expected

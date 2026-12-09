@@ -48,7 +48,9 @@ def _inline_image_blocks(items):
     blocks, total = [], 0
     for item in items:
         for part in item.parts:
-            if part.kind != 'image' or not part.path:
+            if part.kind != 'image':
+                continue
+            if not part.path:
                 return []
             path = Path(part.path)
             try:
@@ -270,13 +272,24 @@ class DshHarness(Consumption):
         # must restart the native process instead of reusing a conversation
         # that lives in the previous home.
         private_project = cfg.get('native_project_dir') if not cfg.get('public') else None
-        loaded = (cfg.get('base_instructions'), cfg.get('developer_instructions'), sandbox,
+        from .dsh_provider import model_capabilities
+        from .dsh_driver import upstream_model_id
+        from cortex.web_authority import current_web_authorizer
+        spec = provider_spec(provider, cfg)
+        modalities, efforts = model_capabilities(spec, upstream_model_id(model, spec.name), cfg)
+        managed_web = 'managed_capabilities' in cfg
+        web_authorizer = current_web_authorizer.get() if managed_web else None
+        loaded = (str(Path(session.workspace).resolve()), cfg.get('effort'),
+                  cfg.get('base_instructions'), cfg.get('developer_instructions'), sandbox,
                   model, provider, context_window, max_tokens, cfg.get('dsh_home'),
+                  json.dumps(modalities), json.dumps(efforts, sort_keys=True), managed_web,
                   json.dumps(servers, sort_keys=True),
                   json.dumps(fence, sort_keys=True) if fence else None,
                   cfg.get('public_web_search', True) if fence else None, private_project)
         if self.driver:
-            if getattr(self, '_loaded_base', None) == loaded:
+            if (getattr(self, '_loaded_base', None) == loaded
+                    and session.native_session_id == self.native_session_id):
+                self.driver.web_authorizer = web_authorizer
                 return
             await self.close()
         # bwrap mounts a private tmpfs over /tmp for workspace-write. The
@@ -301,6 +314,14 @@ class DshHarness(Consumption):
                   'system_prompt': static_system_prompt(session), 'bridge': self.bridge,
                   'model': model, 'provider': provider, 'permission_mode': sandbox,
                   'mcp_servers': servers, 'public_fence': fence}
+        if managed_web:
+            kwargs.update(managed_web=True, web_authorizer=web_authorizer)
+        if cfg.get('effort') is not None:
+            kwargs['effort'] = cfg['effort']
+        if modalities is not None:
+            kwargs['input_modalities'] = modalities
+        if efforts is not None:
+            kwargs['reasoning_efforts'] = efforts
         if fence:
             kwargs['public_web_search'] = cfg.get('public_web_search', True)
         if private_project:
@@ -311,7 +332,6 @@ class DshHarness(Consumption):
             kwargs['max_tokens'] = max_tokens
         if cfg.get('dsh_home'):
             kwargs['dsh_home'] = cfg['dsh_home']
-        spec = provider_spec(provider, cfg)
         if spec.custom is not None:
             kwargs['provider_config'] = cfg
         key_file = configured_key_file(spec, cfg)
@@ -335,7 +355,9 @@ class DshHarness(Consumption):
         data = {'harness': 'dsh', 'provider': self.driver.provider.name,
                 'model': self.driver.model, 'mcp_servers': [s['name'] for s in self.driver.mcp_servers],
                 'public_fence': bool(self.driver.public_fence),
-                'effort': session.config.get('effort')}
+                'effort': session.config.get('effort'),
+                'applied_effort': getattr(self.driver, 'applied_effort', None),
+                'effort_status': getattr(self.driver, 'effort_status', 'unadvertised')}
         if self.resume_recovered:
             data['native_recovery'] = self.resume_recovered
         return data
@@ -350,7 +372,8 @@ class DshHarness(Consumption):
         inline = []
         if has_images:
             caps = (self.driver.init.get('agentCapabilities') or {}).get('promptCapabilities') or {}
-            if caps.get('image'):
+            modalities = getattr(self.driver, 'input_modalities', None)
+            if caps.get('image') and (modalities is None or 'image' in modalities):
                 inline = _inline_image_blocks(items)
         guided = self.with_prompt_receipt(
             session, task_mcp=task_mcp, has_input_images=bool(has_images and not inline))
@@ -432,6 +455,9 @@ class DshHarness(Consumption):
                             segment = ''.join(chunks)
                             self.note_reply(segment, 'segment:' + str(len(segments)))
                             segments.append(segment); chunks.clear()
+                            if segment.strip():
+                                await emit(HarnessEvent('commentary', text=segment, data={
+                                    'segment_id': f'{self.turn_id}:dsh:{len(segments)}', 'complete': True}))
                         await self.progress('', phase='tool', update=update)
                 result = await prompt_task
                 self.terminal = self.bridge.closing = True
@@ -463,6 +489,8 @@ class DshHarness(Consumption):
             raise self.error(exc, submitted=submitted) from exc
         finally:
             self.bridge.closing = True
+            if self.driver:
+                self.driver.web_authorizer = None
             if wait_update is not None and not wait_update.done():
                 wait_update.cancel()
                 await asyncio.gather(wait_update, return_exceptions=True)

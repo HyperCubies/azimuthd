@@ -4,7 +4,7 @@
 
 [English](README.md) · [快速开始](docs/quickstart.zh.md) · [架构](docs/architecture.zh.md) · [中文文档目录](docs/README.zh.md) · [Agent 指南（英文）](llms.txt)
 
-[v0.4.1 更新内容](https://github.com/iceglint/azimuthd/releases/tag/v0.4.1)
+[v0.4.2 更新内容](https://github.com/iceglint/azimuthd/releases/tag/v0.4.2)
 
 **在 QQ 群或 Slack 里，给你现有的编码 Agent 派活。**
 Azimuthd 用 SQLite 保管已接收的任务，把回复带着逐段回执发回原对话。

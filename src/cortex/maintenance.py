@@ -293,7 +293,7 @@ class Maintenance:
                         " AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.session_id=i.session_id AND " +
                         _RETAINS_INPUT + "='source')")
             params = (cutoff,)
-            assignment = "parts='[]'"
+            assignment = "parts='[]',author_input=NULL"
         # The scan above is read-only. Recheck the exact IDs in the UPDATE's
         # transaction: an output or new retention policy may have arrived.
         placeholders = ','.join('?' for _ in ids)
@@ -316,11 +316,28 @@ class Maintenance:
         self._compact_inbox(cutoff, projection=True)
         mark('inbox_projection_leases')
         stale_result = (" WHERE result IS NOT NULL AND finished<? "
+                              "AND json_extract(result,'$.summary.kind') IS NOT 'turn_audit' "
                               "AND NOT EXISTS(SELECT 1 FROM imports m JOIN inbox i ON i.item_id=m.dest_id "
                               "WHERE m.kind='live-input' AND i.turn_id=turns.turn_id) "
                               "AND NOT EXISTS(SELECT 1 FROM outputs o WHERE o.turn_id=turns.turn_id)")
-        if db.execute("SELECT 1 FROM turns" + stale_result + " LIMIT 1", (cutoff,)).fetchone():
-            db.execute("UPDATE turns SET result=NULL" + stale_result, (cutoff,))
+        for turn in db.execute(
+                'SELECT turn_id,session_id,state,result,started,finished,native_session_id FROM turns' +
+                stale_result + ' LIMIT ?', (cutoff, self.batch)).fetchall():
+            raw = json.loads(turn['result'])
+            parts = raw.get('parts') or []
+            delivery_states = [r[0] for r in db.execute(
+                'SELECT state FROM deliveries WHERE source_session=? AND (request_key=? OR '
+                "json_extract(request,'$.source_turn_id')=?) ORDER BY created,delivery_id",
+                (turn['session_id'], 'turn:' + turn['turn_id'], turn['turn_id']))]
+            result = {'parts': [], 'disposition': raw.get('disposition'),
+                      'native_session_id': turn['native_session_id'],
+                      'summary': {'kind': 'turn_audit', 'state': turn['state'], 'body_released': True,
+                                  'elapsed_ms': round((turn['finished'] - turn['started']) * 1000, 1),
+                                  'part_count': len(parts),
+                                  'text_chars': sum(len(p.get('text') or '') for p in parts),
+                                  'delivery_states_at_compaction': delivery_states}}
+            db.execute('UPDATE turns SET result=? WHERE turn_id=? AND result IS ?',
+                       (json.dumps(result, ensure_ascii=False), turn['turn_id'], turn['result']))
         mark('turn_results')
         self._compact_ephemeral_sessions(time.time()-self.ephemeral_grace)
         mark('ephemeral_sessions')

@@ -67,7 +67,8 @@ def activity_server(app,activity,*,before_stop=None,**settings):
 
 
 async def serve(config):
-    import uvicorn
+    from .logging_setup import configure_logging
+    configure_logging('service')
     from cortex.egress.activity_auth import provision
     provision(config)
     store=open_store(config); providers=providers_from_config(config)
@@ -93,9 +94,10 @@ async def serve(config):
     for provider in providers.values():
         if hasattr(provider,'route_table'):
             provider.route_table=route_table
-    from .live_policy import LivePolicy
-    live_policy = LivePolicy(config['live_policy_file']) if config.get('live_policy_file') else None
-    delivery=Delivery(store,providers,live_policy=live_policy,session_bindings=bindings,renderer_url=config.get('renderer_url'),state_dir=config.get('state_dir'), max_attempts=config.get('outbox_max_attempts', 20))
+    from .live_policy import policy_from_config
+    from .managed_actions import bound_actions_from_config
+    live_policy = policy_from_config(config)
+    delivery=Delivery(store,providers,live_policy=live_policy,bound_actions=bound_actions_from_config(config),session_bindings=bindings,renderer_url=config.get('renderer_url'),state_dir=config.get('state_dir'), max_attempts=config.get('outbox_max_attempts', 20))
     try:
         settings={'uds':config['message_http_socket']} if config.get('message_http_socket') else {'host':host,'port':port}
         from .service_auth import target_authorizer
@@ -118,7 +120,8 @@ async def serve(config):
                 await suspend_router(config,'message')
             except Exception:
                 log.warning('message router suspend failed during shutdown; continuing exit',exc_info=True)
-        server=activity_server(app,activity,before_stop=before_stop,**settings,log_level='warning')
+        server=activity_server(app,activity,before_stop=before_stop,**settings,
+                               log_level='info',log_config=None,access_log=False)
         if config.get('message_http_socket') or config.get('admin_port') is not None:
             from contextlib import ExitStack
             from .runtime.sockets import private_listener, tcp_listener

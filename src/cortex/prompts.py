@@ -901,6 +901,20 @@ async def build_plan_async(
         session = replace(session, config={**session.config, 'companion': True})
     from .calibration.isolation import turn_actor
     blocks = _build_base_blocks(session, generation=gen, actor=turn_actor(box))
+    if 'managed_capabilities' in session.config:
+        from .member_preferences import MemberKey, binding_for, member_section
+        from .contracts import ContextSection
+        binding = binding_for(session)
+        if binding:
+            actor = turn_actor(box)
+            if actor and admission and admission.get('turn_origin') in {'owner', 'collaborator', 'public_frontend'}:
+                key = MemberKey(session.target.platform, binding.scope, actor)
+                section = await asyncio.to_thread(member_section, binding, key)
+            else:
+                section = ContextSection('memory', '[bound_member_preferences empty: replace its previous contents.]',
+                                         'bound memory domain', static_key='bound_member_preferences',
+                                         static_version='no-current-member')
+            blocks.append(_section_block(section, 0, 'bound member preferences'))
     spec = session.config.get('context_provider')
     if spec:
         from .components import load

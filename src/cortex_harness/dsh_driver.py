@@ -28,6 +28,7 @@ _PROMPT_SOURCE = files(__package__).joinpath('dsh_prompt.mjs').read_bytes()
 _FENCE_SOURCE = files(__package__).joinpath('dsh_fence.mjs').read_text(encoding='utf-8')
 _FS_WORKER_SOURCE = files(__package__).joinpath('dsh_fs_worker.mjs').read_text(encoding='utf-8')
 _SANDBOX_WRAP_SOURCE = files(__package__).joinpath('dsh_sandbox_wrap.sh').read_bytes()
+_WEB_AUTHORITY_SOURCE = files(__package__).joinpath('dsh_web_authority.mjs').read_bytes()
 
 # ACP validates these before mounting; reject an unusable declaration here so a
 # session never starts with a silently missing tool surface.
@@ -158,7 +159,8 @@ class DshDriver:
                  disallow_tools=False,
                  system_prompt='',
                  mcp_servers=None,
-                 public_fence=None, strict_resume=False, public_web_search=True, private_project=None):
+                 public_fence=None, strict_resume=False, public_web_search=True, private_project=None,
+                 input_modalities=None, reasoning_efforts=None, managed_web=False, web_authorizer=None):
         model = model or DEFAULT_DSH_MODEL
         if not MODEL_TOKEN.fullmatch(model):
             raise ValueError('invalid DSH model identifier')
@@ -178,6 +180,15 @@ class DshDriver:
         self.model = model
         self.wire_model = upstream_model_id(model, self.provider.name)
         self.effort = effort
+        self.applied_effort = None
+        self.effort_status = 'unadvertised'
+        self.input_modalities = tuple(input_modalities) if input_modalities is not None else None
+        if self.input_modalities is not None and not set(self.input_modalities) <= {'text', 'image'}:
+            raise ValueError('invalid DSH model input modalities')
+        self.reasoning_efforts = dict(reasoning_efforts or {})
+        self.managed_web = managed_web and not disallow_tools
+        self.web_authorizer = web_authorizer
+        self._web_server = None
         self.conversation = conversation
         self.strict_resume = strict_resume
         self.dsh_home = str(dsh_home)
@@ -258,8 +269,10 @@ class DshDriver:
                 f'          - id: {json.dumps(self.wire_model)}\n',
                 f'            contextWindow: {self.context_window}\n',
                 f'            maxTokens: {self.max_tokens}\n',
-                '            reasoningEfforts: false\n',
+                '            reasoningEfforts: ' + (json.dumps(self.reasoning_efforts) if self.reasoning_efforts else 'false') + '\n',
             ])
+            if self.input_modalities is not None:
+                lines.append('            input: ' + json.dumps(self.input_modalities) + '\n')
         lines.extend([
             '- id: acp\n',
             '  config:\n',
@@ -278,6 +291,15 @@ class DshDriver:
         ])
         if self.public_fence:
             lines.extend(self._fence_patch_lines())
+        elif self.managed_web:
+            lines.extend(['- id: tool-web\n', '  config:\n', '    fetch: false\n',
+                          '    search: true\n', '    searchTimeoutMs: 60000\n'])
+        if self.managed_web:
+            hook = self._runtime_dir / 'web-authority.mjs'
+            hook.write_bytes(_WEB_AUTHORITY_SOURCE)
+            lines.extend(['- insert:\n', '    - id: cortex-web-authority\n',
+                          '      name: ' + json.dumps(str(hook)) + '\n', '      config:\n',
+                          '        socketPath: ' + json.dumps(str(self._runtime_dir / 'web.sock')) + '\n'])
         if self.private_project:
             # ACP rejects additionalDirectories; use the operator's native
             # policy service, which feeds both fs-sandbox and shell profiles.
@@ -341,7 +363,7 @@ class DshDriver:
             '- id: tool-web\n',
             '  config:\n',
             '    fetch: false\n',
-            f'    search: {str(self.public_web_search).lower()}\n',
+            f'    search: {str(self.managed_web or self.public_web_search).lower()}\n',
             '    searchTimeoutMs: 60000\n',
             # glob/grep spawn ripgrep through ctx.subprocess, which is NOT the
             # sandboxed shell: it would read any host path the model names.
@@ -469,6 +491,22 @@ class DshDriver:
         async for raw in _stream_lines(self.process.stderr):
             self.stderr_tail = (self.stderr_tail + raw)[-16384:]
 
+    async def _authorize_web(self, reader, writer):
+        try:
+            phase = (await asyncio.wait_for(reader.readline(), 2)).strip().decode('ascii')
+            if phase not in {'discover', 'invoke'} or not self.web_authorizer:
+                raise PermissionError('web capability unavailable')
+            self.web_authorizer.require('web.search', phase=phase)
+            writer.write(b'allow\n')
+        except (PermissionError, OSError, UnicodeError, ValueError, TimeoutError):
+            writer.write(b'deny\n')
+        finally:
+            try:
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
     async def start(self):
         if self.process is not None and self.process.returncode is None and self.conversation:
             return self.conversation
@@ -477,6 +515,9 @@ class DshDriver:
                            detail=f'{self.provider.api_key_env} unavailable for {self.provider.name}')
         try:
             patch_path = self._write_patch_file()
+            if self.managed_web:
+                self._web_server = await asyncio.start_unix_server(
+                    self._authorize_web, path=str(self._runtime_dir / 'web.sock'), limit=128)
             if self.public_fence:
                 import subprocess
                 from .isolation import probe
@@ -524,6 +565,7 @@ class DshDriver:
             if self.conversation and native != self.conversation:
                 raise DshError('resume_mismatch', detail=f'expected {self.conversation}, got {native}')
             self.conversation = native
+            await self._negotiate_effort(res, native)
             return native
         except DshError:
             await self.close()
@@ -571,6 +613,36 @@ class DshDriver:
         self.resume_recovered = {'native_session_id': self.conversation, 'detail': detail}
         self.conversation = None
         return await self._request('session/new', params, timeout=timeout)
+
+    @staticmethod
+    def _effort_option(result):
+        return next((option for option in result.get('configOptions') or ()
+                     if isinstance(option, dict) and (option.get('id') == 'reasoning_effort'
+                                                      or option.get('category') == 'thought_level')), None)
+
+    async def _negotiate_effort(self, result, native):
+        option = self._effort_option(result)
+        self.applied_effort = option.get('currentValue') if option else None
+        self.effort_status = 'unadvertised' if not option else 'default'
+        if not option or self.effort is None:
+            return
+
+        def choices(options):
+            for option in options:
+                if isinstance(option, dict):
+                    if isinstance(option.get('value'), str):
+                        yield option['value']
+                    yield from choices(option.get('options') or ())
+
+        if self.effort not in set(choices(option.get('options') or ())):
+            self.effort_status = 'unsupported'
+            return
+        if self.applied_effort != self.effort:
+            selected = await self._request('session/set_config_option', {
+                'sessionId': native, 'configId': option['id'], 'value': self.effort})
+            confirmed = self._effort_option(selected)
+            self.applied_effort = confirmed.get('currentValue') if confirmed else None
+        self.effort_status = 'applied' if self.applied_effort == self.effort else 'unconfirmed'
 
     @staticmethod
     def _resumed_model_route(result):
@@ -725,6 +797,10 @@ class DshDriver:
             self._busy = False
 
     async def close(self):
+        if self._web_server is not None:
+            self._web_server.close()
+            await self._web_server.wait_closed()
+            self._web_server = None
         proc = self.process
         self.process = None
         if proc is not None:

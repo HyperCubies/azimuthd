@@ -161,7 +161,7 @@ LIVE_INBOX_STATES = "('preparing','queued','staged','processing','unknown')"
 
 
 class Store:
-    schema_version = 10
+    schema_version = 11
 
     def __init__(self, path, *, timeout=15):
         self.path = str(path)
@@ -202,6 +202,16 @@ class Store:
         # start its unblocked clock at that turn's finish instead of its creation.
         if 'deferred_turn_id' not in {r[1] for r in self.db.execute('PRAGMA table_info(inbox)')}:
             self.db.execute('ALTER TABLE inbox ADD COLUMN deferred_turn_id TEXT')
+        columns = {r[1] for r in self.db.execute('PRAGMA table_info(inbox)')}
+        for column, kind in (('author_input', 'TEXT'), ('consumption_order', 'INTEGER')):
+            if column not in columns:
+                self.db.execute(f'ALTER TABLE inbox ADD COLUMN {column} {kind}')
+        self.db.execute('CREATE INDEX IF NOT EXISTS inbox_consumption_order ON inbox(turn_id,consumption_order) '
+                        'WHERE consumption_order IS NOT NULL')
+        self.db.execute("""CREATE TABLE IF NOT EXISTS notices(
+            session_id TEXT NOT NULL, notice_id TEXT NOT NULL, data TEXT NOT NULL,
+            projection TEXT NOT NULL, delivery_id TEXT, created REAL NOT NULL,
+            PRIMARY KEY(session_id,notice_id))""")
         self.db.execute("CREATE INDEX IF NOT EXISTS deliveries_delivered_updated ON deliveries(updated DESC) WHERE state='delivered'")
         self.db.execute("CREATE INDEX IF NOT EXISTS inbox_waiting_created ON inbox(created) WHERE state IN ('preparing','queued','staged')")
         self.db.execute("CREATE INDEX IF NOT EXISTS incidents_unresolved ON incidents(resolved,code) WHERE resolved IS NULL")
@@ -221,6 +231,10 @@ class Store:
             state TEXT, source_key TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(channel,thread,actor))''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS calibration_native_actors(
             harness TEXT NOT NULL, native_id TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(harness,native_id))''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS wakeup_origins(
+            delivery_id TEXT PRIMARY KEY REFERENCES deliveries(delivery_id) ON DELETE CASCADE,
+            recipient_session TEXT UNIQUE REFERENCES sessions(session_id) ON DELETE CASCADE,
+            brief TEXT)''')
         from .events.schema import install
         install(self.db)
         self.db.execute('INSERT OR IGNORE INTO cortex_schema VALUES(?)', (self.schema_version,))
@@ -349,7 +363,7 @@ class Store:
             self.db.execute("UPDATE turns SET native_session_id=? WHERE session_id=? AND state='running'",
                             (native_session_id, session_id))
 
-    def ingest(self, session_id, source_key, parts, *, kind='user', mode=None, preparing=False, target=None,actor=None,control=None,source_context=None):
+    def ingest(self, session_id, source_key, parts, *, kind='user', mode=None, preparing=False, target=None,actor=None,control=None,source_context=None,author_input=None):
         if kind not in {'user', 'c2c', 'delivery_recovery', 'observation','control','provider','automatic'}:
             raise ValueError('invalid input kind')
         with self.tx():
@@ -371,9 +385,10 @@ class Store:
                         (session_id,)).fetchone():
                     mode = 'queue'
             item_id = uid()
-            self.db.execute('INSERT OR IGNORE INTO inbox(item_id,session_id,source_key,kind,mode,parts,state,created,target,actor,control,source_context) '
-                            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', (item_id, session_id, source_key, kind, mode,
-                            dumps([asdict(p) for p in parts]), 'preparing' if preparing else 'queued', time.time(), dumps(asdict(target)) if target else None,actor,dumps(control) if control else None,dumps(source_context) if source_context else None))
+            self.db.execute('INSERT OR IGNORE INTO inbox(item_id,session_id,source_key,kind,mode,parts,state,created,target,actor,control,source_context,author_input) '
+                            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', (item_id, session_id, source_key, kind, mode,
+                            dumps([asdict(p) for p in parts]), 'preparing' if preparing else 'queued', time.time(), dumps(asdict(target)) if target else None,actor,dumps(control) if control else None,dumps(source_context) if source_context else None,
+                            dumps(asdict(author_input)) if author_input is not None and kind == 'user' and actor and control is None else None))
             return self.db.execute('SELECT item_id FROM inbox WHERE session_id=? AND kind=? AND source_key=?',
                                    (session_id, kind, source_key)).fetchone()[0]
 
@@ -742,9 +757,16 @@ class Store:
 
     def consumed(self, turn_id, item_ids):
         with self.tx():
-            self.db.executemany("UPDATE inbox SET state='processing',disposition=NULL,error=NULL,deferred_turn_id=NULL "
-                                "WHERE item_id=? AND turn_id=? AND state IN ('queued','staged')",
-                                [(item, turn_id) for item in item_ids])
+            sequence = self.db.execute(
+                'SELECT coalesce(max(consumption_order),0) FROM inbox WHERE turn_id=? AND consumption_order IS NOT NULL',
+                (turn_id,)
+            ).fetchone()[0]
+            for item in item_ids:
+                updated = self.db.execute(
+                    "UPDATE inbox SET state='processing',disposition=NULL,error=NULL,deferred_turn_id=NULL,consumption_order=? "
+                    "WHERE item_id=? AND turn_id=? AND state IN ('queued','staged')",
+                    (sequence + 1, item, turn_id))
+                sequence += updated.rowcount
             self._resolve_controls()
             self._resolve_turns()
 
@@ -1149,7 +1171,7 @@ class Store:
         for turn in candidates:
             turn_id = turn['turn_id']
             result = json.loads(turn['result'] or '{}')
-            if not result:
+            if not result or result.get('summary', {}).get('kind') == 'turn_audit':
                 continue
             # A terminal process, an error notification, or another question
             # starting in the session is not recovery of this failed task.

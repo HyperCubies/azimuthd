@@ -37,7 +37,7 @@ def invoke(argv, *, cwd, failure=None, extra_env=None):
     return proc.stdout
 
 
-def test_actual_cli_projects_both_manifests(tmp_path):
+def test_actual_cli_projects_all_manifests(tmp_path):
     cli = ("-c", f"import sys; sys.path.insert(0, {str(ROOT / 'src')!r}); "
                  "from cortex.cli import main; raise SystemExit(main())", "plugins")
     flags = ("--plugins-dir", PLUGINS, "--controller-id", "local", "--access-tier",
@@ -47,7 +47,7 @@ def test_actual_cli_projects_both_manifests(tmp_path):
     assert json.loads(invoke([*cli, "verify", *flags], cwd=tmp_path)) == {"verified": True}
     projection = tmp_path / ".cortex/plugins"
     index = (projection / "INDEX.md").read_text()
-    for name in ("reading-reuse", "independent-review"):
+    for name in ("reading-reuse", "independent-review", "deferred-revisit"):
         manifest = Manifest.load(PLUGINS / name / "plugin.json")
         binary = PLUGINS / name / manifest.command
         assert not binary.is_symlink() and os.access(binary, os.X_OK)

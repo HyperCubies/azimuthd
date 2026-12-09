@@ -189,6 +189,12 @@ class SlackIngress:
                 from .commands import READY_TEXT
                 announce(self.store,selected,suffix=READY_TEXT)
                 return None
+            from dataclasses import replace
+            from cortex.contracts import AuthorInput
+            author, quoted = [], []
+            for line in text.splitlines():
+                (quoted if line.lstrip().startswith(('>', '&gt;')) else author).append(line)
+            context = replace(context, author_input=AuthorInput('\n'.join(author), '\n'.join(quoted)))
             result=await self.core.submit(MessageRequest(target=target,session_id=selected.session_id if selected else None,
                 parts=((Part('text',text=text),) if text else ())+parts,
                 references=references,mode='queue' if command and command.name=='goal' else mode),context=context)

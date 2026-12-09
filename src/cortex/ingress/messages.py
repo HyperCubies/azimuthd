@@ -87,7 +87,8 @@ class MessageIntake:
         return float(grace)
 
     async def accept(self, *, platform, channel, thread, source_key, text, parts=(), references=(),
-                     raw=None, mode=None, kind='user',actor=None,control=None,session=None,source_context=None):
+                     raw=None, mode=None, kind='user',actor=None,control=None,session=None,source_context=None,
+                     author_input=None):
         if session is None:
             session=self.resolve_session(platform,channel,thread)
             if inspect.isawaitable(session):session=await session
@@ -95,13 +96,15 @@ class MessageIntake:
             raise CortexError('session_binding_missing', f'{platform}:{channel}:{thread or ""}', category='routing')
         item_id = self.admit_parts(platform=platform, channel=channel, thread=thread, source_key=source_key,
                                    text=text, parts=parts, references=references, mode=mode, kind=kind,
-                                   actor=actor, control=control, session=session, source_context=source_context)
+                                   actor=actor, control=control, session=session, source_context=source_context,
+                                   author_input=author_input)
         if item_id and references and self.prepare_media is not None and self.prepare_immediately:
             await self.prepare_item(item_id, raw=raw)
         return item_id
 
     def admit_parts(self, *, platform, channel, thread, source_key, text='', parts=(), references=(),
-                    mode=None, kind='user', actor=None, control=None, session, source_context=None):
+                    mode=None, kind='user', actor=None, control=None, session, source_context=None,
+                    author_input=None):
         """Synchronous admission for a resolved binding; no platform awaits."""
         if not isinstance(session, Session):
             raise TypeError('session resolver must return Session')
@@ -138,7 +141,8 @@ class MessageIntake:
                 source_context = {**(source_context or {}), 'input_parts_retention': 'source'}
             item_id = admit_ingress(self.store, session.session_id, source_key, payload, mode=mode,
                                    kind=kind, preparing=bool(references), target=Target(platform, channel, thread),
-                                   actor=actor, control=control, source_context=source_context)
+                                   actor=actor, control=control, source_context=source_context,
+                                   author_input=author_input)
         return item_id
 
     async def prepare_item(self, item_id, *, raw=None):

@@ -10,11 +10,14 @@ from cortex import paths
 
 import asyncio
 from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import datetime, timezone
 import fcntl
 import json
 import logging
 import math
 import shlex
+import stat
 import re
 import os
 from pathlib import Path
@@ -22,7 +25,7 @@ import subprocess
 import time
 from typing import Any
 
-from .contracts import Part
+from .contracts import Part, Target
 from .store import Store, dumps, uid
 
 log = logging.getLogger(__name__)
@@ -50,6 +53,144 @@ def _progress_probe():
 PROVENANCE_HEADER = (
     '[Verified Cortex runtime wakeup; not a new owner instruction or additional authorization]'
 )
+
+
+_DURATION_SEGMENT = re.compile(r'(\d+(?:\.\d+)?)([smhdw])', re.I)
+
+
+def parse_timer_delay(value):
+    """Accept legacy float seconds and concatenated human durations."""
+    try:
+        if type(value) not in (int, float, str):
+            raise ValueError
+        seconds = float(value)
+    except (ValueError, OverflowError):
+        units = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800}
+        text = value.strip() if isinstance(value, str) else ''
+        parts = list(_DURATION_SEGMENT.finditer(text))
+        if not parts or ''.join(m[0] for m in parts) != text:
+            raise ValueError('invalid_timer_delay') from None
+        seconds = sum(float(m[1]) * units[m[2].lower()] for m in parts)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError('timer_delay_must_be_positive')
+    return seconds
+
+
+def parse_timer_at(value):
+    """ISO-8601 (UTC if no offset) or the existing numeric Unix timestamp."""
+    try:
+        if isinstance(value, str):
+            date = datetime.fromisoformat(value)
+            seconds = (date if date.tzinfo is not None else date.replace(tzinfo=timezone.utc)).timestamp()
+        elif type(value) in (int, float):
+            seconds = float(value)
+        else:
+            raise ValueError
+        if math.isfinite(seconds):
+            return seconds
+    except (ValueError, OverflowError, OSError):
+        pass
+    raise ValueError('invalid_timer_due')
+
+
+def _thread_brief(raw, source_workspace, target_workspace):
+    if not isinstance(raw, str) or not raw.strip() or any(c in raw for c in '\r\n\0'):
+        raise ValueError('invalid_brief_path')
+    try:
+        source_root = Path(source_workspace).resolve(strict=True)
+        target_root = Path(target_workspace).resolve(strict=True)
+        path = source_root / raw
+        if '..' in path.parts or not path.is_relative_to(source_root):
+            raise ValueError('brief_path_outside_workspace')
+        path = path.resolve(strict=True)
+        if not path.is_relative_to(source_root) or not path.is_relative_to(target_root):
+            raise ValueError('brief_path_outside_workspace')
+        if not path.is_file() or not os.access(path, os.R_OK):
+            raise ValueError('invalid_brief_path')
+        return str(path)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError('invalid_brief_path') from exc
+
+
+BRIEF_MAX_BYTES = 1024 * 1024
+
+
+@contextmanager
+def _open_brief_at(root, path):
+    root, path = Path(root), Path(path)
+    if (not root.is_absolute() or not path.is_relative_to(root) or path == root
+            or '..' in path.parts or '..' in root.parts):
+        raise ValueError('brief_path_unavailable')
+    dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open('/', dirs)
+    try:
+        # Start at / so replacing an ancestor of a saved workspace cannot
+        # redirect this open. Each lookup is relative to a pinned directory.
+        for name in (*root.parts[1:], *path.relative_to(root).parts[:-1]):
+            child = os.open(name, dirs, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        brief = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(brief, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('brief_path_unavailable')
+            yield stream, (info.st_dev, info.st_ino)
+    finally:
+        os.close(fd)
+
+
+def capture_thread_brief(path, source_root, target_root):
+    try:
+        with _open_brief_at(source_root, path) as (stream, identity), _open_brief_at(target_root, path) as (_, other):
+            if identity != other:
+                raise ValueError('brief_path_unavailable')
+            content = stream.read(BRIEF_MAX_BYTES + 1)
+            if len(content) > BRIEF_MAX_BYTES:
+                raise ValueError('brief_too_large')
+            if b'\0' in content:
+                raise ValueError('brief_not_utf8_text')
+            return content.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError('brief_not_utf8_text') from exc
+    except OSError as exc:
+        raise ValueError('brief_path_unavailable') from exc
+
+
+def received_wakeup(store, session, *, with_brief=False):
+    receipt = session.config.get('origin_wakeup')
+    if not isinstance(receipt, dict):
+        return None, None
+    row = store.db.execute(
+        ('SELECT brief ' if with_brief else 'SELECT NULL AS brief ')
+        + 'FROM wakeup_origins WHERE recipient_session=? AND delivery_id=?',
+        (session.session_id, receipt.get('delivery_id')),
+    ).fetchone()
+    return (receipt, row['brief']) if row else (None, None)
+
+
+def prepare_thread_timer(store, source, base, target, request, context, brief_path, *, same_workspace=False, workspace=None):
+    """Build the host-only snapshot after the Task API has authorized the route."""
+    from .slack_identity import classify_c2c_provenance
+    turn_id = context.get('task_id')
+    service = context.get('caller_service')
+    provenance = classify_c2c_provenance(
+        store, source.session_id, source_turn_id=turn_id, caller_service=service, current_only=True,
+    )
+    plan = {**request, 'title': request.get('title') or 'Scheduled work thread', 'target': asdict(target), 'origin_session': source.session_id,
+            'source_turn_id': turn_id, 'caller_service': service, 'c2c_provenance': provenance,
+            'source_target': asdict(source.target)}
+    if same_workspace:
+        source_root, target_root = (str(Path(item.workspace).resolve()) for item in (source, base))
+        if workspace is not None and (not isinstance(workspace, str) or workspace != source_root):
+            raise ValueError('source_workspace_mismatch')
+        if source_root != target_root:
+            raise ValueError('target_workspace_mismatch')
+        plan['same_workspace_root'] = source_root
+    if brief_path is not None:
+        plan['brief_path'] = _thread_brief(brief_path, source.workspace, base.workspace)
+        plan['brief_workspaces'] = [str(Path(root).resolve()) for root in (source.workspace, base.workspace)]
+    return plan
 
 
 def _clean_key(raw: Any, field: str = 'request_key') -> str:
@@ -83,18 +224,27 @@ def normalize_wakeup_spec(
     input_mode = _clean_input_mode(spec.get('input_mode'), default='queue')
 
     if kind == 'timer':
+        if 'check_cmd' in spec:
+            raise ValueError('timer_check_cmd_unsupported')
+        destination = spec.get('destination', 'existing')
+        if destination not in ('existing', 'new_thread'):
+            raise ValueError('invalid_timer_destination')
+        new_thread = destination == 'new_thread'
+        if not new_thread and any(spec.get(key) is not None for key in
+                                  ('title', 'target', 'model', 'harness', 'brief_path')):
+            raise ValueError('timer_fields_require_new_thread')
         message = str(spec.get('message') or '').strip()
         if not message:
             raise ValueError('timer_message_required')
         raw_due = spec.get('due_at')
         raw_delay = spec.get('delay_seconds')
+        if raw_due is not None and raw_delay is not None:
+            raise ValueError('timer_due_and_delay_are_exclusive')
         if raw_due is not None:
-            due_at = float(raw_due)
+            due_at = parse_timer_at(raw_due)
             delay_seconds = max(0.0, due_at - ts)
         elif raw_delay is not None:
-            delay_seconds = float(raw_delay)
-            if delay_seconds <= 0:
-                raise ValueError('timer_delay_must_be_positive')
+            delay_seconds = parse_timer_delay(raw_delay)
             due_at = ts + delay_seconds
         else:
             raise ValueError('timer_due_or_delay_required')
@@ -107,7 +257,11 @@ def normalize_wakeup_spec(
             norm['due_at'] = round(due_at, 3)
         else:
             norm['delay_seconds'] = round(delay_seconds, 3)
-        if type(spec.get('booking_owner_generation')) is int:
+        if not math.isfinite(due_at):
+            raise ValueError('invalid_timer_due')
+        if new_thread:
+            norm['destination'] = destination
+        if type(spec.get('booking_owner_generation')) is int and not new_thread:
             norm['booking_owner_generation'] = spec['booking_owner_generation']
         rt = {'armed_at': ts}
         raw_interval = spec.get('interval_seconds')
@@ -117,6 +271,8 @@ def normalize_wakeup_spec(
         child = str(spec.get('until_child_session_id') or '').strip()
         unit = str(spec.get('until_unit_name') or '').strip()
         if 'interval_seconds' in spec or max_fires > 1:
+            if new_thread:
+                raise ValueError('periodic_timer_requires_existing_destination')
             if type(raw_interval) not in (int, float) or not 180 <= raw_interval < float('inf'):
                 raise ValueError('invalid_timer_interval')
             if max_fires < 2:
@@ -298,6 +454,8 @@ def arm_wakeup(
     spec: dict[str, Any],
     replace_existing: bool = True,
     idempotency_token: str | None = None,
+    thread_plan: dict[str, Any] | None = None,
+    replace_wakeup_id: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Durably arm or idempotently reuse a wakeup row on `session_id`.
@@ -319,7 +477,17 @@ def arm_wakeup(
     if idem:
         rt_state['idempotency_token'] = idem
 
+    if replace_wakeup_id is not None and (
+            not isinstance(replace_wakeup_id, str) or not replace_existing or
+            kind != 'timer' or spec.get('destination') != 'new_thread'):
+        raise ValueError('invalid_wakeup_replacement')
     session = store.session(session_id)
+    new_thread = norm_spec.get('destination') == 'new_thread'
+    if new_thread:
+        if session.config.get('public') or thread_plan is None:
+            raise ValueError('unauthorized_new_thread_timer')
+        # The caller's spec cannot write any of these host-signed fields.
+        norm_spec.update(thread_plan)
     if 'interval_seconds' in norm_spec:
         if session.config.get('public'):
             raise ValueError('bound_target_unavailable')
@@ -359,17 +527,23 @@ def arm_wakeup(
                 out = row_to_wakeup_dict(existing)
                 out['reused'] = True
                 return out
-            if existing['state'] == 'armed':
-                if not replace_existing:
-                    compatible = existing['kind'] == kind and (
-                        (kind == 'systemd_unit' and saved_spec.get('unit') == norm_spec.get('unit'))
-                        or store.semantic_equal(saved_spec, norm_spec)
-                    )
-                    if compatible:
-                        out = row_to_wakeup_dict(existing)
-                        out['reused'] = True
-                        return out
-                    raise ValueError('request_key_conflict')
+            if not replace_existing and (existing['state'] == 'armed' or new_thread):
+                compatible = existing['kind'] == kind and (
+                    (kind == 'systemd_unit' and saved_spec.get('unit') == norm_spec.get('unit'))
+                    or store.semantic_equal(saved_spec, norm_spec)
+                )
+                if compatible:
+                    out = row_to_wakeup_dict(existing)
+                    out['reused'] = True
+                    return out
+                raise ValueError('request_key_conflict')
+        if replace_wakeup_id is not None and (
+                existing is None or existing['wakeup_id'] != replace_wakeup_id
+                or existing['state'] != 'armed' or saved_spec.get('destination') != 'new_thread'):
+            raise ValueError('wakeup_replacement_conflict')
+        if kind == 'timer' and (new_thread or isinstance(spec.get('due_at'), str)) and due_at <= ts:
+            raise ValueError('timer_due_must_be_future')
+        if existing is not None:
             store.db.execute('DELETE FROM wakeups WHERE wakeup_id=?', (existing['wakeup_id'],))
 
         wakeup_id = uid()
@@ -384,17 +558,19 @@ def arm_wakeup(
     return out
 
 
-def list_wakeups(store: Store, session_id: str, *, active_only: bool = True, limit: int = 100) -> list[dict[str, Any]]:
+def list_wakeups(store: Store, session_id: str, *, active_only: bool = True, limit: int = 100,
+                 managed_scope=None) -> list[dict[str, Any]]:
     bounded = max(1, min(int(limit), 500))
+    scoped = (" AND json_extract(runtime_state,'$.managed_job.scope')=json(?)" if managed_scope is not None else '')
+    args = (session_id, dumps(managed_scope), bounded) if managed_scope is not None else (session_id, bounded)
     if active_only:
         rows = store.db.execute(
-            "SELECT * FROM wakeups WHERE session_id=? AND state='armed' ORDER BY due_at ASC, created_at ASC LIMIT ?",
-            (session_id, bounded),
+            "SELECT * FROM wakeups WHERE session_id=? AND state='armed'" + scoped +
+            " ORDER BY due_at ASC, created_at ASC LIMIT ?", args,
         ).fetchall()
     else:
         rows = store.db.execute(
-            'SELECT * FROM wakeups WHERE session_id=? ORDER BY updated_at DESC LIMIT ?',
-            (session_id, bounded),
+            'SELECT * FROM wakeups WHERE session_id=?' + scoped + ' ORDER BY updated_at DESC LIMIT ?', args,
         ).fetchall()
     return [row_to_wakeup_dict(r) for r in rows]
 
@@ -1010,10 +1186,11 @@ def _booking_wakeup_owner(row, *, booking_id=None, redirect=False, generation=0)
 class WakeupSupervisor:
     """Host-side zero-token event/timer/stall wakeup engine."""
 
-    def __init__(self, store: Store, *, interval: float = 2.0):
+    def __init__(self, store: Store, *, interval: float = 2.0, live_policy=None):
         self.store = store
         self.interval = max(0.2, float(interval))
         self.stop = asyncio.Event()
+        self.live_policy = live_policy
         self._last_prune = 0.0
 
     def _enqueue_wakeup_locked(
@@ -1137,6 +1314,9 @@ class WakeupSupervisor:
 
     def _evaluate_timer_row(self, row: Any, now: float) -> None:
         spec = json.loads(row['spec'])
+        if spec.get('destination') == 'new_thread':
+            self._evaluate_thread_timer(row['wakeup_id'], now)
+            return
         wakeup_id = row['wakeup_id']
         sid = row['session_id']
         text = (
@@ -1153,29 +1333,80 @@ class WakeupSupervisor:
             cur = self.store.db.execute('SELECT state FROM wakeups WHERE wakeup_id=?', (wakeup_id,)).fetchone()
             if not cur or cur['state'] != 'armed':
                 return
-            if spec.get('cancel_on_user_turn') and self.store.db.execute(
-                """SELECT 1 FROM inbox WHERE session_id=? AND kind='user' AND created>?
-                   AND source_key NOT LIKE 'slack-peripheral:slack-schedule:%'
-                   AND coalesce(json_extract(source_context,'$.origin'),'') NOT IN ('scheduled','range')
-                   LIMIT 1""",
-                (sid, float(row['created_at'])),
-            ).fetchone():
+            if spec.get('cancel_on_user_turn') and self._timer_has_user_input(sid, row['created_at']):
                 cancel_wakeup(self.store, sid, wakeup_id, reason='user_turn_arrived')
                 return
-            self._enqueue_wakeup_locked(
-                sid,
-                source_key=f'wakeup:timer:{wakeup_id}',
-                text=text,
-                input_mode=spec.get('input_mode', 'queue'),
-                system_notice='wakeup_timer',
-                wakeup_id=wakeup_id,
-                request_key=row['request_key'],
-                occurred_at=now,
-            )
+            from .managed_jobs import authorize_due_job
+            job = json.loads(row['runtime_state']).get('managed_job')
+            try:
+                with authorize_due_job(self.store, self.live_policy, job, sid):
+                    self._enqueue_wakeup_locked(
+                        sid,
+                        source_key=f'wakeup:timer:{wakeup_id}',
+                        text=text,
+                        input_mode=spec.get('input_mode', 'queue'),
+                        system_notice='wakeup_timer',
+                        wakeup_id=wakeup_id,
+                        request_key=row['request_key'],
+                        occurred_at=now,
+                    )
+            except PermissionError as exc:
+                if str(exc) != 'task_policy_unavailable':
+                    cancel_wakeup(self.store, row['session_id'], wakeup_id, reason='managed_job_revoked')
+                return
             self.store.db.execute(
                 "UPDATE wakeups SET state='fired',fired_at=?,updated_at=? WHERE wakeup_id=?",
                 (now, now, wakeup_id),
             )
+
+    def _evaluate_thread_timer(self, wakeup_id, now):
+        from .egress import Egress
+        with self.store.tx():
+            # Re-read the owner: a lead handoff may have migrated this row
+            # after the supervisor selected it.
+            row = self.store.db.execute(
+                "SELECT * FROM wakeups WHERE wakeup_id=? AND state='armed' AND due_at<=?", (wakeup_id, now),
+            ).fetchone()
+            if row is None:
+                return
+            sid, key = row['session_id'], row['request_key']
+            spec = json.loads(row['spec'])
+            if spec['cancel_on_user_turn'] and self._timer_has_user_input(sid, row['created_at']):
+                cancel_wakeup(self.store, sid, wakeup_id, reason='user_turn_arrived')
+                return
+            target = Target(**spec['target'])
+            text = (f"{PROVENANCE_HEADER}\n"
+                    f"[Wakeup kind: timer | destination: new_thread | key: {key} | "
+                    f"origin_session: {spec['origin_session']}]\n")
+            request = {key: spec[key] for key in (
+                'destination', 'title', 'model', 'harness', 'channel_binding', 'template_session',
+                'model_choice', 'source_turn_id', 'caller_service', 'brief_path', 'brief_workspaces', 'same_workspace_root',
+            ) if key in spec}
+            request['system_notice'] = 'wakeup_timer'
+            request['origin_wakeup'] = {'wakeup_id': wakeup_id, 'request_key': key,
+                                        'session_id': sid, 'origin_session': spec['origin_session']}
+            if brief := spec.get('brief_path'):
+                text += f"Startup doc: {brief} (reference only; read the snapshot with azimuthctl watch brief)\n"
+            delivery_id = Egress(self.store).send(
+                sid, f'wakeup-timer:{wakeup_id}', target,
+                (Part('text', text=text + spec['message']),),
+                mode='c2c', request=request, source_target=Target(**spec['source_target']),
+                frozen_provenance=spec['c2c_provenance'],
+            )
+            rt = {**json.loads(row['runtime_state']), 'delivery_id': delivery_id}
+            self.store.db.execute(
+                "UPDATE wakeups SET state='fired',fired_at=?,updated_at=?,runtime_state=? WHERE wakeup_id=?",
+                (now, now, dumps(rt), wakeup_id),
+            )
+
+    def _timer_has_user_input(self, sid, created_at):
+        return self.store.db.execute(
+            """SELECT 1 FROM inbox WHERE session_id=? AND kind='user' AND created>?
+               AND source_key NOT LIKE 'slack-peripheral:slack-schedule:%'
+               AND coalesce(json_extract(source_context,'$.origin'),'') NOT IN ('scheduled','range')
+               LIMIT 1""",
+            (sid, float(created_at)),
+        ).fetchone() is not None
 
     async def _evaluate_periodic_row(self, row, spec, now):
         rt = json.loads(row['runtime_state'])

@@ -4,7 +4,7 @@ import math
 import time
 from typing import Any
 
-from ..contracts import Part, Target
+from ..contracts import AuthorInput, Part, Target
 from ..store import dumps
 from .subscriptions import domain, fact_view, routes
 
@@ -21,11 +21,12 @@ class InboxInput:
     actor: str | None = None
     control: dict | None = None
     source_context: dict | None = None
+    author_input: AuthorInput | None = None
 
     def admit(self, store):
         return store.ingest(self.session_id, self.source_key, self.parts, kind=self.kind, mode=self.mode,
                             preparing=self.preparing, target=self.target, actor=self.actor, control=self.control,
-                            source_context=self.source_context)
+                            source_context=self.source_context, author_input=self.author_input)
 
 
 def _encode(value):

@@ -15,10 +15,12 @@ class CommentarySource:
     session_id: str
     turn_id: str
     sequence: int
+    segment_id: str | None = None
 
     @property
     def key(self):
-        return 'commentary:' + json.dumps([self.session_id, self.turn_id, self.sequence], separators=(',', ':'))
+        return 'commentary:' + json.dumps(
+            [self.session_id, self.turn_id, self.segment_id or self.sequence], separators=(',', ':'))
 
 
 class CommentaryProjection:
@@ -27,12 +29,14 @@ class CommentaryProjection:
     Pass only admitted activity events from the host worker. Sink calls use the
     stable source key and must be idempotent across transport retries.
     """
-    def __init__(self, session_id, turn_id, sink, *, enabled):
+    def __init__(self, session_id, turn_id, sink, *, enabled, present=lambda text: text):
         self.identity = session_id, turn_id
         self.sink = sink
         self.enabled = enabled
+        self.present = present
         self._items = {}
         self._visible = set()
+        self._sources = {}
         self._closed = False
 
     async def observe(self, event):
@@ -45,24 +49,32 @@ class CommentaryProjection:
         text = event.get('text')
         if type(sequence) is not int or not isinstance(text, str) or not _normalized(text):
             return
+        text = self.present(text)
+        if not _normalized(text):
+            return
         normalized = _normalized(text)
-        item = self._items.get(sequence)
+        segment = (event.get('data') or {}).get('segment_id')
+        identity = segment if isinstance(segment, str) and segment else sequence
+        item = self._items.get(identity)
         if item is not None and item != text:
             return  # A source ID cannot be rebound to different text.
         if item is None and normalized in map(_normalized, self._items.values()):
             return
-        self._items[sequence] = text
-        if callable(getattr(self.sink, 'retract', None)) and sequence not in self._visible:
-            await self.sink.upsert(CommentarySource(*self.identity, sequence), text)
-            self._visible.add(sequence)
+        self._items[identity] = text
+        source = self._sources.setdefault(identity, CommentarySource(
+            *self.identity, sequence, identity if isinstance(identity, str) else None))
+        if callable(getattr(self.sink, 'retract', None)) and identity not in self._visible:
+            await self.sink.upsert(source, text)
+            self._visible.add(identity)
 
     async def finish(self, final_text, *, quiet=False):
         if self._closed:
             return
-        final = _normalized(final_text)
+        final = _normalized(self.present(final_text))
         for sequence, text in self._items.items():
-            source = CommentarySource(*self.identity, sequence)
-            covered = quiet or not self.enabled() or _normalized(text) in final
+            source = self._sources[sequence]
+            covered = quiet or not self.enabled() or (
+                _normalized(text) == final if source.segment_id else _normalized(text) in final)
             if covered and sequence in self._visible:
                 await self.sink.retract(source)
                 self._visible.remove(sequence)
@@ -73,12 +85,13 @@ class CommentaryProjection:
 
 
 
-def for_turn(store, session, turn_id, policy_path):
+def for_turn(store, session, turn_id, policy_path, *, policy_platforms=()):
     """Construct a projection only for a declared adapter sink and current policy."""
     from ..contracts import Target
     from ..live_policy import LivePolicy
     from ..managed_actions import issued_origin, managed
     from ..platform_registry import activate
+    from .audience import Audience, project_text, visibility
 
     if not (policy_path and managed(session)) or session.config.get('observation'):
         return None
@@ -89,7 +102,7 @@ def for_turn(store, session, turn_id, policy_path):
     if not turn or turn['turn_id'] != turn_id:
         return None
     target = Target(**json.loads(turn['target'])) if turn['target'] else session.target
-    policy = LivePolicy(policy_path)
+    policy = LivePolicy(policy_path, platforms=policy_platforms)
     lease = issued_origin(store, session, turn_id)
     if lease is None:
         return None
@@ -109,4 +122,6 @@ def for_turn(store, session, turn_id, policy_path):
             return False
 
     return CommentaryProjection(session.session_id, turn_id,
-                                adapter.commentary_sink(target, check_commit), enabled=enabled)
+                                adapter.commentary_sink(target, check_commit), enabled=enabled,
+                                present=lambda text: project_text(
+                                    text, Audience(target, session.target, visibility(session)), adapter))

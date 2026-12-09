@@ -10,6 +10,7 @@ from typing import Any, Iterable
 from .contracts import ContextSection
 from .files import atomic_write_json, atomic_write_text
 from .preferences.storage import config_lock
+from .preferences.provenance import audit_fields, read_source
 
 
 @dataclass(frozen=True)
@@ -124,7 +125,9 @@ class PreferenceTransaction:
         self.journal.unlink()
         return number
 
-    def _commit(self, plans, *, expected_revision, reason, event_key=None, review=()):
+    def _commit(self, plans, *, expected_revision, reason, event_key=None, review=(),
+                source=None, actor=None, why=None, source_ref=None):
+        provenance = audit_fields(source, actor, why=why, source_ref=source_ref)
         accepted, denied = split_plan(plans, readable=self.scopes, writable=self.scopes)
         if denied:
             raise PermissionError('memory_scope_denied')
@@ -151,13 +154,17 @@ class PreferenceTransaction:
                     else:
                         hot[edit.address.key] = edit.value
             data['audit'] = {'revision': number+1, 'reason': reason, 'event_key': event_key,
-                             'addresses': [asdict(a) for a in unique], 'review': [asdict(p) for p in review]}
+                             'addresses': [asdict(a) for a in unique], 'review': [asdict(p) for p in review],
+                             **provenance}
             return self._save(number+1, data)
 
-    def commit(self, plans, *, expected_revision, reason):
-        return self._commit(plans, expected_revision=expected_revision, reason=reason)
+    def commit(self, plans, *, expected_revision, reason, source=None, actor=None, why=None, source_ref=None):
+        return self._commit(plans, expected_revision=expected_revision, reason=reason,
+                            source=source, actor=actor, why=why, source_ref=source_ref)
 
-    def rollback(self, to_revision, *, expected_revision, address: Address | None = None):
+    def rollback(self, to_revision, *, expected_revision, address: Address | None = None,
+                 source=None, actor=None, why=None, source_ref=None):
+        provenance = audit_fields(source, actor, why=why, source_ref=source_ref)
         with config_lock(self.pointer):
             current = self._recover()
             if current != expected_revision or not 0 <= to_revision <= current:
@@ -165,6 +172,13 @@ class PreferenceTransaction:
             prior = self._snapshot(to_revision)
             if address is None:
                 data = prior
+                live = self._snapshot(current)['hot']
+                restored = prior['hot']
+                changed = []
+                for scope in sorted(live.keys() | restored.keys()):
+                    before, after = live.get(scope, {}), restored.get(scope, {})
+                    changed.extend(Address(scope, key) for key in sorted(before.keys() | after.keys())
+                                   if key not in before or key not in after or before[key] != after[key])
             else:
                 if address.scope not in self.scopes:
                     raise PermissionError('memory_scope_denied')
@@ -178,8 +192,10 @@ class PreferenceTransaction:
                     hot[address.key] = was[address.key]
                 else:
                     hot.pop(address.key, None)
+                changed = [address]
             data['audit'] = {'revision': current+1, 'reason': 'rollback', 'to_revision': to_revision,
-                             'addresses': [asdict(address)] if address else []}
+                             'whole_domain': address is None, 'addresses': [asdict(a) for a in changed],
+                             **provenance}
             return self._save(current+1, data)
 
     def section(self, scope, *, key, render, common_scope=None):
@@ -199,7 +215,12 @@ class PreferenceTransaction:
                               ''.join(json.dumps(row, ensure_ascii=False)+'\n' for row in rows), mode=0o600)
             lines = []
             for row in rows:
-                changes = ', '.join(f"{a['scope']}/{a['key']}" for a in row['addresses'])
-                lines.append(f"- r{row['revision']}: {row['reason']} · {changes or '(no item edits)'}"
+                changes = ', '.join(f"{a['scope']}/{a['key']}" for a in row.get('addresses', ()))
+                actor = f" · actor: {row['actor']}" if row.get('actor') else ''
+                reason = row.get('reason', '')
+                if 'to_revision' in row:
+                    reason += f" to r{row['to_revision']}"
+                lines.append(f"- r{row['revision']}: {reason} · source: {read_source(row)}{actor}"
+                             f" · {changes or '(no item edits)'}"
                              f" · held for review: {len(row.get('review', ())) }")
             atomic_write_text(self.root / 'preference-changelog.md', '\n'.join(lines)+'\n', mode=0o600)

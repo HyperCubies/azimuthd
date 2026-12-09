@@ -20,6 +20,7 @@ from typing import Any
 
 
 from .misc_prescan import scan_misc
+from .intentions import prompt_lines as intention_prompt_lines
 from .project_evidence import candidate_diff, candidate_index
 from .workbench import add_ledger_cli, add_page_args, run_ledger, text_page, tsv_page
 
@@ -226,6 +227,12 @@ def inspect_project(
         combined = [c for c in inc_pkg["candidates"] if c["key"] not in seen_marks] + repo_candidates
         inc_pkg["candidates"] = [{**c, "id": f"C{idx}"} for idx, c in enumerate(combined, 1)]
         inc_pkg["candidate_counts"]["active"] = len(combined)
+    intentions = {}
+    if doc := spec.get("intentions_doc"):
+        path = Path(doc)
+        if not path.is_absolute():
+            path = (inspect_root or Path(spec["workspace"])) / path
+        intentions["intentions_doc"] = str(path)
     return {
         "project": project,
         "generated_at": now_sh().isoformat(timespec="seconds"),
@@ -258,6 +265,7 @@ def inspect_project(
         "storage_delta": storage_delta,
         "incremental": inc_pkg,
         **deep,
+        **intentions,
     }
 
 
@@ -271,6 +279,7 @@ def _build_prompt(day: str, obs: dict[str, Any], *, obs_path: Path, dry_run: boo
         f"**{obs['title']} · {day} · {mode}**",
         f"沿用授权 {AUTHORITY_SOURCE}；固定 {DREAMING_MODEL}，fallback=off。",
         f"- HEAD：{span}；检查根：{obs.get('inspect_root') or '-'}。",
+        *intention_prompt_lines(obs),
         *project_summary(inc_pkg, obs_path, dry_run=dry_run),
         *(["- 逐仓预扫用 project-dream obs --file 同一观测包 --section misc-repos；未定位/待验项显式登记，不能当作已扫。"
            "仅可按已授权仓自己的交付契约处理，聚合任务不授予写权。"] if obs.get("project") == MISC_PROJECT else []),

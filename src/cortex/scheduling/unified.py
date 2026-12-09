@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import hmac
+import inspect
 from pathlib import Path
 import time
 
@@ -13,7 +14,11 @@ TICK_HEADER = 'X-Cortex-Scheduler'
 
 def scheduler_platforms(spec):
     """The adapters selected by the scheduler configuration."""
-    return tuple(platform for key, platform in (('slack', 'slack'), ('fade', 'qq')) if key in spec)
+    configured = spec.get('platforms', [])
+    if not isinstance(configured, list) or any(not isinstance(name, str) or not name for name in configured):
+        raise ValueError('unified_scheduler.platforms must be a list of platform names')
+    legacy = (platform for key, platform in (('slack', 'slack'), ('fade', 'qq')) if key in spec)
+    return tuple(dict.fromkeys((*legacy, *configured)))
 
 
 def tick_credential(spec):
@@ -39,14 +44,18 @@ class UnifiedScheduler:
         self.stop = wakeups.stop
         self.spec = config['unified_scheduler']
         from functools import partial
-        from ..platform_registry import activate, adapters
+        from ..platform_registry import activate
+        self.minute_sources = {}
         for platform in scheduler_platforms(self.spec):
-            activate(platform)
-        self.minute_sources = {
-            name: partial(callback, self.spec[key])
-            for adapter in adapters() for name, (key, callback) in adapter.ticks.items()
-            if key in self.spec
-        }
+            adapter = activate(platform)
+            if adapter is None:
+                raise ValueError(f'unknown scheduler platform: {platform}')
+            for name, (key, callback) in adapter.ticks.items():
+                if key not in self.spec:
+                    continue
+                if name in self.minute_sources:
+                    raise ValueError(f'duplicate scheduler source: {name}')
+                self.minute_sources[name] = partial(callback, self.spec[key])
 
     async def minute(self, name, *, now=None):
         now=time.time() if now is None else float(now)
@@ -59,6 +68,8 @@ class UnifiedScheduler:
         # Work can include SQLite locks or Slack history projections. Never
         # block the dispatcher or an independent timer source on this work.
         receipt=await asyncio.to_thread(self.minute_sources[name],now)
+        if inspect.isawaitable(receipt):
+            receipt = await receipt
         record_tick(self.store,name,at=now,receipt=receipt)
         return slot
 

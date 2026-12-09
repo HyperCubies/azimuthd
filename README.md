@@ -4,7 +4,7 @@
 
 [简体中文](README.zh.md) · [Quickstart](docs/quickstart.md) · [Architecture](docs/architecture.md) · [Documentation](docs/README.md) · [Agent guide](llms.txt)
 
-[What’s new in v0.4.1](https://github.com/iceglint/azimuthd/releases/tag/v0.4.1)
+[What’s new in v0.4.2](https://github.com/iceglint/azimuthd/releases/tag/v0.4.2)
 
 **Send work from QQ groups or Slack to the coding agents you already run.**
 Azimuthd keeps accepted work in a SQLite queue and returns replies to the

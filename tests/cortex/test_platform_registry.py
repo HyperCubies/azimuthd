@@ -20,7 +20,8 @@ def test_registered_route_and_tick(tmp_path, monkeypatch):
     for name in ('cli','mock','example'):
         assert table.route(name,'room') == {'workspace':'/work'}
     assert table.data['platforms']['example']['checked']
-    scheduler = UnifiedScheduler(None, {'unified_scheduler':{'example':{'hour':3}}}, SimpleNamespace(stop=None))
+    scheduler = UnifiedScheduler(None, {'unified_scheduler':{'platforms':['example'],'example':{'hour':3}}},
+                                 SimpleNamespace(stop=None))
     assert scheduler.minute_sources['example.calendar'](10) == 13
     assert activate('slack').bind_root and activate('qq').continuation
 

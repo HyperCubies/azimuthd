@@ -24,7 +24,7 @@ plugins/
 
 ```sh
 plugins="$PWD/examples/plugins"
-export PATH="$plugins/reading-reuse:$plugins/independent-review:$PATH"
+export PATH="$plugins/reading-reuse:$plugins/independent-review:$plugins/deferred-revisit:$PATH"
 workspace="$(mktemp -d)"
 
 azimuthctl plugins list --plugins-dir "$plugins" --controller-id local --access-tier private
@@ -33,6 +33,7 @@ azimuthctl plugins verify --plugins-dir "$plugins" --controller-id local --acces
 
 azimuth-reading-reuse stats --workspace "$workspace"
 azimuth-independent-review dispatch --dry-run --title "示例" --draft "请审阅这项改动。"
+azimuth-revisit schedule --workspace "$workspace" --dry-run --in 48h --title "回访" --goal "核对结果"
 ```
 
 `list` 列出符合所选身份的操作，`sync` 把目录投影到指定工作区，
@@ -41,7 +42,7 @@ azimuth-independent-review dispatch --dry-run --title "示例" --draft "请审�
 `sync` 管理生成的卡片，只投影示例可能替换已有投影。投影不会安装命令或授予权限；
 正式安装时，把可信命令放进实际执行进程的 PATH。
 
-## 可以借鉴的两种写法
+## 可以借鉴的三种写法
 
 - [reading-reuse](../examples/plugins/reading-reuse/)：用 SQLite 保存已完成的阅读，
   共享数据库时也按工作区过滤；读源文档或笔记前检查解析后的路径，
@@ -51,7 +52,10 @@ azimuth-independent-review dispatch --dry-run --title "示例" --draft "请审�
   去重。无需唤醒原线程的裁决走 `display`，需原线程处理的走 `c2c`。
   拿到交付 ID 只表示受理，送达要另看回执。
 
-两项示例都只使用 Python 标准库。随源码树和源码包分发，不打进 wheel，
+- [deferred-revisit](../examples/plugins/deferred-revisit/)：用持久定时器到期另开工作线程，
+  传递启动文档路径；延期轮次和结单由插件的 SQLite 账本管理。
+
+三项示例都只使用 Python 标准库。随源码树和源码包分发，不打进 wheel，
 也不会随 `azimuthctl init` 默认启用。提示词和工具卡不是权限控制；
 托管调用应由宿主按实际 Controller、访问级别和调用参数授权。
 不要把数据库、凭据、部署专属配置放入公开目录或提交到源码库；用独立的文件权限保护状态。

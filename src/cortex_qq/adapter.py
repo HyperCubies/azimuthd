@@ -53,8 +53,21 @@ def configure_route(*args, **kwargs):
     return candidate(*args, **kwargs)
 
 
+def display_references(url, label, audience):
+    from urllib.parse import urlsplit
+    from cortex.egress.audience import Reference
+    try:
+        address = urlsplit(url)
+    except ValueError:
+        return None
+    if address.hostname == 'app.slack.com' and address.path.startswith(('/archives/', '/client/')):
+        return Reference('restricted_workspace_link', url, label)
+    return None
+
+
 ADAPTER = PlatformAdapter('qq', continuation=continuation, normalize_route=normalize_route,
                          check_route=check_route, discover_routes=discover_routes,
                          configure_route=configure_route,
                          mount_task_controls=mount_task_controls,
+                         display_references=display_references,
                          ticks={'recurring.recurrence': ('recurring', recurring)})

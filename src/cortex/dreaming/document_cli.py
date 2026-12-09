@@ -31,6 +31,7 @@ from .incremental import (  # noqa: E402
     prune_unfrozen_deferred_verdicts,
 )
 from .project_evidence import git as read_git
+from .intentions import prompt_lines as intention_prompt_lines
 from .workbench import add_page_args, text_page, tsv_page
 from .packaging import build_incremental_package, observation_path, project_summary, write_observation_pack  # noqa: E402
 from .scheduled_runtime import (  # noqa: E402
@@ -124,6 +125,7 @@ def _build_dreaming_prompt(day: str, summary: dict, target: dict, *, inc_pkg: di
         f"沿用授权 {target['authority_source']}；固定 {target['model']}，fallback=off。",
         f"- HEAD：{summary.get('last_dreamed_head') or 'init'}..{summary.get(HEAD_KEY) or '-'}；"
         f"Tier A：{summary.get('hygiene_file')}（ok={summary.get('hygiene_ok')}）。",
+        *intention_prompt_lines(summary, hygiene=True),
         *project_summary(inc_pkg, obs_path, dry_run=dry_run),
         f"- 核对 {PROJECT_ENTRY} obs --file {obs_path} --section cross-thread 中 owner 确认的未落盘决议。",
         f"- {setting('document_entry')} doc-slice --file {obs_path} --doc state|decisions：先看节索引，再用 --section 或 --match 点读。",
@@ -144,6 +146,8 @@ def tick_dispatch(ws: Path, *, core: Path = CORE, db: Path = DB, force: bool = F
     if not dry_run and core.resolve() != (ws / setting("document_checkout_name")).resolve():
         return {"ok": False, "dispatched": False, "llm_result": "noncanonical_checkout"}
     hygiene = run_hygiene(ws, core, db, dry_run=dry_run)
+    intentions = ({key: hygiene[key] for key in ("intentions_doc", "intention_alerts", "intention_signals")
+                   if key in hygiene} if hygiene.get("intentions_doc") else {})
     target = _load_dreaming_target(core)
     now = _now_sh()
     day = now.date().isoformat()
@@ -189,7 +193,8 @@ def tick_dispatch(ws: Path, *, core: Path = CORE, db: Path = DB, force: bool = F
         if ln.startswith("worktree ") and Path(ln.split(" ", 1)[1].strip()).resolve() != core.resolve()
     ]
     has_unfrozen = has_unfrozen_deferred_verdicts(PROJECT, active_wts)
-    has_doc_work = not hygiene["ok"] or bool(warnings.get("stale_specs")) or bool(window["total_count"])
+    has_doc_work = (not hygiene["ok"] or bool(warnings.get("stale_specs")) or bool(window["total_count"])
+                    or bool(intentions.get("intention_alerts")))
     has_commit_work = head_sha != state.get("last_dreamed_head")
     if not force and not has_doc_work and not has_commit_work and not has_unfrozen and mode != "weekly_sweep":
         return finish("skipped_idle", {"dispatched": False, "dry_run": dry_run, "thread_mode": "per_run"})
@@ -222,7 +227,7 @@ def tick_dispatch(ws: Path, *, core: Path = CORE, db: Path = DB, force: bool = F
 
     title_prefix = target.get("thread_title_prefix") or f"Project Dreaming · {LABEL}"
     thread_title = f"{title_prefix} ({day})" + (f" {now:%H:%M}" if force else "")
-    summary = {**base, "dreaming_target": f"slack:{target['channel_id']} (per_run new_thread: {thread_title})",
+    summary = {**base, **intentions, "dreaming_target": f"slack:{target['channel_id']} (per_run new_thread: {thread_title})",
                "last_dreamed_head": state.get("last_dreamed_head"),
                "inspect_root": str(core), "observation_head": head_sha,
                "hygiene_file": str(ws / "data-workspace/dream-hygiene.json"),

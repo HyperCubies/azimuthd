@@ -83,7 +83,7 @@ class Ingress:
             item = await self.messages.accept(platform=request.target.platform, channel=request.target.channel,
                 thread=request.target.thread, source_key=context.source_key, text='', parts=request.parts,
                 references=request.references, mode=request.mode, kind=context.kind, actor=context.actor,
-                session=session, source_context=context.source_context)
+                session=session, source_context=context.source_context, author_input=context.author_input)
             return IngressResult('accepted' if item else 'ignored', item, session.session_id)
         if not isinstance(request, ControlRequest):
             raise TypeError('typed MessageRequest or ControlRequest required')

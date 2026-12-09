@@ -34,11 +34,13 @@ class Inbound:
         """Late updates or media preparation never create a user turn."""
         self._archive(target).append(event)
 
-    async def receive(self, target, event: ArchiveEvent, *, actor, admission, parts=(), references=()):
+    async def receive(self, target, event: ArchiveEvent, *, actor, admission, parts=(), references=(),
+                      author_input=None):
         self.archive_only(target, event)
         if event.kind != 'message_new' or not self.should_reply(target, event, admission):
             return None
         return await self.messages.accept(platform=target.platform, channel=target.channel,
                                           thread=target.thread, source_key=event.event_key,
                                           text=event.body, actor=actor, parts=parts, references=references,
-                                          source_context=admission)
+                                          source_context=admission,
+                                          **({'author_input': author_input} if author_input is not None else {}))

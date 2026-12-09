@@ -12,6 +12,7 @@ class PolicyPack:
     default_enabled: bool
     carrier: str
     content: str
+    audiences: tuple[str, ...] = ('private', 'semi_public')
 
 
 _SUMMARIES = {
@@ -27,6 +28,8 @@ _SUMMARIES.update({
     "general": "Evidence, judgment and usable delivery for any kind of work.",
     "developer": "Software and experimental work practices, explicitly enabled.",
 })
+# Short, distribution-owned guidance with no host/tool or private route context.
+_PUBLIC_PACKS = frozenset({'general'})
 
 
 def list_policy_packs():
@@ -41,6 +44,8 @@ def list_policy_packs():
                 key in _LEGACY_DEFAULTS,
                 "controller_stable",
                 content,
+                ('private', 'semi_public', 'public', 'isolated') if key in _PUBLIC_PACKS
+                else ('private', 'semi_public'),
             )
         )
     return packs
@@ -80,10 +85,13 @@ def resolve_policy_packs(config):
     return _ids(value)
 
 
-def prompt_selection(config, isolated_profile, inherited_ids, inherited_locale):
+def prompt_selection(config, isolated_profile, inherited_ids, inherited_locale, *, audience=None):
     """Final audience gate, before parsing any route-supplied selection."""
-    if isolated_profile or config.get("public"):
-        return [], "en"
+    if isolated_profile or config.get("public") or audience in ('public', 'isolated'):
+        if "policy_packs" not in config:
+            return [], "en"
+        selected = [key for key in resolve_policy_packs(config) if key in _PUBLIC_PACKS]
+        return selected, str(config.get("policy_pack_locale") or "en") if selected else "en"
     locale = config.get("policy_pack_locale")
     if "policy_packs" in config:
         return resolve_policy_packs(config), str(locale or "en")

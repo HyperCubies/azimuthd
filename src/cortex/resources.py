@@ -73,6 +73,8 @@ def should_post_session_notice(session) -> bool:
     if session is None:
         return False
     cfg = getattr(session, 'config', None) or {}
+    if cfg.get('notice_projection') == 'local_only':
+        return False
     if cfg.get('observation') or cfg.get('public') or cfg.get('semi_public') or cfg.get('ephemeral') or cfg.get('companion'):
         return False
     sid = str(getattr(session, 'session_id', '') or '')
@@ -606,10 +608,11 @@ class MemoryManager:
 class PoolMemorySupervisor:
     """Host-plane memory monitor running in cortex-workers outside session cgroups."""
 
-    def __init__(self, store, *, module=None, interval=0.2, idle_release_seconds=120):
+    def __init__(self, store, *, module=None, interval=0.2, idle_release_seconds=120, live_policy=None):
         from .runtime import budget_domain as shared
         self.store = store
         self.module = module or shared
+        self.live_policy = live_policy
         self.interval = interval
         self.idle_release_seconds = idle_release_seconds
         self.stop = asyncio.Event()
@@ -686,9 +689,19 @@ class PoolMemorySupervisor:
         )
 
     def _notify_ceiling_or_oom(self, session, turn_id: str | None, *, kind: str, limit: int, used: int | None, peak: int | None, reason_note: str, grown_limit: int | None = None, execution_wave: str | None = None, wave_counts: tuple[int, int] | None = None):
-        from .egress import Egress
+        from .notices import Notice, notice_projection, project_notice
 
         sid = session.session_id
+        projection = notice_projection(session, policy=self.live_policy, default=(
+            'user_summary' if should_post_session_notice(session) else 'local_only'))
+
+        def stage_notice(key, text, applied):
+            from functools import partial
+            operation = partial(project_notice, self.store, Notice(
+                'memory', kind, turn_id, session.target, {'limit': limit, 'peak': peak, 'used': used}),
+                source_session=sid, key=key, projection=projection, summary=text)
+            self.ledger.stage(key, operation, applied=applied)
+
         limit_str = format_bytes_human(limit)
         # Reused worker units retain cumulative memory.peak from earlier higher-grant turns;
         # bound reported turn peak to the active limit unless swap overage is within 512 MiB.
@@ -724,7 +737,7 @@ class PoolMemorySupervisor:
                         )
                         if prior_was_expanded:
                             self_key = f'tool-oom:{turn_id}:blocked:{limit}'
-            if should_post_session_notice(session) and self_key not in self.notified_keys and not self._already_delivered_key(sid, self_key):
+            if self_key not in self.notified_keys and not self._already_delivered_key(sid, self_key):
                 followup = (
                     f'已自动扩容至 {format_bytes_human(grown_limit)}，但被终止的命令不会自动恢复。'
                     if grown_limit is not None else self_hint
@@ -737,8 +750,7 @@ class PoolMemorySupervisor:
                     self.expanded_notice_keys.add(base_key)
                     if len(self.expanded_notice_keys) > 4096:
                         self.expanded_notice_keys = set(list(self.expanded_notice_keys)[-2048:])
-                self.ledger.stage(self_key, Egress(self.store).send, sid, self_key, session.target,
-                    (Part('text', text=msg),), applied=lambda self_key=self_key: self._notice_committed(
+                stage_notice(self_key, msg, lambda self_key=self_key: self._notice_committed(
                         self_key, f'mem-pressure:{turn_id}:{limit}', f'parent-pressure:{turn_id}:{limit}'))
             if grown_limit is not None:
                 # The local command failed, but there is no admission decision for a parent to make.
@@ -746,8 +758,7 @@ class PoolMemorySupervisor:
             parent_slot = f'parent-tool-oom:{identity}:{limit}'
         else:
             self_key = f'mem-pressure:{turn_id}:{limit}'
-            if (should_post_session_notice(session)
-                    and not self._already_delivered_key(sid, f'tool-oom:{turn_id}:{limit}')
+            if (not self._already_delivered_key(sid, f'tool-oom:{turn_id}:{limit}')
                     and f'tool-oom:{turn_id}:{limit}' not in self.ledger.pending
                     and self_key not in self.notified_keys
                     and not self._already_delivered_key(sid, self_key)):
@@ -755,8 +766,7 @@ class PoolMemorySupervisor:
                     f'⚠️ 会话自动扩容受池余量限制暂缓（当前上限 {limit_str}，实测占用 {peak_str}，{reason_note}）；'
                     f'{self_hint}'
                 )
-                self.ledger.stage(self_key, Egress(self.store).send, sid, self_key, session.target,
-                    (Part('text', text=msg),), applied=lambda self_key=self_key: self._notice_committed(self_key))
+                stage_notice(self_key, msg, lambda self_key=self_key: self._notice_committed(self_key))
             parent_slot = f'parent-pressure:{turn_id}:{limit}'
 
         parent_key = f'parent-{kind}:{execution_wave or turn_id}:{limit}'
