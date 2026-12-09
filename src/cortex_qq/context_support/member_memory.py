@@ -717,8 +717,6 @@ def _load_profiles(workspace: Path, snapshot: Mapping[str, Any]) -> MemberContex
             profile_meta: dict[str, Any] = {
                 "profile_state": "available" if profile.exists else "not_created",
                 "revision": profile.revision,
-                "effective_explicit_preferences": profile.preferences,
-                "removed_explicit_preferences": profile.removed_preferences,
             }
             if layers.is_layered:
                 profile_meta["understanding_scope"] = "hot_card_only"

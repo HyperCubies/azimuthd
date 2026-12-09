@@ -364,7 +364,8 @@ def enqueue_submission(
         return _format_job_status(job, route, data)
 
 
-def get_job_status(registry_path: Path, job_or_key: str, *, queue_dir: Path | None = None) -> dict | None:
+def get_job_status(registry_path: Path, job_or_key: str, *, queue_dir: Path | None = None,
+                   source_session: str | None = None) -> dict | None:
     registry_path = Path(registry_path)
     data = read_registry(registry_path)
     qdir = queue_dir_for(registry_path, queue_dir)
@@ -378,6 +379,8 @@ def get_job_status(registry_path: Path, job_or_key: str, *, queue_dir: Path | No
         target_name = qdata.get('target') or ''
         route = data['targets'].get(target_name, {})
         for job in reversed(qdata.get('jobs') or []):
+            if source_session is not None and job.get('source_session') != source_session:
+                continue
             if job.get('job_id') == job_or_key or job.get('request_key') == job_or_key:
                 return _format_job_status(job, route, data)
     return None
@@ -1047,7 +1050,12 @@ def process_target_queue(
                         break
 
                     is_ff = len(active_batch) == 1 and candidate == active_batch[0]['commit']
-                    has_ev = all(bool(j.get('evidence')) for j in active_batch)
+                    # HTTP callers can attach pointers for review, not assert
+                    # completion of the runner's tests. The local CLI is still
+                    # a trusted developer entry point.
+                    has_ev = all(bool(j.get('evidence')) and not any(
+                        j.get(key) for key in ('source_turn_id', 'caller_service')
+                    ) for j in active_batch)
                     ver = verify_candidate(
                         Path(route['worktree']),
                         expected_base,

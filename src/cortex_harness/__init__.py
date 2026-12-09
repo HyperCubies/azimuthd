@@ -42,10 +42,13 @@ _NON_AGY_FAILOVER = {'transient_capacity', 'model_unavailable', 'NO_ADAPTER',
                      'process_exited', 'turn_timeout'}
 
 
-def build_agy_route_chain(primary_model, alternate_model, accounts):
+def build_agy_route_chain(primary_model, alternate_model, accounts, preferred_account=None):
     """Ordered (label, override, account) entries for the AGY portion of a chain."""
     labels = [('agy', None, None)]
-    labels.extend(('agy@acct:' + a['id'], None, a) for a in accounts)
+    labels.extend(('agy@acct:' + a['id'], None, a)
+                  for a in {a['id']: a for a in accounts if a['id'] != 'primary'}.values())
+    if preferred_account not in (None, 'primary'):
+        labels.sort(key=lambda route: not (route[2] and route[2]['id'] == preferred_account))
     if alternate_model and alternate_model != primary_model:
         labels += [(label + '@' + alternate_model, alternate_model, account)
                    for label, _, account in labels]
@@ -165,6 +168,37 @@ class FallbackHarness:
     def _environment(session):
         from .common import environment
         return environment(session)
+
+    def agy_routes(self, session, model, provider, *, allow_routes):
+        """Plan the AGY attempts without touching native login or runtime state."""
+        from .agy_accounts import load_accounts
+        from .availability import agy_family_fallback_model
+        cfg = session.config
+        agy = self.backend_session(session, 'agy')
+        primary_home = (agy.config.get('environment') or {}).get('HOME') or self._environment(agy).get('HOME')
+        public = cfg.get('public')
+        public_home = (public and session.target.platform == 'qq' and cfg.get('agy_home')
+                       and primary_home == cfg['agy_home'])
+        preferred = cfg.get('preferred_agy_account')
+        explicit_preference = preferred not in (None, 'primary') and provider != 'gemini-api'
+        current_account = cfg.get('agy_account_id') if cfg.get('internal_reuse_gate') else None
+        rotate = (explicit_preference or current_account or (allow_routes and not public))
+        accounts = (load_accounts(cfg, exclude_home=primary_home)
+                    if rotate and (not public or public_home) else [])
+        if current_account:
+            account = next((acct for acct in accounts if acct['id'] == current_account), None)
+            if not account:
+                raise CortexError('model_unavailable', 'The active AGY account is not available.',
+                                  category='harness')
+            return primary_home, [('agy', None, account)]
+        if explicit_preference and not any(a['id'] == preferred for a in accounts):
+            logger.warning('Preferred AGY account %s unavailable for %s; using default order',
+                           preferred, session.session_id)
+            if public or not allow_routes:
+                accounts = []
+        alternate = agy_family_fallback_model(cfg, model, provider) if allow_routes else None
+        return primary_home, build_agy_route_chain(model, alternate, accounts,
+                                                  preferred if explicit_preference else None)
 
     async def continuation_context(self, session, *, live_export=True):
         if (live_export and self.active_backend == session.harness
@@ -356,7 +390,7 @@ class FallbackHarness:
         self._retry_wake.clear()
         timeout = session.config.get('turn_timeout', 1800)
         self._turn_timeout = None if timeout is None else float(timeout)
-        from .availability import (agy_family_fallback_model, availability_domain,
+        from .availability import (availability_domain,
                                    configured_backend_model, default_fallbacks,
                                    gateway_auth_domain, is_carbon_model, _route_scope)
         primary = session.config.get('preferred_harness') or session.harness
@@ -386,30 +420,15 @@ class FallbackHarness:
         pool_routes = {}
         routes = {}
         primary_home = None
-        current_account = session.config.get('agy_account_id')
         internal = session.config.get('internal_reuse_gate')
         for name in dict.fromkeys([primary, *(configured if pool is None else ())]):
             if name != 'agy':
                 routes[name] = (name, None, None)
                 continue
-            from .agy_accounts import load_accounts
-            primary_home = self._environment(self.backend_session(session, 'agy')).get('HOME')
             model = backend_model('agy')
             allow_routes = configured and not is_carbon_model(model) and provider_route('agy') != 'gemini-api'
-            # Public QQ routes have isolated native homes; rotating to an
-            # account registered from a private home would break that boundary.
-            rotate_accounts = not session.config.get('public') and (allow_routes or (internal and current_account))
-            accounts = load_accounts(session.config, exclude_home=primary_home) if rotate_accounts else []
-            if internal and current_account:
-                account = next((acct for acct in accounts if acct['id'] == current_account), None)
-                if not account:
-                    raise CortexError('model_unavailable', 'The active AGY account is not available.',
-                                      category='harness')
-                routes[name] = (name, None, account)
-            else:
-                alternate = agy_family_fallback_model(session.config, model, provider_route('agy')) if allow_routes else None
-                routes.update((label, ('agy', override, account))
-                              for label, override, account in build_agy_route_chain(model, alternate, accounts))
+            primary_home, steps = self.agy_routes(session, model, provider_route('agy'), allow_routes=allow_routes)
+            routes.update((label, ('agy', override, account)) for label, override, account in steps)
         if pool_enabled:
             preferred_cfg = self.backend_session(session, primary).config
             for backend, model in pool:
@@ -428,9 +447,15 @@ class FallbackHarness:
         declared = {}
         for index, spec in enumerate(explicit or ()):
             label = 'model-fallback:' + str(index)
-            routes[label] = (spec['harness'], None, None)
-            declared[label] = spec
+            steps = [(None, None, None)]
+            if spec['harness'] == 'agy' and session.config.get('preferred_agy_account') not in (None, 'primary'):
+                primary_home, steps = self.agy_routes(session, spec['model'], spec.get('provider'), allow_routes=False)
+            for _, _, account in steps:
+                key = label + ('@acct:' + account['id'] if account else '')
+                routes[key] = (spec['harness'], None, account)
+                declared[key] = spec
         chain = list(routes)
+        first_route = chain[0]
         current_continuation_key = native_key(session.harness, session.config)
 
         def route_backend(label):
@@ -484,7 +509,8 @@ class FallbackHarness:
                 config.pop('agy_account_id', None)
                 if account:
                     from .agy_accounts import materialized_home
-                    home = materialized_home(account, primary_home or account['home'])
+                    home = materialized_home(account, primary_home or account['home'],
+                                             public=bool(config.get('public')))
                     config['environment'] = {**(config.get('environment') or {}), 'HOME': str(home)}
                     config['agy_home'] = str(home)
                     config['agy_account_id'] = account['id']
@@ -546,15 +572,16 @@ class FallbackHarness:
             candidates = (availability.candidates(remaining, limit=1, domains=domains, claim_probe=True,
                                                   backends={label: route_backend(label) for label in remaining},
                                                   auth_domains=auth_domains)
-                          if availability is not None and (configured or declared)
+                          if availability is not None and (configured or declared or
+                              (len(chain) > 1 and session.config.get('preferred_agy_account') not in (None, 'primary')))
                           else [(remaining[0], None)])
             if not candidates:
                 if previous_error is not None:
                     if pool_enabled:
                         raise pool_unavailable(previous_failure[1], previous_failure[2]) from previous_error
                     raise previous_error
-                cooling = availability.cooldown(primary, domain=route_domain(primary),
-                                                auth_domain=route_auth(primary)) or {}
+                cooling = availability.cooldown(route_backend(first_route), domain=route_domain(first_route),
+                                                auth_domain=route_auth(first_route)) or {}
                 if pool_enabled:
                     raise pool_unavailable(cooling.get('code') or 'provider_unavailable',
                                            '候选均在冷却或恢复探测中。')
@@ -572,13 +599,13 @@ class FallbackHarness:
                     raise CortexError('unknown_harness', backend, category='configuration')
                 if self.cancelled:
                     raise CortexError('interrupted', category='harness')
-                if index == 0 and label != primary and previous_failure is None:
-                    cooling = (availability.cooldown(primary, domain=route_domain(primary),
-                                                     auth_domain=route_auth(primary))
+                if index == 0 and label != first_route and previous_failure is None:
+                    cooling = (availability.cooldown(route_backend(first_route), domain=route_domain(first_route),
+                                                     auth_domain=route_auth(first_route))
                                if availability is not None else None) or {}
                     await announce_fallback(
-                        primary, cooling.get('code') or 'provider_unavailable',
-                        cooling.get('reason') or f'{route_model(primary) or primary} 仍在故障冷却期',
+                        first_route, cooling.get('code') or 'provider_unavailable',
+                        cooling.get('reason') or f'{route_model(first_route) or primary} 仍在故障冷却期',
                         label, until=cooling.get('until'))
                 if index == 0 and session.config.get('internal_reuse_gate'):
                     # This is a private continuation of the already-selected native

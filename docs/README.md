@@ -12,6 +12,7 @@
 - [Official plugin examples](../examples/plugins/) and [writing plugins](writing-plugins.md).
 - [Writing IM adapters](writing-im-adapters.md): inbound custody, managed actions, archive, observation and commentary.
 - [DSH terminal plugin](dsh-plugin.md) and [OneBot v11: private coordinator, az-like public group, and natural-language operations](qq-adapter.md).
+- [Slack channel member roles](cortex/slack-channel-member-roles.md) and [explicit deployment extensions](deployment-extensions.md).
 
 - [Audience calibration](audience-calibration.md): opt-in personal communication preferences.
 

@@ -19,7 +19,8 @@ from . import cli_projector as projector
 from . import index_builder
 from . import trace_sources as sources
 
-from .local_config import data_dir, core_db, preference_file
+from .local_config import data_dir, core_db, preference_file, read_config
+from .agy_account_paths import read_accounts, private_account_home, public_account_home, valid_account_id
 
 DEFAULT_DB = data_dir() / 'local-retrieval/trace.sqlite3'
 CORE = core_db()
@@ -118,7 +119,7 @@ def open_index(path, tokenizer='trigram',policy=None):
 
 def origin_maps(core=CORE):
     """Only project identity fields, never full config/credentials/base instructions."""
-    native, channel_names = {}, {}
+    native, channel_names, registries = {}, {}, {}
     prefs = preference_file()
     if prefs.exists():
         try:
@@ -135,7 +136,10 @@ def origin_maps(core=CORE):
               coalesce(json_extract(data,'$.config.codex_home'),
                        json_extract(data,'$.config.environment.CODEX_HOME')) native_home,
               coalesce(nullif(json_extract(data,'$.config.agy_home'),''),
+                       json_extract(data,'$.config.harnesses.agy.environment.HOME'),
                        json_extract(data,'$.config.environment.HOME')) agy_home,
+              json_extract(data,'$.config.public') is_public,
+              json_extract(data,'$.config.agy_accounts_file') agy_accounts_file,
               coalesce(json_extract(data,'$.config.dsh_home'),
                        json_extract(data,'$.config.environment.DSH_HOME')) dsh_home,
               coalesce(json_extract(data,'$.config.claude_home'),
@@ -152,11 +156,40 @@ def origin_maps(core=CORE):
                     Path(r['workspace']).name if r.get('platform')=='qq' and r.get('workspace')
                     else Path(home).parent.name if home else 'unmapped')
                 sessions[r['session_id']] = r
-                ids = [r.pop('native_id')]
-                ids += list(json.loads(r.pop('native_ids') or '{}').values())
-                for nid in ids:
+                active_id = r.pop('native_id')
+                ids = json.loads(r.pop('native_ids') or '{}')
+                public, registry = r.pop('is_public'), r.pop('agy_accounts_file')
+                if isinstance(active_id, str) and active_id:
+                    native[active_id] = r
+                for key, nid in ids.items():
                     if isinstance(nid, str) and nid:
                         native[nid] = r
+                        if key.startswith('agy@acct:'):
+                            account_id = key.removeprefix('agy@acct:')
+                            if not valid_account_id(account_id):
+                                continue
+                            if public:
+                                if r['platform'] != 'qq' or not r['agy_home']:
+                                    continue
+                                alternate_home = public_account_home(r['agy_home'], account_id)
+                            else:
+                                if registry not in registries:
+                                    default = os.environ.get('CORTEX_AGY_ACCOUNTS_FILE')
+                                    if not registry and not default:
+                                        _, cfg = read_config()
+                                        if cfg.get('checkout'):
+                                            try:
+                                                defaults = json.loads((Path(cfg['checkout']).parent / 'deployment-defaults.json').read_text())
+                                                default = defaults.get('CORTEX_AGY_ACCOUNTS_FILE')
+                                            except (OSError, ValueError):
+                                                pass
+                                    path = Path(registry or default or (data_dir() / 'google/agy-accounts/accounts.json'))
+                                    registries[registry] = {a['id']: a for a in read_accounts(path)}
+                                if account_id not in registries[registry]:
+                                    continue
+                                alternate_home = private_account_home(registries[registry][account_id],
+                                                                      r['agy_home'] or Path.home())
+                            native[nid] = {**r, 'agy_home': str(alternate_home)}
             for row in c.execute('SELECT DISTINCT session_id,native_session_id FROM turns WHERE native_session_id IS NOT NULL'):
                 if row[0] in sessions:
                     native.setdefault(row[1], sessions[row[0]])

@@ -6,13 +6,15 @@ from contextlib import contextmanager
 import fcntl
 import json
 from pathlib import Path
+import re
 from cortex.model_roles import pack_session
 from dataclasses import asdict,replace
 import time
-from ..store import dumps
+from ..store import dumps, sqlite_busy, without_busy_wait
 
 from ..contracts import CortexError, Part, ReadbackPending, Target, part_media_paths
-from ..rendering import is_markdown_image_part
+from ..rendering import is_markdown_image_part, normalize_qq_forward_meta
+from ..transport import media_boundary
 
 # Several backoff cycles for eventual consistency, below the 900s production
 # backlog alarm. This is not a TTL on queued work or known-safe write retries.
@@ -34,6 +36,46 @@ def _slack_work_thread_parts(parts):
     return (root, *body)
 
 
+_QQ_LINK = re.compile(
+    r'!?\[(?P<label>[^\]\n]*)\]\(<?(?P<md>https?://[^\s<>()]+)>?(?:[ \t]+["\x27][^"\x27\n]*["\x27])?\)'
+    r'|<(?P<slack>https?://[^\s<>|]+)(?:\|(?P<title>[^>\n]*))?>'
+    r'|(?P<bare>https?://[^\s<>\x60"\[\]()，。；！？、「」《》]+)',
+    re.IGNORECASE,
+)
+_INTERNAL_SLACK = re.compile(r'https?://app\.slack\.com/(?:archives|client)/[^/?#]', re.IGNORECASE)
+_BARE_LINK_TEXT_END = re.compile(r'[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]')
+
+
+def _qq_display_text(text):
+    """Keep usable links and prose, but not Slack workspace coordinates in links."""
+    def project(match):
+        url = match['md'] or match['slack'] or match['bare']
+        if not _INTERNAL_SLACK.match(url):
+            return match[0]
+        if match['bare']:
+            end = _BARE_LINK_TEXT_END.search(url)
+            prefix = url[:end.start()] if end else url
+            return url[len(prefix.rstrip('.,;:!?')):]
+        label = match['label'] or match['title'] or ''
+        return _qq_display_text(label) if label else ''
+
+    return _QQ_LINK.sub(project, text)
+
+
+def _qq_display_parts(parts):
+    visible = []
+    for part in parts:
+        if part.kind in {'text', 'markdown'}:
+            cleaned = _qq_display_text(part.text)
+            if cleaned != part.text:
+                if not cleaned.strip():
+                    continue
+                part = replace(part, text=cleaned)
+        visible.append(part)
+    # A URL-only message cannot go to the transport as an empty payload.
+    return tuple(visible) or (Part('text', text='此处无可直接打开的内容。'),)
+
+
 class Delivery:
     def __init__(self, store, providers, *, incident_sink=None, max_attempts=20, session_bindings=None,
                  renderer_url=None, state_dir=None, live_policy=None):
@@ -46,9 +88,20 @@ class Delivery:
         self.session_bindings = session_bindings
         self.renderer_url = renderer_url
         self.state_dir = state_dir
+        self.media_config = {}
         self.live_policy = live_policy
         self.wake = asyncio.Event()
         self.stop = asyncio.Event()
+
+    def media_authority(self, session, admitted_scope=None):
+        from ..files.authority import media_authority
+        if session.config.get('public') or admitted_scope in (True, 'public'):
+            scope = 'public'
+        elif session.config.get('semi_public') or admitted_scope == 'semi_public':
+            scope = 'semi_public'
+        else:
+            return None, None
+        return scope, media_authority(session, scope, self.media_config)
 
     def normalize_target(self, target: Target) -> Target:
         """Platform adapters own address aliases; Core uses canonical routes."""
@@ -86,8 +139,15 @@ class Delivery:
             # Already-accepted Outbox work retains its old template reference.
             base=self.store.session(request['template_session'])
         model_choice=request.get('model_choice')
-        factory=getattr(self.session_bindings,'spawn_session',None)
-        fresh=(factory(base,target,model_choice) if model_choice is not None else factory(base,target)) if factory else derive_session(self.store,base,target,model_choice,reuse_target=True)
+        if request.get('lead_handoff'):
+            from ..lead_handoff import root_session_id
+            factory = getattr(self.session_bindings, 'spawn_lead_session', None)
+            fresh = (factory(base, target, model_choice) if factory else
+                     derive_session(self.store, base, target, model_choice,
+                                    session_id=root_session_id(base, target)))
+        else:
+            factory=getattr(self.session_bindings,'spawn_session',None)
+            fresh=(factory(base,target,model_choice) if model_choice is not None else factory(base,target)) if factory else derive_session(self.store,base,target,model_choice,reuse_target=True)
         source_sid = str(delivery.get('source_session') or '').strip()
         extra_cfg: dict = {}
         if (not request.get('lead_handoff') and delivery.get('mode') == 'c2c' and source_sid and source_sid != fresh.session_id
@@ -210,14 +270,15 @@ class Delivery:
 
     async def once(self):
         from ..lead_handoff import LeadRouteBusy
-        delivery = self.store.claim_delivery()
+        with without_busy_wait(self.store.db):
+            delivery = self.store.claim_delivery()
         if delivery is None:
             return False
         delivery_id = delivery['delivery_id']
         target = Target(**delivery['target'])
         provider = self.providers.get(target.platform)
         planned=();original=();plan_committed=False;session=None;writing=False
-        ordinal=None;operation='prepare'
+        ordinal=None;operation='prepare'; boundary_token=None; write_guard=None
         try:
             request=json.loads(delivery['request']) if delivery.get('request') else None
             if (delivery['mode'] == 'c2c' and target.platform == 'slack' and
@@ -248,6 +309,11 @@ class Delivery:
                 await validate(replace(target,thread=None) if opening else target,
                                receipts=tuple(row['receipt'] for row in delivery['receipts']))
             request = json.loads(delivery['request']) if delivery.get('request') else None
+            source_session = self.store.session(delivery['source_session'])
+            _, restricted_media = self.media_authority(
+                source_session, request.get('restrict_workspace_files') if isinstance(request, dict) else None)
+            if restricted_media:
+                boundary_token = media_boundary.set((restricted_media, ()))
             new_thread_req = isinstance(request, dict) and request.get('destination') == 'new_thread'
             c2c_target = self._c2c_target_session(delivery, target) if delivery['mode'] == 'c2c' and not new_thread_req else None
             c2c_probe = c2c_target
@@ -262,6 +328,7 @@ class Delivery:
                         c2c_probe = None
             hide_c2c_push = await self._should_hide_c2c_push(delivery, target, provider, c2c_probe) if delivery['mode'] == 'c2c' else False
             if not delivery['prepared']:
+                qq_display = target.platform == 'qq' and delivery['mode'] == 'display'
                 session=replace(self.store.session(delivery['source_session']),target=target)
                 root_cfg=getattr(provider,'root_config',None) or {}
                 fallback_renderer=self.renderer_url or root_cfg.get('renderer_url')
@@ -278,7 +345,10 @@ class Delivery:
                     if isinstance(request,dict) and request.get('qq_forward'):
                         cfg['_delivery_qq_forward']=True
                     if isinstance(request,dict) and request.get('qq_forward_meta'):
-                        cfg['_delivery_qq_forward_meta']=request['qq_forward_meta']
+                        meta=normalize_qq_forward_meta(request['qq_forward_meta']) if qq_display else request['qq_forward_meta']
+                        cfg['_delivery_qq_forward_meta']=(
+                            {k: [_qq_display_text(s) for s in v] if k == 'news' else _qq_display_text(v)
+                             for k,v in meta.items()} if qq_display and meta else meta)
                     session=replace(session,config=cfg)
                 original=tuple(Part(**p) for p in delivery['parts'])
                 visible = (_slack_work_thread_parts(original)
@@ -286,6 +356,8 @@ class Delivery:
                            else original)
                 if isinstance(request, dict) and request.get('lead_forwarded_from'):
                     visible = (Part('markdown', text=f"接棒转发：[原主导帖]({request['lead_forwarded_from']})"), *visible)
+                if qq_display:
+                    visible = _qq_display_parts(visible)
                 forced=isinstance(request,dict) and request.get('legacy_reconstruction')=='markdown_images_full'
                 transform=getattr(provider,'prepare_parts',None)
                 planned=original if hide_c2c_push else (await transform(target,visible,session=session,force_markdown_images=forced) if transform and not (isinstance(request,dict) and request.get('replace_message_id')) else visible)
@@ -321,13 +393,16 @@ class Delivery:
                     continue
                 raw=json.loads(saved['transport_payload']) if saved.get('transport_payload') else delivery['parts'][i]
                 part = Part(**raw)
+                if restricted_media:
+                    # Renderer outputs are host-generated. User-supplied paths
+                    # never qualify for this exception.
+                    media_boundary.set((restricted_media, json.loads(saved.get('derived_paths') or '[]')))
                 ordinal=i
                 writing=False
+                write_guard=None
                 previous = delivery.get('error') or {}
                 previous = previous if previous.get('ordinal') == ordinal else {}
                 deadline = previous.get('uncertain_deadline')
-                if deadline is not None and deadline <= time.time():
-                    raise CortexError('delivery_reconciliation_expired', category='delivery', uncertain=True)
                 key = f'{delivery_id}:{i}'
                 receipt = saved['receipt']
                 fork_root = i == 0 and isinstance(request, dict) and request.get('slack_native_fork')
@@ -349,11 +424,16 @@ class Delivery:
                     if deadline is None:
                         confirmed = await provider.inspect(target, part, key, receipt)
                     else:
-                        async with asyncio.timeout(max(0, deadline - time.time())):
+                        # Manual retry of an expired job may gather read-only
+                        # evidence, but cannot re-open its native write window.
+                        remaining = deadline - time.time()
+                        async with asyncio.timeout(remaining if remaining > 0 else 5):
                             confirmed = await provider.inspect(target, part, key, receipt)
                 if not confirmed:
                     if previous.get('readback_only'):
                         raise ReadbackPending(previous['readback_only'])
+                    if deadline is not None and deadline <= time.time():
+                        raise CortexError('delivery_reconciliation_expired', category='delivery', uncertain=True)
                     if fork_root and receipt.get('stage') == 'message' and not receipt.get('fork_post_rejected'):
                         raise ReadbackPending('fork_root_awaiting_readback')
                     if part.kind != 'diff':
@@ -361,8 +441,16 @@ class Delivery:
                             if not Path(media_path).is_file():
                                 raise CortexError('source_missing', media_path, category='artifact')
                     authority = request.get('action_authority') if isinstance(request, dict) else None
-                    writing = True
-                    operation = 'send'
+                    def begin_write():
+                        # Crash/DB contention after this point must not turn a
+                        # possibly accepted platform write into a blind replay.
+                        nonlocal write_guard
+                        guard = {'ordinal': ordinal, 'uncertain': True,
+                                 'readback_only': 'native_write_outcome_unknown',
+                                 'uncertain_deadline': time.time() + UNCERTAIN_RETRY_WINDOW}
+                        self.store.db.execute('UPDATE deliveries SET error=? WHERE delivery_id=?',
+                                              (dumps({**previous, **guard}), delivery_id))
+                        write_guard = guard
                     if authority:
                         from ..live_policy import OriginLease
                         origin = OriginLease(**authority['origin'])
@@ -379,9 +467,16 @@ class Delivery:
                         if not hasattr(provider, 'send_managed'):
                             raise CortexError('managed_transport_unavailable', category='authorization')
                         check_commit()
+                        begin_write()
+                        writing = True
+                        operation = 'send'
                         receipt = await provider.send_managed(target, part, key, receipt, checkpoint, check_commit)
                     else:
+                        begin_write()
+                        writing = True
+                        operation = 'send'
                         receipt = await provider.send(target, part, key, receipt, checkpoint)
+                    operation = 'checkpoint'
                     checkpoint(receipt)
                     # send() is the platform-write boundary. Providers that
                     # already verified the native receipt return confirmed=True;
@@ -392,6 +487,10 @@ class Delivery:
                 if not confirmed:
                     raise ReadbackPending('delivery_not_confirmed', 'Platform result has not been confirmed')
                 self.store.checkpoint(delivery_id, i, confirmed, delivered=True)
+                write_guard = None
+                writing = False
+                if (delivery.get('error') or {}).get('ordinal') == i:
+                    delivery['error'] = None
                 if new_thread and i==0:
                     delivery=self._bind_conversation(delivery,provider.conversation_target(target,confirmed))
             target=Target(**delivery['target'])
@@ -448,15 +547,20 @@ class Delivery:
             # Error notices confirm only notification delivery. The incident
             # bridge reconciles the failed task's own business result separately.
         except LeadRouteBusy as exc:
-            self.store.set_delivery(delivery_id, 'retrying', error=exc.to_dict(), delay=2)
+            previous = self.store.delivery(delivery_id).get('error') or {}
+            if previous.get('readback_only'):
+                self.store.set_delivery(delivery_id, 'delivery_unknown', error=previous, delay=2)
+            else:
+                self.store.set_delivery(delivery_id, 'retrying', error=exc.to_dict(), delay=2)
         except asyncio.CancelledError:
-            self.store.set_delivery(delivery_id, 'delivery_unknown',
-                                    error=delivery.get('error') or {'code': 'delivery_owner_stopped'})
+            self.store.recover_deliveries()
             raise
         except Exception as exc:
             if planned and not plan_committed and session:
                 from ..maintenance import discard_uncommitted
                 discard_uncommitted(original,planned,session.config.get('artifact_dir'))
+            if sqlite_busy(exc):
+                raise
             if isinstance(exc, CortexError):
                 error = exc.to_dict()
                 retryable, uncertain, retry_after = exc.retryable, exc.uncertain, exc.retry_after
@@ -469,7 +573,7 @@ class Delivery:
             error={**error, 'attempt':delivery['attempts'], 'ordinal':ordinal,
                    'operation':operation, **failure_diagnostics(exc)}
             if not error.get('detail'):
-                error['detail']=str(exc) or ' -> '.join(error['exception_chain'])
+                error['detail']=' -> '.join(error['exception_chain'])
             previous = delivery.get('error') or {}
             if ordinal is None:
                 # A pre-part transport failure must not erase recovery state.
@@ -483,6 +587,17 @@ class Delivery:
             }
             error['first_failure'] = first_failure
             readback_only = previous.get('readback_only') or (exc.code if isinstance(exc, ReadbackPending) else None)
+            definite_rejection = (operation == 'send' and isinstance(exc, CortexError)
+                                  and not exc.uncertain)
+            if write_guard and not definite_rejection:
+                # A failed inspection describes that read, not whether the
+                # preceding write happened. Retain the write's deadline.
+                readback_only = readback_only or (
+                    error['code'] if operation == 'send' else write_guard['readback_only'])
+                previous = {**previous, 'uncertain_deadline': write_guard['uncertain_deadline']}
+                uncertain = True
+            elif not readback_only and writing and uncertain:
+                readback_only = error['code']
             if readback_only:
                 error['readback_only'] = readback_only
             deadline = previous.get('uncertain_deadline')
@@ -511,13 +626,27 @@ class Delivery:
             self.store.incident('delivery:'+delivery_id,error)
             if state == 'delivery_failed':
                 await self._report(delivery, error)
+        finally:
+            if boundary_token is not None:
+                media_boundary.reset(boundary_token)
         return True
 
     async def run(self):
         with self.owner():
-            self.store.recover_deliveries()
+            recover = True
             while not self.stop.is_set():
-                if await self.once():
+                try:
+                    if recover:
+                        with without_busy_wait(self.store.db):
+                            self.store.recover_deliveries()
+                        recover = False
+                    if await self.once():
+                        continue
+                except Exception as exc:
+                    if not sqlite_busy(exc):
+                        raise
+                    recover = True
+                    await asyncio.sleep(.25)
                     continue
                 self.wake.clear()
                 try:

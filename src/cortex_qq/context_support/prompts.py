@@ -97,10 +97,12 @@ def _format_snapshot_message(
     message: dict[str, Any],
     member_labels: dict[str, str] | None = None,
 ) -> list[str]:
+    name = _display_name(message, member_labels)
     lines = [
         f"[{label}] role={message.get('role') or 'user'} "
         f"message_id={message.get('message_id') or 'unknown'} "
         f"real_seq={message.get('real_seq') if message.get('real_seq') is not None else 'unknown'}",
+        f"sender_name={json.dumps(name, ensure_ascii=False)}",
         f"sender_id={message.get('sender_id') or 'unknown'}",
     ]
     card = str(message.get("sender_group_card") or "")
@@ -249,13 +251,17 @@ def format_qq_context(
     return "\n".join(lines)
 
 
-def _compact_name(message: dict[str, Any], member_labels: dict[str, str] | None) -> str:
-    return str(
-        (member_labels or {}).get(str(message.get("sender_id") or ""))
-        or message.get("sender_group_card")
-        or message.get("sender_nickname")
-        or ""
-    )
+def _display_name(message: dict[str, Any], member_labels: dict[str, str] | None) -> str:
+    sender_id = str(message.get("sender_id") or "").strip()
+    for raw in (
+        (member_labels or {}).get(sender_id),
+        message.get("sender_group_card"),
+        message.get("sender_nickname"),
+    ):
+        name = str(raw or "").strip()
+        if name and name != sender_id:
+            return name
+    return "群成员" if message.get("role") != "assistant" else "QQ Agent"
 
 
 def _compact_media(message: dict[str, Any]) -> list[str]:
@@ -313,8 +319,8 @@ def _format_compact_record(
         "message_id": str(message.get("message_id") or "unknown"),
         "seq": message.get("real_seq"),
         "role": str(message.get("role") or "user"),
+        "sender_name": _display_name(message, member_labels),
         "sender_id": str(message.get("sender_id") or "unknown"),
-        "sender_name": _compact_name(message, member_labels),
         "text": strip_raw_cq_codes(str(message.get("text") or "")),
     }
     if reply_to:

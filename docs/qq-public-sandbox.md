@@ -57,6 +57,22 @@ files (including Codex's shared refresh lock). Existing independent logins are
 not overwritten. Cold bootstrap publishes valid MCP JSON before the native
 process starts; existing nonempty configuration is preserved and validated.
 
+To prefer an explicit AGY OAuth account, set `"preferred_agy_account":
+"account-2"` on that QQ group or Slack channel in `routes.json`. The
+account ID is from the AGY accounts registry. The same model on the primary
+account remains the next choice; this does not enable other models or change
+the existing model fallback policy. If the preferred account is disabled or
+unavailable in the registry, the turn uses the default order. Remove the
+field to restore the default order on the next turn.
+
+Public QQ routes only rotate accounts when explicitly opted in with a
+group-local AGY home. The secondary native home is a sibling of the primary
+home at `agy-accounts/<account-id>` under the group's state directory. It is
+seeded from group configuration and links only the selected OAuth artifact
+from the registry. Native histories and cooldowns are separate per account.
+The secondary native home is outside the workspace and hidden from public
+Codex tools just like the primary native home.
+
 DSH uses the same compiled layout for shell and native filesystem I/O. Shell
 bootstrapping exposes a read-only system runtime, a private temporary directory,
 and no host network. A startup self-check exercises read/write, read-only

@@ -311,15 +311,18 @@ def update_understanding(workspace: Path, qq_id: str, body: str, expected_revisi
 
 
 def update_preference(workspace: Path, qq_id: str, *, operation: str, key: str,
-                      preference: str, source: dict) -> dict:
+                      preference: str, source: dict, source_kind: str = 'explicit_request',
+                      confidence: str | None = None) -> dict:
+    from cortex_qq.protocol.personal_preferences import preference_record, require_source
+
+    require_source(qq_id, source)
     qq_id = _resolve_primary_qq(workspace, qq_id)
     with locked(workspace):
         current = read_profile(workspace, qq_id)
         prefs, removed = dict(current.preferences), dict(current.removed_preferences)
         if operation == 'set':
-            prefs[key] = {'preference': preference.strip(), 'scope': 'self',
-                          'lifetime': 'until_updated_or_removed', 'authority_effect': 'personal interaction only',
-                          'source': dict(source)}
+            prefs[key] = preference_record(prefs.get(key, {}), preference=preference, source=source,
+                                           source_kind=source_kind, confidence=confidence)
             removed.pop(key, None)
         else:
             previous = prefs.pop(key, None)

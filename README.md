@@ -4,15 +4,36 @@
 
 [简体中文](README.zh.md) · [Quickstart](docs/quickstart.md) · [Architecture](docs/architecture.md) · [Documentation](docs/README.md) · [Agent guide](llms.txt)
 
-[What’s new in v0.4.0](https://github.com/iceglint/azimuthd/releases/tag/v0.4.0)
+[What’s new in v0.4.1](https://github.com/iceglint/azimuthd/releases/tag/v0.4.1)
 
-Send work from QQ groups or Slack to the Codex, Claude Code, or DeepSeek Harness
-already on your computer. Work goes into a durable queue, and replies return to
-the original conversation with delivery receipts.
+**Send work from QQ groups or Slack to the coding agents you already run.**
+Azimuthd keeps accepted work in a SQLite queue and returns replies to the
+original conversation with per-part delivery receipts. It routes work; it
+does not replace your coding harness.
 
-- Working in one terminal? Run your harness CLI directly.
-- Connecting one chat to one agent? Use a lightweight bridge.
-- Need an always-on service, multiple entry points, group isolation, or a queue that survives restarts? Use Azimuthd.
+[One-terminal CLI vs. cc-connect vs. OpenClaw vs. Azimuthd](docs/comparison.md) · [Offline quickstart](#30-second-quickstart)
+
+![QQ, Slack and CLI feed the Azimuthd SQLite Inbox; routed agents reply through the Outbox, which records a receipt for each part.](docs/assets/architecture-overview.svg)
+
+## Ask your coding agent to install and verify
+
+```text
+Read https://raw.githubusercontent.com/iceglint/azimuthd/main/llms.txt.
+Install Azimuthd from PyPI in a fresh virtualenv.
+Use a new ./demo directory and run the offline init, doctor, and chat smoke
+test from llms.txt. Show the reply and confirmed receipt, or report the command
+that failed. Do not change existing configs, install the DSH profile plugin,
+or connect any real Slack/QQ account unless I choose that target explicitly.
+```
+
+## Watch the queue survive a process restart
+
+![20-second local Mock run: the same SQLite input is read after process exit, and both terminal reply parts have confirmed receipts.](docs/assets/demo-custody-receipt.gif)
+
+*Local Mock, not a live QQ/Slack delivery. The writer exits after commit;
+a new process claims the same item. [Reproduce the recording](docs/comparison.md).*
+
+## Choose an entry point
 
 | Entry point | You need | Start here |
 | --- | --- | --- |
@@ -65,18 +86,6 @@ No IM account, API key, or running daemon is needed. Use `--json` to see the
 turn ID, delivery ID and receipt, or omit `--once` to read lines from stdin.
 Container alternative: `docker compose run --build --rm chat`.
 PyPI is the primary source for Azimuthd; npm is the primary source for the optional DSH plugin. Stable [GitHub Releases](https://github.com/iceglint/azimuthd/releases) from v0.4.0 onward also attach the audited Python wheel and DSH plugin tarball. Install a downloaded wheel with `python -m pip install ./azimuthd-VERSION-py3-none-any.whl`; see the [DSH plugin guide](docs/dsh-plugin.md) for tarball installation. To install Python from source instead, run `python -m pip install .` in a checkout.
-
-
-## Ask your coding agent to install and verify
-
-```text
-Read https://raw.githubusercontent.com/iceglint/azimuthd/main/llms.txt.
-Install Azimuthd from PyPI in a fresh virtualenv.
-Use a new ./demo directory and run the offline init, doctor, and chat smoke
-test from llms.txt. Show the reply and confirmed receipt, or report the command
-that failed. Do not change existing configs, install the DSH profile plugin,
-or connect any real Slack/QQ account unless I choose that target explicitly.
-```
 
 ## From a DSH terminal
 

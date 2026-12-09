@@ -561,5 +561,7 @@ class CodexHarness(Consumption):
 
     async def close(self):
         server, self.server = self.server, None
-        if server is not None:
+        if isinstance(server, AsyncJsonlAppServer):
+            await server.close(close_process_group=True)
+        elif server is not None:
             await server.close()

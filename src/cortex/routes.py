@@ -23,6 +23,13 @@ def _empty_table() -> dict[str, Any]:
 VALID_SCHEMA_VERSIONS = {1, 2, 3, 'v1', 'v2', '2026-11-03-cortex-routes-v1'}
 
 
+def sync_preferred_agy_account(cfg, route):
+    """Apply the current route policy, including removal of a stale override."""
+    cfg.pop('preferred_agy_account', None)
+    if route.get('preferred_agy_account') is not None:
+        cfg['preferred_agy_account'] = route['preferred_agy_account']
+
+
 def validate_routes_payload(raw: Any, *, root=None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError('routes.json requires a JSON object')
@@ -97,6 +104,7 @@ def validate_routes_payload(raw: Any, *, root=None) -> dict[str, Any]:
         if not isinstance(entry, dict) or not entry.get('workspace'):
             raise ValueError(f'slack channel {cid} missing workspace')
         _validate_generation(entry)
+        _validate_agy_preference(entry)
         ch = dict(entry)
         normalize_models(ch)
         if not ch.get('codex_home') and default_slack_home:
@@ -108,6 +116,7 @@ def validate_routes_payload(raw: Any, *, root=None) -> dict[str, Any]:
             raise ValueError(f'qq group {gid} must be an object')
         if str(entry.get('group_id') or gid) != str(gid):
             raise ValueError(f'qq group {gid} mismatched group_id')
+        _validate_agy_preference(entry)
         if entry.get('archive_only') is True:
             account = str(entry.get('archive_expected_self_id') or '')
             if not account.isdecimal() or int(account) <= 0:
@@ -143,7 +152,15 @@ def validate_routes_payload(raw: Any, *, root=None) -> dict[str, Any]:
     }
 
 
+def _validate_agy_preference(entry):
+    from cortex_harness.agy_accounts import valid_account_id
+    if 'preferred_agy_account' in entry and not valid_account_id(entry['preferred_agy_account']):
+        raise ValueError('preferred_agy_account must be a non-empty AGY account ID')
+
+
 def _check_public_roots(groups, channels, defaults, slack, root):
+    from cortex_harness.agy_accounts import public_accounts_root
+
     def roots(entry):
         return [Path(entry[key]).resolve() for key in ('workspace', 'project_dir', 'codex_home', 'agy_home') if entry.get(key)]
 
@@ -172,7 +189,14 @@ def _check_public_roots(groups, channels, defaults, slack, root):
     for gid, entry in groups.items():
         if entry.get('access') != 'public':
             continue
-        for path in roots(entry):
+        native_roots = roots(entry)
+        if entry.get('preferred_agy_account') not in (None, 'primary'):
+            mirrors = public_accounts_root(entry['agy_home'])
+            if mirrors.resolve() != mirrors or any(
+                    mirrors.is_relative_to(view) or view.is_relative_to(mirrors) for view in shared):
+                raise ValueError(f'QQ public group {gid} AGY account mirror overlaps shared resources or uses a symlink')
+            native_roots.append(mirrors)
+        for path in native_roots:
             if path == Path('/') or any(path.is_relative_to(p) or p.is_relative_to(path) for p in reserved):
                 raise ValueError(f'QQ public group {gid} path overlaps another public or private root: {path}')
             for key in ('data_dir', 'state_dir'):
@@ -388,6 +412,13 @@ class RouteTable:
         for source in reversed(sources):
             if isinstance(source, dict):
                 result.update({key: source[key] for key in keys if key in source})
+        # Account selection belongs to the destination route, not a model
+        # choice, inherited workspace default or source conversation.
+        if platform in ('qq', 'slack'):
+            section = 'groups' if platform == 'qq' else 'channels'
+            explicit_route = self.data[platform].get(section, {}).get(str(channel), {})
+            if sources[0] and 'preferred_agy_account' in explicit_route:
+                result['preferred_agy_account'] = explicit_route['preferred_agy_account']
         for flag in ('public', 'semi_public', 'announce_tool_reuse', 'allow_member_calibration', 'dreaming_point_reads'):
             if flag in result and type(result[flag]) is not bool:
                 raise ValueError(f'{flag} must be boolean')
@@ -407,7 +438,6 @@ class RouteTable:
                 settings.update(options)
             policy.update({key: source[key] for key in fields if key in source})
         return {**policy, 'settings': settings, 'disabled': not entry.get('enabled', True),
-                'quota_exempt': settings.get('quota_exempt') is True,
                 'excluded': str(channel) in slack.get('context_rebuild_excluded_channels', [])}
 
     def slack_config(self) -> dict[str, Any]:
@@ -487,6 +517,8 @@ class RouteBindings:
         if factory:return factory(base,target,model)
         from .sessions import derive_session
         return derive_session(self.core,base,target,model,reuse_target=True)
+    def spawn_lead_session(self,base,target,model=None):
+        return self.sources[target.platform].spawn_lead_session(base,target,model)
     def catalog(self,query=''):
         rows=[];seen=set()
         for source in self.sources.values():

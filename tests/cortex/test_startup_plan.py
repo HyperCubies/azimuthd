@@ -90,6 +90,10 @@ def test_missing_credentials_and_stale_transport_are_not_delivery(tmp_path, caps
     assert failed['first_failure']['component'] == expected
     assert 'token file' in failed['first_failure']['next_step']
     assert failed['platform_states'][platform]['delivery_verified'] is False
+    diagnosis = invoke(capsys, 'doctor', '--config', path)
+    assert diagnosis['ok'] and diagnosis['ready_for_live'] is False
+    assert 'token file' in diagnosis['live_next_step']
+    assert diagnosis['setup_issues'][0]['next_step']
     if platform == 'qq':
         token.touch(mode=0o600)
         token.write_text('fixture')
@@ -142,6 +146,7 @@ def test_mock_up_reports_actual_confirmed_chat_and_keeps_core_without_renderer(t
             stamp.unlink()
         else:
             stamp.write_text(invalid)
+            stamp.chmod(0o600)
         assert doctor() == {**valid, 'delivery_verified': False, 'delivery_by_channel': {'local': False}}
         assert receipt_rows() == original
     with (tmp_path / 'up.log').open('wb') as stdout:

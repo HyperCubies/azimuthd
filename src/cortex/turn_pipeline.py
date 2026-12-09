@@ -303,6 +303,9 @@ async def _prepare_turn(self,payload):
     table = getattr(self.store, 'event_route_table', None)
     roles = {'model_roles': table.data['model_roles']} if table else {}
     session=replace(session,config={**components,**session.config,**roles})
+    if callable(getattr(table, 'session_policy', None)) and session.target.platform in ('qq', 'slack'):
+        from .routes import sync_preferred_agy_account
+        sync_preferred_agy_account(session.config, table.session_policy(session.target.platform, session.target.channel))
     session=refresh_base(session)
     choice = (dialogue_choice(self.store, session)
               if session.config.get('session_choice') or session.config.get('model_binding') else None)

@@ -17,6 +17,7 @@ INIT_FIELDS = {
 DOCTOR_FIELDS = {
     'ok', 'version', 'config_path', 'data_dir', 'api_url', 'api_reachable',
     'preferred_harness', 'platforms', 'checks', 'startup_plan', 'startup_state',
+    'ready_for_live', 'live_next_step', 'setup_issues',
 }
 CHECKS = {
     'update_status', 'python_version', 'config_file', 'config_permissions', 'routes_schema',

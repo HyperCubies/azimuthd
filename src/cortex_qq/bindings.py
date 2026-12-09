@@ -32,9 +32,11 @@ from .configuration import route_turn_timeout, session_route
 
 
 def _sync_policy(cfg, route):
+    from cortex.routes import sync_preferred_agy_account
     cfg.pop('policy_packs', None)
     if 'policy_packs' in route:
         cfg['policy_packs'] = route['policy_packs']
+    sync_preferred_agy_account(cfg, route)
 
 
 def resolved_route(routes, gid, route=None):

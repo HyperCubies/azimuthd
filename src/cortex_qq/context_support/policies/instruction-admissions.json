@@ -287,7 +287,7 @@
           ],
           "situation": "An opted-in public Codex binding answers a group turn where multiple members or historical claims may be involved.",
           "consumer": "The interactive Codex Agent for a public binding with member_context_enabled.",
-          "required_behavior": "Bind names, statements and reference material to verified QQ identities; separate summaries from original statements; query relevant material or history when evidence is insufficient, conflicting, stale or needs original wording.",
+          "required_behavior": "Bind names, statements and reference material to verified QQ identities; separate summaries from original statements; query relevant material or history when evidence is insufficient, conflicting, stale or needs original wording. Apply, probe and update only current-member interaction preferences according to the task-bound member block.",
           "omission_consequence": "The Agent can attribute one member's statements to another or present an unsupported profile inference as fact.",
           "scope": "Interactive turns on opted-in public Codex bindings only.",
           "lifetime": {
@@ -359,7 +359,7 @@
           },
           "situation": "Using or maintaining group member understanding and shared multi-member group topic profiles.",
           "consumer": "group interactive native model when the workspace opts into profiles-v1",
-          "required_behavior": "Read the configured member profile and topic context by verified identity, distinguish observed facts from hypotheses, and use only authorized group history tools.",
+          "required_behavior": "Read the configured member profile and topic context by verified identity, distinguish observed facts from hypotheses, and use only authorized group history tools. Read current interaction preferences from the dedicated current-member block.",
           "omission_consequence": "The actor would miss known personal context or repeat the previously observed source/selection mistakes.",
           "scope": "Opted-in group profiles-v1 foreground and observation requests only.",
           "lifetime": {

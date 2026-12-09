@@ -461,7 +461,19 @@ def diagnose(args):
     order = ('update_status', 'python_version', 'config_file', 'config_permissions', 'routes_schema', 'model_routes', 'harness_executable',
              'dsh_credentials', 'custom_provider_transport', 'claude_auth', 'api_health', 'render_service', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file')
     checks.sort(key=lambda c: order.index(c['id']))
-    return dict(ok=all(c['status'] != 'fail' for c in checks), version=__version__,
+    ok = all(c['status'] != 'fail' for c in checks)
+    first_failure = (startup_state or {}).get('first_failure')
+    setup_issues = [
+        {'component': row['component'], 'next_step': row['next_step']}
+        for row in (startup_state or {}).get('components', ())
+        if not row['optional'] and not row['setup_ready']
+    ]
+    live_next_step = (first_failure['next_step'] if first_failure else
+                      'Fix the failed configuration checks and rerun doctor.' if not ok else
+                      'Check the platform connection and confirm a reply in your target group or channel.')
+    return dict(ok=ok, version=__version__,
+                ready_for_live=bool(ok and startup_state and not first_failure and not setup_issues),
+                live_next_step=live_next_step, setup_issues=setup_issues,
                 config_path=str(path), data_dir=str(data) if data else None, api_url=api,
                 api_reachable=reachable, preferred_harness=preferred, platforms=platforms, checks=checks,
                 startup_plan=startup_plan, startup_state=startup_state)

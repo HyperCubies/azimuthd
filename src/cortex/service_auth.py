@@ -71,6 +71,10 @@ class ServiceAuth:
             except (OSError, ValueError):
                 continue
             if expected and hmac.compare_digest(expected.encode(), credential.encode()):
+                # Omitted operations is the legacy local-producer contract.
+                # An explicit empty allowlist denies all operations. Owner-
+                # only endpoints must never accept a producer credential,
+                # regardless of an operation declaration.
                 if 'operations' in cfg and operation not in set(cfg['operations']):
                     raise PermissionError('companion_operation_forbidden')
                 return Principal(name, cfg)

@@ -60,7 +60,7 @@ def mount(app, store, *, service_principal, lease, permitted, bindings=None):
             raise code(403, 'task_context_access') from exc
         if ctx['context'].get('public'):
             route = replace(route, config={**route.config, 'public': True})
-        await permitted(ctx, route.target, 'read')
+        await permitted(ctx, route.target, 'read', session_id=route.session_id)
         return ctx, route
 
     async def destination(ctx, route, sid):
@@ -76,7 +76,7 @@ def mount(app, store, *, service_principal, lease, permitted, bindings=None):
         if not session or (route.config.get('public') and domain(route.target) != domain(session.target)):
             raise code(404, 'subscription_target_not_found')
         try:
-            await permitted(ctx, session.target, 'send')
+            await permitted(ctx, session.target, 'send', session_id=session.session_id)
         except HTTPException as exc:
             if route.config.get('public'):
                 raise code(404, 'subscription_target_not_found') from exc
@@ -99,7 +99,7 @@ def mount(app, store, *, service_principal, lease, permitted, bindings=None):
 
     async def write(body, token, subscription_id=None):
         ctx, route = await owner(token)
-        await permitted(ctx, route.target, 'send')
+        await permitted(ctx, route.target, 'send', session_id=route.session_id)
         target = await destination(ctx, route, body.get('session_id'))
         try:
             return change(store, route, target, body, subscription_id=subscription_id)
@@ -121,7 +121,7 @@ def mount(app, store, *, service_principal, lease, permitted, bindings=None):
     @app.delete('/cortex/v1/subscriptions/{subscription_id}')
     async def cancel_(subscription_id: str, x_cortex_task: str | None = Header(None)):
         ctx, route = await owner(x_cortex_task)
-        await permitted(ctx, route.target, 'send')
+        await permitted(ctx, route.target, 'send', session_id=route.session_id)
         try:
             return cancel(store, route, subscription_id)
         except KeyError as exc:

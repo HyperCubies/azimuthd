@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "azimuthd"
-version = "0.4.0"
+version = "0.4.1"
 description = "Send work from QQ groups or Slack to Codex, Claude Code, or DeepSeek Harness, with a durable queue and delivery receipts."
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -104,6 +104,7 @@ ignore-vcs = true
 [tool.hatch.build.targets.wheel]
 only-include = [
   "src/azimuthd_tools/__init__.py",
+  "src/azimuthd_tools/agy_account_paths.py",
   "src/azimuthd_tools/agy_native_input.py",
   "src/azimuthd_tools/bundled/code-view/PLUGIN.md",
   "src/azimuthd_tools/bundled/code-view/plugin.json",
@@ -576,6 +577,7 @@ only-include = [
   "src/cortex_qq/protocol/media.py",
   "src/cortex_qq/protocol/native_mentions.py",
   "src/cortex_qq/protocol/personal_preferences.py",
+  "src/cortex_qq/protocol/preference_dreaming.py",
   "src/cortex_qq/protocol/profile_store.py",
   "src/cortex_qq/protocol/public_egress_proxy.py",
   "src/cortex_qq/protocol/public_pdf.py",
@@ -717,6 +719,7 @@ only-include = [
   ".github/workflows/ci.yml",
   ".github/workflows/publish.yml",
   ".gitignore",
+  "CHANGELOG.md",
   "CONTRIBUTING.md",
   "Dockerfile",
   "LICENSE",
@@ -797,10 +800,16 @@ only-include = [
   "docs/RELEASE-SPEC.md",
   "docs/architecture.md",
   "docs/architecture.zh.md",
+  "docs/assets/architecture-overview.mmd",
+  "docs/assets/architecture-overview.png",
+  "docs/assets/architecture-overview.svg",
+  "docs/assets/demo-custody-receipt.gif",
   "docs/audience-calibration.md",
   "docs/bundled-tools.md",
   "docs/claude-code-harness.md",
   "docs/claude-code-harness.zh.md",
+  "docs/comparison.md",
+  "docs/comparison.zh.md",
   "docs/cortex/architecture-contract.md",
   "docs/cortex/codex-efficiency-w1.md",
   "docs/cortex/custom-provider-fallback.md",
@@ -862,12 +871,14 @@ only-include = [
   "packages/dsh-plugin-azimuthd/test/tools.test.mjs",
   "packages/dsh-plugin-azimuthd/test/update.test.mjs",
   "pyproject.toml",
+  "scripts/demo_custody_loop.py",
   "scripts/export_public_snapshot.py",
   "scripts/release_audit.py",
   "scripts/smoke_qq_wheel.py",
   "scripts/smoke_update.py",
   "scripts/verify_publish_artifacts.py",
   "src/azimuthd_tools/__init__.py",
+  "src/azimuthd_tools/agy_account_paths.py",
   "src/azimuthd_tools/agy_native_input.py",
   "src/azimuthd_tools/bundled/code-view/PLUGIN.md",
   "src/azimuthd_tools/bundled/code-view/plugin.json",
@@ -1340,6 +1351,7 @@ only-include = [
   "src/cortex_qq/protocol/media.py",
   "src/cortex_qq/protocol/native_mentions.py",
   "src/cortex_qq/protocol/personal_preferences.py",
+  "src/cortex_qq/protocol/preference_dreaming.py",
   "src/cortex_qq/protocol/profile_store.py",
   "src/cortex_qq/protocol/public_egress_proxy.py",
   "src/cortex_qq/protocol/public_pdf.py",
@@ -1480,6 +1492,7 @@ only-include = [
   "tests/cortex/test_installed_service.py",
   "tests/cortex/test_onboarding_and_mock.py",
   "tests/cortex/test_startup_plan.py",
+  "tests/cortex/test_hardening_contract.py",
   "tests/cortex/test_slack_member_roles.py",
   "tests/cortex/test_platform_registry.py",
   "tests/cortex/test_plugins_sdk.py",
@@ -1500,6 +1513,7 @@ only-include = [
   "tests/cortex/test_stage3a_boundaries.py",
   "tests/cortex/test_task_mcp_startup.py",
   "tests/cortex/test_update.py",
+  "tests/qq/test_coldstart_personal_preferences.py",
 ]
 
 [tool.pytest.ini_options]

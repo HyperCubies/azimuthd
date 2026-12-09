@@ -410,9 +410,10 @@ class QQIngress:
             parts.append(Part('image',path=str(path),name=path.name))
         with self.store.tx():
             session=self.session(key,source_context=context)
-            result=await self.core.submit(MessageRequest(target=session.target,session_id=session.session_id,parts=tuple(parts)),
-                context=IngressContext(source_key=key,actor='external:'+provider,kind='provider',source_context=context))
-        return {'status':'queued','task_id':result.item_id}
+            item_id=self.core.messages.admit_parts(platform=session.target.platform, channel=session.target.channel,
+                thread=session.target.thread, source_key=key, parts=parts, actor='external:'+provider,
+                kind='provider', session=session, source_context=context)
+        return {'status':'queued','task_id':item_id}
 
     async def recover_preparing(self,**kwargs):return await self.core.recover_preparing(**kwargs)
     async def prepare_item(self,*args,**kwargs):return await self.core.prepare_item(*args,**kwargs)

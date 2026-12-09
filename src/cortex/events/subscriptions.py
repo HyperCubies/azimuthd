@@ -34,8 +34,11 @@ def current_session(store, sid):
                 session = replace(session, config={**session.config, 'semi_public': True})
     elif platform == 'slack':
         channels = topology.get('slack', {}).get('channels') or {}
-        if not channels.get(channel, {}).get('enabled', True):
+        route = channels.get(channel, {})
+        if not route.get('enabled', True):
             raise KeyError(sid)
+        if route.get('semi_public'):
+            session = replace(session, config={**session.config, 'semi_public': True})
     return session
 
 
@@ -50,6 +53,8 @@ def routes(store, sub):
     if domain(manager.target) != (sub['platform'], sub['channel']):
         return None
     if manager.config.get('public') and domain(manager.target) != domain(target.target):
+        return None
+    if manager.config.get('public') and target.session_id != manager.session_id:
         return None
     if target.config.get('compacted') or target.config.get('companion'):
         return None
@@ -93,17 +98,15 @@ def record(row, *, public=False):
 def list_subscriptions(store, manager, subscription_id=None):
     query = 'SELECT * FROM event_subscriptions WHERE platform=? AND channel=?'
     params = domain(manager.target)
+    if manager.config.get('public'):
+        query += ' AND manager=? AND session_id=?'
+        params += (manager.session_id, manager.session_id)
     if subscription_id is not None:
         query += ' AND id=?'
         params += (subscription_id,)
     records = []
     for row in store.db.execute(query + ' ORDER BY created,id', params):
-        if manager.config.get('public') and not row['manager_public']:
-            # The record belongs to the current domain and remains manageable,
-            # but don't expose opaque locators from a different access regime.
-            records.append({k: row[k] for k in ('id', 'state', 'created', 'updated', 'revision')})
-        else:
-            records.append(record(row))
+        records.append(record(row, public=bool(manager.config.get('public') and not row['manager_public'])))
     return records
 
 
@@ -159,10 +162,12 @@ def change(store, manager, target, spec, *, subscription_id=None):
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active')''',
                 (subscription_id, platform, channel, manager.session_id, public, target.session_id, *values, now, now))
         else:
+            scope = ' AND manager=? AND session_id=?' if public else ''
+            params = (manager.session_id, manager.session_id) if public else ()
             n = store.db.execute('''UPDATE event_subscriptions SET manager=?,manager_public=?,session_id=?,type=?,source=?,subject=?,
                 filters=?,mode=?,busy=?,cooldown=?,coalesce=?,once_only=?,expires=?,mutex=?,updated=?,
-                state='active',revision=revision+1,last_admitted=NULL WHERE platform=? AND channel=? AND id=?''',
-                (manager.session_id, public, target.session_id, *values, now, platform, channel, subscription_id)).rowcount
+                state='active',revision=revision+1,last_admitted=NULL WHERE platform=? AND channel=? AND id=?''' + scope,
+                (manager.session_id, public, target.session_id, *values, now, platform, channel, subscription_id, *params)).rowcount
             if not n:
                 raise KeyError(subscription_id)
             store.db.execute("UPDATE event_matches SET state='superseded',due=NULL,ancestry=NULL "
@@ -173,8 +178,12 @@ def change(store, manager, target, spec, *, subscription_id=None):
 def cancel(store, manager, subscription_id):
     with store.tx():
         where = (subscription_id, *domain(manager.target))
+        scope = ''
+        if manager.config.get('public'):
+            scope = ' AND manager=? AND session_id=?'
+            where += (manager.session_id, manager.session_id)
         n = store.db.execute("UPDATE event_subscriptions SET state='cancelled',updated=? "
-                             'WHERE id=? AND platform=? AND channel=?', (time.time(), *where)).rowcount
+                             'WHERE id=? AND platform=? AND channel=?' + scope, (time.time(), *where)).rowcount
         if not n:
             raise KeyError(subscription_id)
         store.db.execute("UPDATE event_matches SET state='cancelled',due=NULL,ancestry=NULL "

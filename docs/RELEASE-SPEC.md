@@ -1,5 +1,9 @@
 # Azimuthd v0.2.0 Release Specification & Architecture Charter
 
+> Historical v0.2.0 record, not the current release or install specification.
+> See [Quickstart](quickstart.md) for current setup and
+> [Architecture](architecture.md) for current component boundaries.
+
 > **Product Positioning**: *Azimuthd* is a self-hosted, reliable control plane for coding agents (DeepSeek Harness / DSH, Codex, AGY, and extensible harnesses) across multiple IM surfaces (Slack, OneBot v11 QQ, and zero-credential Local CLI / Mock).
 >
 > **Distribution Architecture (Route C — Standalone Control Plane + Thin DSH Plugin)**:

@@ -850,6 +850,19 @@ def _resolve_agy_conversation_db(
     if not native_id:
         return None
     cfg = session.config or {}
+    account = cfg.get('agy_account_id')
+    if cfg.get('public') and account:
+        from cortex_harness.agy_accounts import public_account_home, valid_account_id
+        base = (getattr(getattr(config, 'agy', None), 'home', None)
+                or (((route or {}).get('configuration') or {}).get('agy') or {}).get('home')
+                or (((cfg.get('harnesses') or {}).get('agy') or {}).get('environment') or {}).get('HOME')
+                or cfg.get('agy_home'))
+        if base and valid_account_id(account):
+            home = public_account_home(base, account)
+            db_path = home / '.gemini/antigravity-cli/conversations' / f'{native_id}.db'
+            if db_path.is_file():
+                return db_path
+        return None
     homes: list[str] = []
     for cand in (
         cfg.get('agy_home'),

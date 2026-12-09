@@ -442,6 +442,7 @@ def collect_storage_delta(
             continue
 
     sweep_errors: list[dict[str, Any]] = []
+    deferred_steps: list[dict[str, Any]] = []
     active_blockers: list[dict[str, Any]] = []
     suppressed_blockers: list[dict[str, Any]] = []
     sweep_age_min: float | None = None
@@ -460,8 +461,16 @@ def collect_storage_delta(
             for sname, sres in steps.items():
                 if not isinstance(sres, dict):
                     continue
-                if sres.get("ok") is False or sres.get("error"):
-                    sweep_errors.append({"step": sname, "error": str(sres.get("error") or sres.get("stderr") or "failed")[:200]})
+                if sres.get("status") == "deferred" and not sres.get("error") and not sres.get("stderr"):
+                    deferred_steps.append({
+                        "step": sname,
+                        "reason": str(sres.get("reason") or "deferred")[:200],
+                    })
+                elif sres.get("ok") is False or sres.get("error"):
+                    sweep_errors.append({
+                        "step": sname,
+                        "error": str(sres.get("error") or sres.get("stderr") or sres.get("reason") or "failed")[:200],
+                    })
                 for root_item in sres.get("roots") or []:
                     if isinstance(root_item, dict) and root_item.get("errors"):
                         sweep_errors.append({"step": f"{sname}:{root_item.get('root')}", "error": str(root_item["errors"])[:200]})
@@ -504,6 +513,7 @@ def collect_storage_delta(
         "disk_alerts": disk_alerts,
         "sweep_age_min": sweep_age_min,
         "sweep_errors": sweep_errors,
+        "deferred_steps": deferred_steps,
         "active_blockers": active_blockers,
         "suppressed_blockers": suppressed_blockers,
     }

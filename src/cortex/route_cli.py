@@ -79,6 +79,7 @@ def _explain(table, platform, id):
     model, source, role = table.model(platform, id) if not archived else (None, 'archive-only', None)
     return {'target': f'{platform}:{id}', 'enabled': entry.get('enabled', True),
             **{k: entry[k] for k in ('name','access','preset','workspace','session_mode','qq_thread_mode') if k in entry},
+            **{k: entry[k] for k in ('preferred_agy_account',) if k in entry},
             'layers': {'route':entry.get('model'), 'platform':(table.defaults.get(platform) or {}).get('model'),
                        'global': table.data['model_roles']['default']},
             'effective': model, 'source': source, 'role': role}

@@ -228,6 +228,7 @@ def inspect_project(
         inc_pkg["candidate_counts"]["active"] = len(combined)
     return {
         "project": project,
+        "generated_at": now_sh().isoformat(timespec="seconds"),
         "misc_repos": misc_repos,
         "misc_completed": misc_completed,
         "title": spec["title"],
@@ -318,6 +319,80 @@ def cmd_mark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_current_run(pstate: dict[str, Any], day: str | None) -> dict[str, Any] | None:
+    runs_by_day = pstate.get("runs_by_day") or {}
+    target_rk = pstate.get("last_request_key")
+    if not target_rk or not isinstance(runs_by_day, dict):
+        return None
+    ordered_days: list[str] = []
+    for candidate in (day, pstate.get("last_dispatch_day"), now_sh().date().isoformat()):
+        if candidate and candidate not in ordered_days:
+            ordered_days.append(candidate)
+    for d in sorted(runs_by_day, reverse=True):
+        if d not in ordered_days:
+            ordered_days.append(d)
+    for d in ordered_days:
+        runs = runs_by_day.get(d) or []
+        for run in reversed(runs):
+            if isinstance(run, dict) and run.get("request_key") == target_rk:
+                return run
+    return None
+
+
+def _parse_iso_ts(raw: Any) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return datetime.fromisoformat(raw.strip()).timestamp()
+    except ValueError:
+        return None
+
+
+def _mark_clear_scope(
+    current_run: dict[str, Any] | None,
+    obs_file: str | Path | None,
+) -> tuple[set[str] | None, float | None]:
+    """Return (allowed_mark_ids, cutoff_epoch) for --clear-marks, or (None, None) when unscoped."""
+    if obs_file:
+        obs_path = Path(obs_file)
+        if not obs_path.is_file():
+            raise FileNotFoundError(obs_path)
+    elif current_run and current_run.get("obs_path"):
+        obs_path = Path(current_run["obs_path"])
+    else:
+        obs_path = None
+
+    run_cutoff = _parse_iso_ts(
+        (current_run or {}).get("obs_generated_at") or (current_run or {}).get("dispatched_at")
+    )
+    if obs_path is not None and obs_path.is_file():
+        try:
+            frozen = json.loads(obs_path.read_text(encoding="utf-8"))
+        except Exception:
+            if obs_file:
+                raise
+            frozen = None
+        if isinstance(frozen, dict):
+            cutoff_ts = _parse_iso_ts(frozen.get("generated_at")) or run_cutoff
+            snap_marks = frozen.get("pending_marks")
+            if isinstance(snap_marks, list):
+                allowed_ids = {
+                    str(m["id"])
+                    for m in snap_marks
+                    if isinstance(m, dict) and m.get("id")
+                }
+                return allowed_ids, cutoff_ts
+            if cutoff_ts is not None:
+                return None, cutoff_ts
+    if current_run:
+        snap_ids = current_run.get("snapshot_mark_ids")
+        if isinstance(snap_ids, list):
+            return {str(mid) for mid in snap_ids if mid}, run_cutoff
+        if run_cutoff is not None:
+            return None, run_cutoff
+    return None, None
+
+
 def cmd_mark_complete(args: argparse.Namespace) -> int:
     if args.project not in PROJECTS:
         raise SystemExit(f"Unknown project '{args.project}'. Available: {', '.join(PROJECTS)}")
@@ -347,11 +422,10 @@ def cmd_mark_complete(args: argparse.Namespace) -> int:
         prev_head = pstate.get("last_dreamed_head")
         pstate["prev_dreamed_head"] = prev_head
         pstate["last_dreamed_head"] = head
+        current_run = _find_current_run(pstate, args.day)
         if args.project == MISC_PROJECT:
-            runs = (pstate.get("runs_by_day") or {}).get(args.day or now_sh().date().isoformat()) or []
-            current = next((run for run in reversed(runs) if run.get("request_key") == pstate.get("last_request_key")), None)
-            if current and current.get("obs_path"):
-                frozen = json.loads(Path(current["obs_path"]).read_text(encoding="utf-8"))
+            if current_run and current_run.get("obs_path"):
+                frozen = json.loads(Path(current_run["obs_path"]).read_text(encoding="utf-8"))
                 pstate.setdefault("misc_completed", {}).update(frozen.get("misc_completed") or {})
         pstate["last_dreamed_at"] = now_sh().isoformat(timespec="seconds")
         if args.project == STORAGE_PROJECT:
@@ -365,12 +439,31 @@ def cmd_mark_complete(args: argparse.Namespace) -> int:
             if avail_map:
                 pstate["last_disk_avail_bytes"] = avail_map
         cleared = 0
+        preserved_newer_marks = 0
         if args.clear_marks:
+            allowed_ids, cutoff_ts = _mark_clear_scope(current_run, getattr(args, "obs_file", None))
             for m in state.get("marks") or []:
-                if m.get("project") == args.project and m.get("status") == "pending":
+                if m.get("project") != args.project or m.get("status") != "pending":
+                    continue
+                mid = m.get("id")
+                should_clear = False
+                if allowed_ids is not None:
+                    if mid:
+                        should_clear = str(mid) in allowed_ids
+                    elif cutoff_ts is not None:
+                        created_ts = _parse_iso_ts(m.get("created_at"))
+                        should_clear = created_ts is not None and created_ts <= cutoff_ts
+                elif cutoff_ts is not None:
+                    created_ts = _parse_iso_ts(m.get("created_at"))
+                    should_clear = created_ts is not None and created_ts <= cutoff_ts
+                else:
+                    should_clear = True
+                if should_clear:
                     m["status"] = "dreamed"
                     m["dreamed_at"] = pstate["last_dreamed_at"]
                     cleared += 1
+                else:
+                    preserved_newer_marks += 1
         if summary_body:
             saved_report_path = str(
                 save_dream_report(
@@ -393,6 +486,7 @@ def cmd_mark_complete(args: argparse.Namespace) -> int:
                 "last_dreamed_head": head,
                 "last_session_cursor_ts": pstate.get("last_session_cursor_ts"),
                 "cleared_marks": cleared,
+                "preserved_newer_marks": preserved_newer_marks,
                 "pruned_deferred_verdicts": pruned_deferred,
                 "saved_report": saved_report_path,
             },
@@ -577,6 +671,12 @@ def cmd_tick(args: argparse.Namespace) -> int:
                     "request_key": req_key,
                     "model": DREAMING_MODEL,
                     "obs_path": str(obs_path) if obs_path else None,
+                    "obs_generated_at": obs_full.get("generated_at"),
+                    "snapshot_mark_ids": [
+                        str(m["id"])
+                        for m in (obs_full.get("pending_marks") or [])
+                        if isinstance(m, dict) and m.get("id")
+                    ],
                     "obs_inline_bytes": obs_inline_bytes,
                     "obs_full_bytes": obs_full_bytes,
                     "delta_candidates_active": cand_counts.get("active", 0),
@@ -1087,6 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mc.add_argument("--session-cursor-ts", type=float, default=None)
     p_mc.add_argument("--summary-file", default=None, help="三段式 Markdown 结论文件路径（随游标推进原子持久化，防汇报流断连丢失）")
     p_mc.add_argument("--day", default=None, help="结论归属日期 YYYY-MM-DD（默认今日 Asia/Shanghai）")
+    p_mc.add_argument("--obs-file", default=None, help="本轮观测包 obs.json 路径（用于 --clear-marks 精确截断；默认按当前派单记录解析）")
     p_mc.add_argument("--clear-marks", action="store_true")
 
     p_vd = sub.add_parser("verdict", help="维护内容哈希自失效裁决账本（verdicts.json），消除跨天重复误报")

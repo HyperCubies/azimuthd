@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 import json
 import math
+import os
 import sys
 
 _RETIRED_PREFERENCE_KEYS = (
@@ -381,6 +382,16 @@ def ensure_route_dirs(route):
         if projection.is_symlink():
             raise ValueError('public projection must not be a symlink')
         projection.mkdir(exist_ok=True)
+        # Bind an existing, runtime-created instruction file read-only from
+        # the first sandbox, even when the operator hasn't written rules yet.
+        agents = ws / 'AGENTS.md'
+        try:
+            fd = os.open(agents, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            if agents.is_symlink() or not agents.is_file():
+                raise ValueError('public AGENTS.md must be a regular file') from None
+        else:
+            os.close(fd)
         execution_layout(route, ws).bwrap_mounts()
         # Config is separate from identity/auth. Publish a nonempty valid
         # file atomically before either backend starts its first turn.

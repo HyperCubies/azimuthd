@@ -463,7 +463,11 @@ def format_message_pure_lines(
 
     full_body = quote_message_anchors(f"{reply_prefix}{' '.join(combined_pieces)}".strip())
     body_lines = full_body.splitlines() if full_body else [""]
-    out = [f"{line_indent}[{sender_id}] {body_lines[0]}".rstrip()]
+    member = roster_by_id.get(sender_id)
+    name = member.current_name if member else ""
+    if not name or name == sender_id:
+        name = "QQ Agent" if message.get("role") == "assistant" else "群成员"
+    out = [f"{line_indent}{json.dumps(name, ensure_ascii=False)} [{sender_id}] {body_lines[0]}".rstrip()]
     cont_indent = line_indent + "    "
     for cont in body_lines[1:]:
         out.append(f"{cont_indent}{cont}")
@@ -495,7 +499,7 @@ def format_qq_view_pure(
     bot_qq_id: str = "",
     include_current: bool = False,
 ) -> str:
-    """Render clean `(qq_id, stable_name, current_name)` + `[qq_id] message` pure view."""
+    """Render a readable name before the machine sender ID in each message."""
     all_msgs = _collect_snapshot_messages(snapshot)
     triples, by_id = resolve_member_roster(all_msgs, workspace=workspace, bot_qq_id=bot_qq_id)
 

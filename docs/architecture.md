@@ -9,7 +9,7 @@ public commands; `cortexctl` and `cortex-task` remain compatibility aliases.
 
 ```text
 azimuthd_tools   bundled local CLI tools; no Core, driver or adapter imports
-cortex_router    generation/continuity routing; no adapter imports
+cortex_router    stable listener, backend drain and connection-level reconnect; no adapter imports
 cortex_input     durable intake; no adapter or Core import required
 cortex           routes, stores, prompt plans, workers, event and plugin APIs
 cortex_harness   native execution drivers built against Core contracts
@@ -17,6 +17,11 @@ cortex_slack     Slack ingress, bindings and delivery (depends on Core + drivers
 cortex_qq        OneBot transport, bindings and delivery (same dependency direction)
 dsh-plugin       independent ESM bundle; calls CLI and HTTP, not Python internals
 ```
+
+The router holds new requests while a backend drains and reconnects SSE to a
+ready backend. It does not reconstruct events or provide event-level replay
+via `Last-Event-ID`. Durable task state and platform delivery receipts belong
+to Core.
 
 Core does not import Slack or QQ implementations. Adapter-specific hooks are
 declared through `cortex.platforms` entry points. A `PlatformAdapter` can provide

@@ -1,4 +1,4 @@
-"""Stable HTTP/control listener, drain barrier and resumable SSE transport.
+"""Stable HTTP/control listener, drain barrier and connection-level SSE proxy.
 
 Only standard library dependencies. Routes and upstream readiness are data; this
 process never imports the backend or interprets task/model business contracts.
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import stat
 import struct
 import time
 
@@ -88,6 +89,9 @@ def birth(pid):
         return ''
 
 
+_UNKNOWN_OLD_LISTENER = object()
+
+
 class Route:
     def __init__(self, name, spec):
         self.name, self.spec = name, dict(spec)
@@ -95,6 +99,7 @@ class Route:
         self.state = 'active'; self.active = 0; self.held = 0
         self.last_identity = None; self.excluded_identity = None
         self.recovery_started = None
+        self.suspended_socket = None
         self.reconnecting = asyncio.Lock()
         self.queue = asyncio.Lock()  # asyncio.Lock's FIFO acquisition order
 
@@ -122,11 +127,8 @@ class Route:
                 payload = json.loads(b''.join(chunks))
                 identity = payload.get('pid') or Path(self.spec['upstream']).stat().st_ino
                 # A suspended old listener must not release queued requests.
-                if self.excluded_identity is not None and identity == self.excluded_identity:
-                    if self.recovery_started is not None and time.monotonic() - self.recovery_started >= self.spec.get('hold_timeout', 30):
-                        self.excluded_identity = None
-                    else:
-                        return None
+                if self.excluded_identity is _UNKNOWN_OLD_LISTENER or identity == self.excluded_identity:
+                    return None
                 self.last_identity = identity
                 return identity
         except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
@@ -134,12 +136,29 @@ class Route:
         finally:
             await close(writer)
 
+    def socket_identity(self):
+        try:
+            info = Path(self.spec['upstream']).stat()
+        except OSError:
+            return None
+        return (info.st_dev, info.st_ino) if stat.S_ISSOCK(info.st_mode) else None
+
     async def suspend(self):
-        if self.state == 'active':
-            await self.probe()
-        self.excluded_identity = self.last_identity
-        self.recovery_started = time.monotonic()
+        if self.state == 'suspended':
+            return
+        self.suspended_socket = self.socket_identity()
+        old_identity = await self.probe()
+        self.excluded_identity = old_identity if old_identity is not None else _UNKNOWN_OLD_LISTENER
+        self.recovery_started = None
         self.state = 'suspended'; self.ready.clear()
+
+    async def resume(self):
+        self.excluded_identity = None
+        self.recovering()
+        if await self.probe() is not None:
+            self.state = 'active'
+            self.recovery_started = None
+            self.ready.set()
 
     def recovering(self):
         if self.state == 'active':
@@ -172,6 +191,11 @@ class Route:
     async def monitor(self):
         while True:
             if not self.ready.is_set():
+                if self.excluded_identity is _UNKNOWN_OLD_LISTENER and self.suspended_socket is not None:
+                    current_socket = self.socket_identity()
+                    if current_socket is not None and current_socket != self.suspended_socket:
+                        self.excluded_identity = None
+                        self.recovery_started = time.monotonic()
                 identity = await self.probe()
                 if identity is not None:
                     self.state = 'active'; self.excluded_identity = None
@@ -183,8 +207,15 @@ class Route:
                         Path(self.spec['upstream']).stat()
                         reader, writer = await asyncio.open_unix_connection(self.spec['upstream'])
                         await close(writer)
-                    except OSError:
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        # Health failure alone is not evidence of a stopped
+                        # listener. The data socket has now independently
+                        # confirmed that the old endpoint is gone.
+                        if self.excluded_identity is _UNKNOWN_OLD_LISTENER:
+                            self.excluded_identity = None
                         self.recovery_started = time.monotonic()
+                    except OSError:
+                        pass
             await asyncio.sleep(.1)
 
 
@@ -283,10 +314,7 @@ class Router:
                 if route.spec.get('protocol') != 'management' and route.group == payload.get('group'):
                     if path.endswith('/suspend'): await route.suspend()
                     else:
-                        route.excluded_identity = None
-                        route.recovering()
-                        if await route.probe():
-                            route.state = 'active'; route.ready.set()
+                        await route.resume()
             result = self.health()
         else:
             status = 404; result = {'error': 'unknown_router_operation'}
@@ -342,6 +370,7 @@ class Router:
                     while response.split()[1].startswith(b'1'):
                         response, response_fields, response_raw = await headers(up_reader)
                     if b'text/event-stream' in response_fields.get(b'content-type', b''):
+                        sent_response = True
                         route.active -= 1; counted = False
                         stream=asyncio.create_task(self.sse(route, writer, up_reader, upstream, raw, response_fields))
                         disconnected=asyncio.create_task(reader.read(1))
@@ -416,7 +445,15 @@ class Router:
                 finally:
                     if not connect.done(): connect.cancel()
                 upstream.write(connection_header(request_raw, b'close')); await upstream.drain()
-                _, fields, _ = await headers(reader)
+                response, fields, _ = await headers(reader)
+                if (response.split()[1] != b'200'
+                        or b'text/event-stream' not in fields.get(b'content-type', b'')):
+                    break
+            writer.write(b'0\r\n\r\n')
+            await writer.drain()
+        except TimeoutError:
+            writer.write(b'0\r\n\r\n')
+            await writer.drain()
         except (OSError, asyncio.IncompleteReadError):
             pass
         finally:

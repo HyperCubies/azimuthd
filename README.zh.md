@@ -4,13 +4,33 @@
 
 [English](README.md) · [快速开始](docs/quickstart.zh.md) · [架构](docs/architecture.zh.md) · [中文文档目录](docs/README.zh.md) · [Agent 指南（英文）](llms.txt)
 
-[v0.4.0 更新内容](https://github.com/iceglint/azimuthd/releases/tag/v0.4.0)
+[v0.4.1 更新内容](https://github.com/iceglint/azimuthd/releases/tag/v0.4.1)
 
-在 QQ 群或 Slack 里给电脑上的 Codex、Claude Code 或 DeepSeek Harness 派活：任务持久化排队，结果带回执回到原对话。
+**在 QQ 群或 Slack 里，给你现有的编码 Agent 派活。**
+Azimuthd 用 SQLite 保管已接收的任务，把回复带着逐段回执发回原对话。
+它负责派活和交付，不替代 Codex、Claude Code 等 Harness。
 
-- 只用一个终端：直接跑原来的 CLI。
-- 只想把一个聊天窗口接到一个 Agent：用轻量桥接工具。
-- 需要常驻、多入口、多群隔离，或不想重启后丢掉已接收的任务：用 Azimuthd。
+[直跑 CLI、cc-connect、OpenClaw 与 Azimuthd 怎么选](docs/comparison.zh.md) · [离线快速开始](#30-秒入门)
+
+![QQ、Slack 和本地 CLI 进入 SQLite 收件箱；Azimuthd 按会话路由给现有 Agent，回复进入发件箱并逐段记录回执。](docs/assets/architecture-overview.svg)
+
+## 让 coding agent 安装并验收
+
+```text
+先读 https://raw.githubusercontent.com/iceglint/azimuthd/main/llms.txt。
+在新建虚拟环境里从 PyPI 安装 Azimuthd。
+用全新的 ./demo 目录，按 llms.txt 跑离线 init、doctor 和 chat，展示回复和
+已确认的交付回执；如失败，请指出具体命令。未经我明确指定目标，不修改已有配置、
+不安装 DSH profile 插件、不连接真实 Slack / QQ 账号。
+```
+
+## 看一次进程重启，队列里的任务还在不在
+
+![20 秒本地 Mock：写入进程退出后，新进程读回同一个任务；终端的两段回复分别得到确认。](docs/assets/demo-custody-receipt.gif)
+
+*本地 Mock，不是 QQ / Slack 实机投递。写入进程提交后退出，新进程接走同一条队列项。[复跑并录制](docs/comparison.zh.md)。*
+
+## 选择接入方式
 
 | 入口 | 前置条件 | 第一步 |
 | --- | --- | --- |
@@ -56,17 +76,6 @@ Azimuthd 长期专注 **L3/L4 多 IM 持久控制面**：持久收发、授权�
 [活体分层沙箱](docs/qq-public-sandbox.md)。不自研第一方 L2 Harness。仅需要 API 执行时，
 优先采用 OpenCode、Claude Code、Codex CLI 或 DeepSeek Harness（DSH）等成熟工具。
 其他 IM 可按[适配器契约](docs/writing-im-adapters.md)接入。
-
-
-## 让 coding agent 安装并验收
-
-```text
-先读 https://raw.githubusercontent.com/iceglint/azimuthd/main/llms.txt。
-在新建虚拟环境里从 PyPI 安装 Azimuthd。
-用全新的 ./demo 目录，按 llms.txt 跑离线 init、doctor 和 chat，展示回复和
-已确认的交付回执；如失败，请指出具体命令。未经我明确指定目标，不修改已有配置、
-不安装 DSH profile 插件、不连接真实 Slack / QQ 账号。
-```
 
 ## 从 DSH 终端接入
 

@@ -374,7 +374,7 @@ def test_direct_owner_turn_can_authorize_but_wakeup_cannot_launder_history(flow)
 async def test_lead_handoff_and_wakeup_keep_pure_owner_lineage(flow):
     from cortex.lead_handoff import enqueue
     from cortex.slack_identity import classify_c2c_provenance as classify
-    source = flow.session('lead')
+    source = flow.session('lead', team_id='T1')
     flow.add(source, actor='U1')
     source_box = flow.box(source)
     did = enqueue(flow.store, source, replace(source.target, thread=None), 'cut', 'Fresh lead', 'brief',

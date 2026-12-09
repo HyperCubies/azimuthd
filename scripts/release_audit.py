@@ -26,6 +26,7 @@ PUBLIC_TESTS = (
     'test_claude_harness.py',
     'test_onboarding_and_mock.py',
     "test_startup_plan.py",
+    'test_hardening_contract.py',
     "test_slack_member_roles.py",
     'test_update.py',
     'test_qq_local_gateway.py',

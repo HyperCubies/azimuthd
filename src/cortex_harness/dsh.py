@@ -284,6 +284,19 @@ class DshHarness(Consumption):
         # workspace for the sandboxed hook to reach Cortex.
         bridge_dir = Path(session.workspace) if sandbox == 'workspace-write' else None
         await self.bridge.start(bridge_dir)
+        if fence and bridge_dir is not None:
+            # Preserve access to the hook and Unix socket without making their
+            # runtime directory writable to sandboxed tools.
+            from cortex.sandbox_layout import Layout, Rule
+            try:
+                layout = Layout.from_wire(fence)
+                overlay = Rule(str(self.bridge.directory), 'overlay')
+                rules = tuple(sorted((*layout.rules, overlay),
+                                     key=lambda rule: (len(Path(rule.path).parts), Path(rule.path))))
+                fence = Layout.from_wire(Layout(rules).wire()).wire()
+            except BaseException:
+                await self.bridge.close()
+                raise
         kwargs = {'cwd': session.workspace, 'env': environment(session), 'conversation': session.native_session_id,
                   'system_prompt': static_system_prompt(session), 'bridge': self.bridge,
                   'model': model, 'provider': provider, 'permission_mode': sandbox,

@@ -1,12 +1,16 @@
 """Shared asynchronous call/error and stable-inode streaming helpers."""
 import asyncio
 from contextlib import contextmanager
+from contextvars import ContextVar
 import inspect as python_inspect
 import os
 from pathlib import Path
 import stat
 import httpx
 from .contracts import CortexError
+
+# Per delivery attempt, never a global policy change for other adapters/tasks.
+media_boundary = ContextVar('media_boundary', default=None)
 
 async def invoke(function, *args, **kwargs):
     if python_inspect.iscoroutinefunction(function):
@@ -44,6 +48,15 @@ def error(exc, *, writing=False):
 @contextmanager
 def source(path):
     """Hold the same open inode throughout an upload, without copying bytes."""
+    boundary = media_boundary.get()
+    if boundary is not None:
+        from .files.authority import source_file
+        authority, generated = boundary
+        if str(path) in generated:
+            authority = {'public': True, 'workspace': Path(path).parent}
+        with source_file(authority, path) as (opened, size, _):
+            yield opened, size
+        return
     with Path(path).open('rb') as handle:
         st = os.fstat(handle.fileno())
         if not stat.S_ISREG(st.st_mode):

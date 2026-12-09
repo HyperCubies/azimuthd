@@ -108,6 +108,50 @@ def delivery_provenance(store, source_session_id, request, *, as_of=None):
     )
 
 
+def owner_integration_turn(store, session, turn_id):
+    """Direct authorization must come from this turn; only runtime can inherit."""
+    from .store import _input_kind
+    from .update.im_commands import owner
+
+    def lineage(row):
+        ctx = json.loads(row['source_context'] or '{}')
+        if ctx.get('caller_service') or ctx.get('actor_role') == 'collaborator':
+            return 'denied'
+        if row['kind'] == 'c2c' and 'c2c_provenance' in ctx and ctx['c2c_provenance'] != 'owner':
+            return 'denied'
+        kind = _input_kind(row['kind'], row['source_key'], row['actor'], ctx)
+        if kind == 'user':
+            return 'owner' if owner(session.config, row['actor'], platform=session.target.platform) else 'denied'
+        if kind == 'c2c':
+            return 'owner' if ctx.get('c2c_provenance') == 'owner' else 'denied'
+        if kind in ('wakeup', 'automatic', 'delivery_recovery'):
+            return 'runtime'
+        return 'other'
+
+    query = ("SELECT rowid,kind,actor,source_key,source_context,turn_id,state FROM inbox "
+             "WHERE session_id=? AND control IS NULL AND kind!='control'")
+    current = list(store.db.execute(query + " AND turn_id=? AND state!='dropped'",
+                                    (session.session_id, turn_id)))
+    roles = {lineage(row) for row in current}
+    if roles & {'denied', 'other'}:
+        return False
+    if 'owner' in roles:
+        return True
+    if roles != {'runtime'}:
+        return False
+    # Only records preceding the runtime input qualify. A later arrival
+    # cannot supply an Owner anchor to an already-running turn.
+    anchor = False
+    for row in store.db.execute(query + " AND rowid<? AND turn_id IS NOT ?",
+                                (session.session_id, min(row['rowid'] for row in current), turn_id)):
+        role = lineage(row)
+        if role == 'denied':
+            return False
+        if role == 'owner' and row['turn_id'] and row['state'] != 'dropped':
+            anchor = True
+    return anchor
+
+
 def identity(actor, owner_user_id, *, human):
     """Nonhuman workflow inputs are neither owner nor collaborator."""
     return {

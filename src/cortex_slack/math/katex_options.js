@@ -3,7 +3,8 @@
 // KaTeX supports known Unicode scripts and enclosed/CJK symbols through
 // text-mode fallback. Strict compatibility warnings must not reject labels.
 function strict(errorCode) {
-  return errorCode === "unicodeTextInMathMode" || errorCode === "unknownSymbol" ? "ignore" : "error";
+  return errorCode === "unicodeTextInMathMode" || errorCode === "unknownSymbol" || errorCode === "symbolNotInFont"
+    ? "ignore" : "error";
 }
 
 function renderOptions(displayMode) {

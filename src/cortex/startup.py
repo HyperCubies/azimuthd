@@ -134,6 +134,10 @@ def compile_plan(config, routes):
             'components': [asdict(component) for component in components]}
 
 
+UP_MODE = ('Foreground integration runner: exited components are not restarted. '
+           'For long-running production use, use systemd units with Restart=on-failure.')
+
+
 def setup_problem(component, path, config, routes):
     name = component['name']
     platform = component['platform']
@@ -154,14 +158,25 @@ def setup_problem(component, path, config, routes):
             return 'Set the QQ owner ID with --owner-user-id at init.'
         if not any(r.get('enabled', True) for r in routes.get('qq', {}).get('groups', {}).values()):
             return 'Choose a QQ group (azimuthctl qq add-group); the bot must already be a member.'
+        # A configured token file is required even when the gateway runs
+        # externally. A local tokenless loopback test remains supported.
+        local = provider.get('local_gateway', {})
+        from .config_guard import check_file
+        for field, source in (('onebot_token_file', local.get('onebot_token_file') or provider.get('onebot_token_file')),
+                              ('local_gateway.token_file', local.get('token_file'))):
+            if not source:
+                continue
+            try:
+                token_path = path.parent / source
+                if check_file(token_path, os.geteuid()).st_mode & 0o077:
+                    raise ValueError('use mode 0600')
+                if not token_path.read_text(encoding='utf-8').strip():
+                    raise ValueError('token file is empty')
+            except (OSError, ValueError, TypeError):
+                return f'QQ {field} is missing, unreadable, empty, or not private. Set a readable mode-0600 token file and rerun doctor.'
         if 'local_gateway' in provider:
             settings = load('cortex_qq.local_gateway:Settings')
-            local = provider['local_gateway']
-            from .config_guard import check_file
             try:
-                if source := local.get('onebot_token_file') or provider.get('onebot_token_file'):
-                    if check_file(path.parent / source, os.geteuid()).st_mode & 0o077:
-                        raise ValueError('Use mode 0600 for the bridge token file.')
                 settings.load(path)
             except (OSError, ValueError, TypeError) as exc:
                 return f'Check the OneBot endpoints and bridge token file; rerun doctor. {exc}'
@@ -272,7 +287,7 @@ def observe(path, config, routes, plan, *, supervised=None, since=None):
             ready = bool(state.get('fresh') and (
                 state.get('running') or name == 'slack' and not state.get('failed_loops')))
         if process and process.poll() is not None:
-            issue = f'Process exited ({process.returncode}); inspect startup-logs/{name}.log.'
+            issue = f'Process exited ({process.returncode}); up will not restart it. Inspect startup-logs/{name}.log.'
             actionable = True
         connected = None
         if name == 'qq-gateway':
@@ -376,6 +391,7 @@ def up(args):
             raise KeyboardInterrupt
         signal.signal(signal.SIGTERM, terminate)
         try:
+            print(UP_MODE, file=sys.stderr, flush=True)
             write_json(data / 'startup-run.json', {'started_at': since, 'pid': os.getpid()})
             while True:
                 report = observe(path, cfg, routes, plan, supervised=children, since=since)
@@ -399,6 +415,12 @@ def up(args):
                         children[name] = subprocess.Popen(_command(name, path), start_new_session=True,
                                                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
                 for row in report['components']:
+                    name = row['component']
+                    if (name in children and children[name].poll() is not None
+                            and (previous is None or not any(
+                                r['component'] == name and r['next_step'] == row['next_step']
+                                for r in previous['components']))):
+                        print(f'{name}: {row["next_step"]}', file=sys.stderr, flush=True)
                     if row['component'] in retired:
                         row['next_step'] = 'Already running outside this supervisor; stop it there before using up.'
                         row['actionable'] = True

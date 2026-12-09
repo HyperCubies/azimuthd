@@ -274,3 +274,44 @@ def test_actual_same_harness_snapshot_never_inherits_policy_provider(tmp_path):
         actual = FallbackHarness(restored).backend_session(restored, 'codex')
         assert actual.config.get('provider') is None
         assert actual.native_session_id == 'actual-native'
+
+
+def test_preferred_agy_account_refreshes_slack_template_and_survives_pinned_choices(tmp_path):
+    from cortex.model_selection import apply_choice
+    from cortex_slack.bindings import SlackBindings, spawn_session
+
+    path = tmp_path/'routes.json'
+    raw = doc(tmp_path)
+    atomic_write_json(path, raw)
+    cfg = tmp_path/'adapter.json'
+    cfg.write_text(json.dumps({'team_id':'TTEST','channel_id':'CONE',
+        'codex_home':str(tmp_path/'home'),'workspace':str(tmp_path/'slack'),'model':'default'}))
+    with closing(Store(tmp_path/'core.sqlite3')) as core:
+        table = RouteTable(path, store=core)
+        bindings = SlackBindings(core, cfg, routes=table)
+        target = Target('slack', 'CONE')
+        base = bindings.resolve(target)
+        assert 'preferred_agy_account' not in base.config
+
+        route = raw['platforms']['slack']['channels']['CONE']
+        route['preferred_agy_account'] = 'account-2'
+        atomic_write_json(path, raw)
+        refreshed = bindings.resolve(target)
+        assert refreshed.session_id == base.session_id
+        assert core.session(base.session_id).config['preferred_agy_account'] == 'account-2'
+        stage1 = spawn_session(core, refreshed, Target('slack','CONE','1.01'),
+                              {'backend':'dsh','model':'deepseek-flash'})
+        stage2 = spawn_session(core, refreshed, Target('slack','CONE','1.02'),
+                              {'backend':'agy','model':'gemini-4-neon-xhigh'})
+        for prior, model in ((stage1, 'gemini-4-hydrogen-medium'), (stage2, 'gemini-4-neon-high')):
+            fallback = apply_choice(prior, {'backend':'agy','model': model}, bind=True)
+            assert fallback.config['preferred_agy_account'] == 'account-2'
+            assert fallback.config['model'] == model
+        assert 'preferred_agy_account' not in spawn_session(
+            core, refreshed, Target('slack','COTHER','1.01')).config
+        del route['preferred_agy_account']
+        atomic_write_json(path, raw)
+        assert 'preferred_agy_account' not in bindings.resolve(target).config
+        route['preferred_agy_account'] = '../invalid'
+        with pytest.raises(ValueError, match='preferred_agy_account'):
+            validate_routes_payload(raw)

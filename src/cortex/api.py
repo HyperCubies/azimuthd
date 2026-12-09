@@ -4,7 +4,7 @@ from cortex.egress import Egress
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import re
 import os
@@ -217,12 +217,16 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     No component-name whitelist substitutes for that context. Private task clients
     remain responsible for acting only within their owner authorization.
     """
+    delivery.media_config = service_config or {}
+
     async def permitted(lease, target, operation, *, session_id=None):
         archive_only = getattr(route_table, 'qq_archive_only', None)
         if (target.platform == 'qq' and operation in {'display', 'c2c', 'recovery'}
                 and archive_only and archive_only(target.channel)):
             raise HTTPException(403, detail={'code': 'qq_archive_only'})
         source = store.session(lease['session_id'])
+        if lease['context'].get('public'):
+            source = replace(source, config={**source.config, 'public': True})
         from .service_auth import coordinator_slack_target, session_target_allowed
         worker = None
         if (operation == 'c2c' and session_id is None and target.thread
@@ -415,14 +419,16 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             return asdict(await ingress.submit(message,context=context))
         from .events import publish
         try:
-            # The original submit has resolved an existing binding and passes
-            # only Parts, without reference preparation or platform awaits.
             with store.tx():
-                result = await ingress.submit(message,context=context)
-                publish(store, **event, existing_item_id=result.item_id)
+                item_id = ingress.messages.admit_parts(platform=target.platform, channel=target.channel,
+                    thread=target.thread, source_key=context.source_key, parts=parts,
+                    mode=message.mode, kind=context.kind, actor=context.actor, session=session,
+                    source_context=context.source_context)
+                publish(store, **event, existing_item_id=item_id)
         except ValueError as exc:
             raise event_error(exc) from exc
-        return asdict(result)
+        return {'state': 'accepted' if item_id else 'ignored', 'item_id': item_id,
+                'session_id': session.session_id, 'result': None}
 
     @app.get('/cortex/v1/service/sessions/{session_id}/status')
     async def service_session_status(session_id:str,request:Request,request_key:str|None=None):
@@ -610,7 +616,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     async def operation(body:OperationBody,x_cortex_task:str|None=Header(None)):
         context=lease(x_cortex_task);session=store.session(context['session_id'])
         if managed(session) or context['context'].get('origin_lease'):
-            await permitted(context, session.target, body.operation)
+            await permitted(context, session.target, body.operation, session_id=session.session_id)
             adapter = activate(session.target.platform)
             operations = adapter.task_operations(store, session) if adapter and adapter.task_operations else {}
             try:
@@ -632,7 +638,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         from .egress.native_quote import FORWARD_DENIED, FORWARD_OPERATIONS
         if body.operation in FORWARD_OPERATIONS and session.target.platform != 'qq':
             raise HTTPException(403, detail={'code': FORWARD_DENIED})
-        await permitted(context,session.target,body.operation)
+        await permitted(context,session.target,body.operation,session_id=session.session_id)
         provider=delivery.providers.get(session.target.platform)
         if provider is None or not hasattr(provider,'operation'):
             raise HTTPException(404,detail={'code':'adapter_operation_unavailable'})
@@ -752,14 +758,23 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             if existing:
                 delivery_id=existing
             else:
+                file_scope, file_authority = delivery.media_authority(
+                    source, 'public' if context['context'].get('public') else None)
+                if file_scope:
+                    request['restrict_workspace_files'] = file_scope
                 for part in parts:
-                    if part.kind!='diff':
+                    if part.kind != 'diff':
                         for media_path in part_media_paths(part):
-                            path=Path(media_path)
-                            if not path.is_absolute() or not path.is_file():
+                            path = Path(media_path)
+                            if not path.is_absolute() or (not file_authority and not path.is_file()):
                                 raise ValueError('file path must name an existing absolute regular file')
-                            if source.config.get('public') and not path.resolve().is_relative_to(Path(source.workspace).resolve()):
-                                raise HTTPException(403,detail={'code':'public_source_isolation'})
+                            if file_authority:
+                                from .files.authority import FileError, source_file
+                                try:
+                                    with source_file(file_authority, path):
+                                        pass
+                                except FileError as exc:
+                                    raise HTTPException(exc.status, detail={'code': exc.code}) from None
                 if body.mode=='c2c':
                     template_factory=getattr(session_bindings,'template',None)
                     channel_template=(template_factory(Target(target.platform,target.channel))
@@ -866,13 +881,30 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             context = service_context(Principal(SERVICE, {'default_target': feed_target}))
         return await submit(body, context)
 
+    def integration_owner(context):
+        from .events.subscriptions import current_session
+        from .slack_identity import owner_integration_turn
+        try:
+            source = current_session(store, context['session_id'])
+        except KeyError:
+            raise HTTPException(403, detail={'code': 'integration_requires_owner'}) from None
+        if (context.get('caller_service') or context['context'].get('public')
+                or source.config.get('public') or source.config.get('semi_public')
+                or source.config.get('companion')
+                or not owner_integration_turn(store, source, context['task_id'])):
+            raise HTTPException(403, detail={'code': 'integration_requires_owner'})
+        return source
+
+    def integration_context(request, token):
+        if service_credential(request.headers) is not None:
+            raise HTTPException(403, detail={'code': 'integration_requires_owner'})
+        return lease(token)
+
     @app.post('/cortex/v1/integrate/submit', status_code=202)
     async def integrate_submit(body:IntegrateSubmitBody, request:Request, x_cortex_task:str|None=Header(None)):
         from . import integration as _integration
-        context = authenticated(request, x_cortex_task)
-        source = store.session(context['session_id'])
-        if source.config.get('public'):
-            raise HTTPException(403, detail={'code': 'public_source_isolation'})
+        context = integration_context(request, x_cortex_task)
+        source = integration_owner(context)
         origin = Target(**context['context']['default_target']) if context['context'].get('default_target') else source.target
         canonical_origin = delivery.normalize_target(origin)
         registry_path = Path(os.environ.get('CORTEX_INTEGRATION_REGISTRY') or _integration.DEFAULT_REGISTRY)
@@ -913,12 +945,11 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     @app.get('/cortex/v1/integrate/status/{job_id}')
     async def integrate_status(job_id:str, request:Request, x_cortex_task:str|None=Header(None)):
         from . import integration as _integration
-        context = authenticated(request, x_cortex_task)
-        source = store.session(context['session_id'])
-        if source.config.get('public'):
-            raise HTTPException(403, detail={'code': 'public_source_isolation'})
+        context = integration_context(request, x_cortex_task)
+        source = integration_owner(context)
         registry_path = Path(os.environ.get('CORTEX_INTEGRATION_REGISTRY') or _integration.DEFAULT_REGISTRY)
-        status_row = await asyncio.to_thread(_integration.get_job_status, registry_path, job_id)
+        status_row = await asyncio.to_thread(_integration.get_job_status, registry_path, job_id,
+                                             source_session=source.session_id)
         if status_row is None:
             raise HTTPException(404, detail={'code': 'integration_job_not_found'})
         return status_row
@@ -978,15 +1009,13 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         source = store.session(context['session_id'])
         original = store.session(row['source_session'])
         if source.session_id != original.session_id:
-            # Target observation is allowed when the current authorized task owns
-            # that conversation, otherwise consult the admitted contextual policy.
-            if source.config.get('semi_public') and not source.config.get('public'):
-                try:
-                    await permitted(context, original.target, 'status', session_id=original.session_id)
-                except HTTPException as exc:
+            try:
+                await permitted(context, original.target, 'status', session_id=original.session_id)
+            except HTTPException as exc:
+                if (source.config.get('public') or source.config.get('semi_public')
+                        or context['context'].get('public')):
                     raise HTTPException(404, detail={'code': 'delivery_not_found'}) from exc
-            else:
-                await permitted(context, original.target, 'status')
+                raise
         return row
 
     @app.get('/cortex/v1/status/{delivery_id}')
@@ -1017,11 +1046,10 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
 
     @app.post('/cortex/v1/retry/{delivery_id}',status_code=202)
     async def retry(delivery_id:str,request:Request,x_cortex_task:str|None=Header(None)):
-        context=authenticated(request,x_cortex_task); row=await visible(delivery_id,context)
-        if row['state'] not in {'delivery_failed','delivery_unknown'}:
+        context=authenticated(request,x_cortex_task); await visible(delivery_id,context)
+        if not store.retry_delivery(delivery_id):
             raise HTTPException(409,detail={'code':'delivery_not_retryable_in_current_state'})
-        store.db.execute('UPDATE deliveries SET attempts=0 WHERE delivery_id=?',(delivery_id,))
-        store.set_delivery(delivery_id,'delivery_unknown'); delivery.wake.set()
+        delivery.wake.set()
         return {'delivery_id':delivery_id,'state':'delivery_unknown'}
 
     @app.post('/cortex/v1/recovery/{delivery_id}')
@@ -1208,19 +1236,14 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             target_session = store.session(sid)
         except KeyError as exc:
             raise HTTPException(404, detail={'code': 'session_not_found'}) from exc
-        source = store.session(context['session_id'])
-        if sid != source.session_id and source.config.get('semi_public') and not source.config.get('public'):
+        if sid != context['session_id']:
             try:
                 await permitted(context, target_session.target, operation, session_id=sid)
-                if target_session.config.get('public'):
-                    raise HTTPException(403)
             except HTTPException as exc:
                 raise HTTPException(404, detail={'code': 'session_not_found'}) from exc
-        else:
-            if target_session.config.get('public'):
-                raise HTTPException(403, detail={'code': 'wakeup_requires_private_work_session'})
-            if sid != source.session_id:
-                await permitted(context, target_session.target, operation)
+        if target_session.config.get('public'):
+            # Unauthorized cross-session sources were already masked above.
+            raise HTTPException(403, detail={'code': 'wakeup_requires_private_work_session'})
         return target_session
 
     def require_wakeup_key(principal, key):
@@ -1304,8 +1327,14 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                 # Even a direct Slack child of the coordinator must carry the
                 # durable worker marker. Don't widen the general status route.
                 direct_child = False
-            if watch_sid != caller.session_id and not (direct_child or linked_worker):
-                await permitted(ctx, child_session.target, 'status')
+            public_caller = caller.config.get('public') or ctx['context'].get('public')
+            if watch_sid != caller.session_id and (public_caller or not (direct_child or linked_worker)):
+                try:
+                    await permitted(ctx, child_session.target, 'status', session_id=watch_sid)
+                except HTTPException as exc:
+                    if public_caller:
+                        raise HTTPException(404, detail={'code': 'watch_session_not_found'}) from exc
+                    raise
         def arm(_mutate):
             return arm_wakeup(
                 store,

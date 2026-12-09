@@ -5,6 +5,7 @@ import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -109,9 +110,9 @@ def builds(root, node):
         specs = [DEP + ('==2.0.0' if v == VERSIONS[2] else '==1.0.0')]
         if v == VERSIONS[2]:
             specs.append(ADDED + '==1.0.0')
-        pyproject.write_text(old[0].replace('version = "0.2.2"', f'version = "{v}"', 1).replace(
+        pyproject.write_text(re.sub(r'^version = "[^"]+"$', f'version = "{v}"', old[0], count=1, flags=re.M).replace(
             'dependencies = [', 'dependencies = [\n' + ''.join('  ' + json.dumps(spec) + ',\n' for spec in specs), 1))
-        init.write_text(old[1].replace('"0.2.2"', f'"{v}"'))
+        init.write_text(re.sub(r'^__version__ = "[^"]+"$', f'__version__ = "{v}"', old[1], count=1, flags=re.M))
         if v == VERSIONS[2]:
             doctor = staging / 'src/cortex/onboarding.py'
             doctor.write_text(doctor.read_text().replace(
@@ -127,7 +128,7 @@ def builds(root, node):
     return releases, wheels
 
 
-def exercise(root, node, deps, releases, wheels):
+def exercise(root, node, deps, releases, wheels, *, dependency_wheels=None):
     published = {'python': [VERSIONS[0]], 'npm': list(VERSIONS[:2])}
 
     class Registry(BaseHTTPRequestHandler):
@@ -168,24 +169,31 @@ def exercise(root, node, deps, releases, wheels):
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            run_matrix(root, node, deps, releases, published, f'http://127.0.0.1:{server.server_port}')
+            run_matrix(root, node, deps, releases, published, f'http://127.0.0.1:{server.server_port}',
+                       dependency_wheels=dependency_wheels)
         finally:
             server.shutdown()
             worker.join()
 
 
-def run_matrix(root, node, deps, releases, published, origin):
+def run_matrix(root, node, deps, releases, published, origin, *, dependency_wheels=None):
     import sqlite3
     import tarfile
 
     venv = root / 'venv'
-    command([sys.executable, '-m', 'venv', '--system-site-packages', venv], cwd=root)
+    inherited = [] if dependency_wheels is not None else ['--system-site-packages']
+    command([sys.executable, '-m', 'venv', *inherited, venv], cwd=root)
     env = {k: v for k, v in os.environ.items() if not k.startswith(('CORTEX_', 'PIP_', 'AZIMUTHD_'))
            and k not in ('CI', 'PYTHONPATH', 'VIRTUAL_ENV', 'INVOCATION_ID')}
     env.update(PIP_CONFIG_FILE=os.devnull, PIP_DISABLE_PIP_VERSION_CHECK='1', PIP_NO_CACHE_DIR='1',
                AZIMUTHD_PYPI_URL=origin, AZIMUTHD_NPM_REGISTRY_URL=origin, DSH_HOME=str(root / 'dsh'),
                PATH=os.pathsep.join((str(venv / 'bin'), str(node.parent), env['PATH'])))
     python = venv / 'bin/python'
+    if dependency_wheels is not None:
+        # Avoid unrelated installed extensions affecting pip check and rollback
+        # verification. The wheelhouse is searched only in addition to the
+        # simulated registry; fixture Azimuthd releases still come from loopback.
+        env['PIP_FIND_LINKS'] = str(dependency_wheels)
     command([python, '-m', 'pip', 'install', '--no-index', '--no-deps', '--force-reinstall',
              *deps], cwd=root, env=env)
     command([python, '-m', 'pip', 'install', '--index-url', origin + '/simple', 'azimuthd[rendering]==0.2.1'], cwd=root, env=env)
@@ -278,10 +286,13 @@ def main():
     p.add_argument('--node', type=Path, required=True, help='Node 24 executable')
     p.add_argument('--rendering-wheels', type=Path, nargs=2, required=True,
                    help='Local markdown-it-py and Pillow wheels (installed inside the smoke venv)')
+    p.add_argument('--dependency-wheels', type=Path,
+                   help='Offline wheelhouse for runtime dependencies; use a clean venv instead of shared packages')
     args = p.parse_args()
     root, node = args.output.resolve(), args.node.absolute()
     root.mkdir(mode=0o700)
-    exercise(root, node, [p.resolve() for p in args.rendering_wheels], *builds(root, node))
+    exercise(root, node, [p.resolve() for p in args.rendering_wheels], *builds(root, node),
+             dependency_wheels=args.dependency_wheels.resolve(strict=True) if args.dependency_wheels else None)
 
 
 if __name__ == '__main__':

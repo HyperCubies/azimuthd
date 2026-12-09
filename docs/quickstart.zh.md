@@ -18,7 +18,7 @@ JSON 结果包含回复文本、回合 ID、交付 ID 和已确认的终端回�
 
 API 未启动时，doctor 给出警告；API 能响应但自报故障时，doctor 返回错误。复用非默认位置的配置可设置 `CORTEX_CONFIG`。`--force` 会替换生成的路由与配置，先检查或备份本地改动。`--enable-dreaming` 只生成空任务列表，配置并调用任务前不会运行。
 
-容器方式：`docker compose run --build --rm chat` 运行同样的离线对话；`docker compose up --build -d --wait cortex` 启动本地 Core API，不启动 IM 监听。API 默认绑定容器回环地址，不向宿主发布端口；该入口不启动托管路由器、工作进程或故障处理桥。API 和演示对话各有发件队列消费者，应使用不同的存储。
+容器方式：`docker compose run --build --rm chat` 运行同样的离线对话；`docker compose up --build -d --wait cortex` 只启动本地 Core/Mock，不启动 IM 监听。API 默认绑定容器回环地址，不向宿主发布端口；该入口不启动托管路由器、工作进程或故障处理桥。API 和演示对话各有发件队列消费者，应使用不同的存储。
 
 ## 选择场景并托管启动
 
@@ -27,11 +27,19 @@ API 未启动时，doctor 给出警告；API 能响应但自报故障时，docto
 前后台双层工作台（`frontback`）。QQ 承载需要硬隔离的公开前台，Slack 可作
 个人工作台、协作室或双层部署的后台。参见[完整参数和命令示例](quickstart.md#3-add-a-real-im-adapter)。
 
-`azimuthctl doctor --config ./cortex-data/config.json` 检查配置，
-`azimuthctl up --config ./cortex-data/config.json` 托管启动。用 `up --plan` 可只看
-计划不启动。进程启动、平台连接、原生交付回执是三项独立状态。实际在群里发
-`!help` 并看见回复后，再试一个正常任务；启动命令不会自动向群发信或替你确认交接。
-诊断留在操作者终端；可选图片渲染器缺失时，消息仍以可读文本送出。
+首次接通真实 IM，按三步验收：
+
+1. **配置就绪：**用 `azimuthctl doctor --config ./cortex-data/config.json`。
+   离线的 `ok: true` 不代表服务已启动；若 `ready_for_live: false`，按
+   `setup_issues` 和 `live_next_step` 处理缺项或启动组件。
+2. **平台已连：**用 `azimuthctl up --config ./cortex-data/config.json`，确认
+   OneBot 正向 WebSocket 或 Slack Socket Mode 显示已连接；仅有进程或心跳不算接通。
+3. **首条目标回执：**在绑定群或频道发 `!help`（QQ 公开群先 @ 机器人），
+   看原位置收到回复，再试一个正常任务。启动不会自动向群发信。
+
+`up --plan` 只显示计划；`up` 是前台联调编排器，子进程退出不会自动拉起。
+生产长期运行请用配置了 `Restart=on-failure` 的 systemd 单元。
+可选图片渲染器缺失时，回复仍以可读文本送出。
 
 
 ## 2. 使用 DSH 代替 Mock

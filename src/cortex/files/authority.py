@@ -77,28 +77,52 @@ def authorize_target(context, target):
         raise FileError("public_cross_target_denied", 403)
 
 
+def media_authority(session, scope, config):
+    """Host policy, shared by admission and transport; no roots from a send body."""
+    workspace = Path(os.path.abspath(session.workspace))
+    result = {'public': True, 'workspace': workspace}
+    base = config.get('workspace_data_root') or config.get('qq_work_data_root')
+    if scope == 'semi_public' and base:
+        alias = workspace / 'data-workspace'
+        # The writable workspace can name a mount, but cannot grant authority
+        # over its destination. The host root independently defines the peer.
+        expected = Path(base).resolve() / workspace.name
+        if alias.is_dir() and alias.resolve() == expected:
+            result['data_workspace'] = expected
+    return result
+
+
 @contextmanager
 def source_file(context, value):
     raw = Path(value)
     if not value:
         raise FileError("file_path_required")
-    workspace = Path(context["workspace"]).resolve()
+    workspace = Path(os.path.abspath(context["workspace"]))
     path = raw if raw.is_absolute() else workspace / raw
     fd = None
     try:
         if context.get("public"):
-            # Walk from an open workspace fd: symlink/rename races cannot switch
-            # any parent to a host path after the check.
-            try:
-                parts = path.relative_to(workspace).parts
-            except ValueError:
-                raise FileError("public_path_outside_workspace", 403) from None
-            if not parts or any(part in ("..", ".") for part in parts):
+            canonical = workspace.resolve()
+            data = context.get('data_workspace')
+            aliases = [(workspace, canonical), (canonical, canonical)]
+            if data is not None:
+                aliases[:0] = [(workspace / 'data-workspace', data),
+                               (canonical / 'data-workspace', data), (data, data)]
+            for alias, root in aliases:
+                if path.is_relative_to(alias):
+                    parts = path.relative_to(alias).parts
+                    break
+            else:
                 raise FileError("public_path_outside_workspace", 403)
-            fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
-            for index, part in enumerate(parts):
+            if not parts or '..' in parts:
+                raise FileError("public_path_outside_workspace", 403)
+            # Canonicalize only the trusted root; walk the resulting absolute
+            # directory chain and all user components without following links.
+            components = (*root.parts[1:], *parts)
+            fd = os.open(root.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            for index, part in enumerate(components):
                 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                if index < len(parts) - 1:
+                if index < len(components) - 1:
                     flags |= os.O_DIRECTORY
                 next_fd = os.open(part, flags, dir_fd=fd)
                 os.close(fd)
@@ -108,9 +132,15 @@ def source_file(context, value):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise FileError("regular_file_required")
-        yield Path(f"/proc/self/fd/{fd}"), info.st_size, path.name
     except OSError as exc:
-        raise FileError("file_unavailable:" + type(exc).__name__, 403) from None
-    finally:
         if fd is not None:
             os.close(fd)
+        raise FileError("file_unavailable:" + type(exc).__name__, 403) from None
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+    try:
+        yield Path(f"/proc/self/fd/{fd}"), info.st_size, path.name
+    finally:
+        os.close(fd)

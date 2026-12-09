@@ -25,7 +25,7 @@ local edits first. `--enable-dreaming` creates an empty job list; nothing runs
 until you configure and invoke a job.
 
 Container: `docker compose run --build --rm chat` runs the same turn. To run
-the local Core API (no IM listeners), use `docker compose up --build -d --wait cortex`.
+the local Core API (Mock only; no IM listeners), use `docker compose up --build -d --wait cortex`.
 The API binds to container loopback by default, with no published port.
 This entrypoint does not run the managed router, workers or incident bridge.
 The API and demo use separate stores, since each has its own Outbox consumer.
@@ -102,18 +102,23 @@ app and channel IDs. Use `--workspace` for the private project's directory.
 For QQ collaboration, repeat `--qq-collaborator-id`; these accounts can use
 the room but do not become the owner.
 
-- **Process started:** the supervisor can see the process; readiness is
-  reported separately and controls when dependent components may start.
-- **Platform connected:** the OneBot forward socket or Slack Socket Mode is
+Verify the first live reply in three steps:
+
+1. **Configuration ready:** run `doctor`. Offline `ok: true` means the
+   configuration checks passed; it does not mean the stack is running. If
+   `ready_for_live: false`, follow `setup_issues` and `live_next_step`.
+2. **Platform connected:** run `up` and check that the OneBot forward socket or Slack Socket Mode is
   currently connected. A stale listener heartbeat does not count.
-- **Delivery verified:** every selected channel or group has a confirmed
+3. **Delivery verified:** every selected channel or group has a confirmed
   native message receipt for this managed run. Send `!help` (mention the bot
   in a public QQ group), check that its reply appears in the intended place,
   then try an ordinary task. Startup does not send test messages or confirm
   business handoffs for you.
 
-Use `up --plan` or `doctor --json` to inspect the same plan. `up` runs in the
-foreground; Ctrl-C stops only its own children. Failed components and next
+Use `up --plan` or `doctor --json` to inspect the same plan. `up` is for
+foreground integration testing; it does not restart exited children.
+Use systemd units with `Restart=on-failure` for long-running production.
+Ctrl-C stops only its own children. Failed components and next
 steps appear in the operator's terminal, and logs stay in the state
 directory. The optional local renderer uses 18187 by default; without it,
 replies remain readable text. Use a separate state directory for offline

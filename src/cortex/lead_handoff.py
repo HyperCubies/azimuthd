@@ -1,4 +1,5 @@
 """Durable Slack lead handoff; the Outbox owns the native thread receipt."""
+from collections import defaultdict
 from dataclasses import asdict
 import json
 import time
@@ -15,6 +16,16 @@ class LeadRouteBusy(CortexError):
 
 def link(target):
     return f"https://app.slack.com/archives/{target.channel}/p{target.thread.replace('.', '')}"
+
+
+def root_session_id(base, target):
+    binding = base.config.get('channel_session_key') or base.config.get('legacy_session')
+    team = base.config.get('team_id') or (binding or '').partition(':')[0]
+    if not team and base.session_id.startswith('slack:'):
+        team = base.session_id.split(':', 2)[1]
+    if not team:
+        raise CortexError('slack_team_binding_missing', category='routing')
+    return f'slack:{team}:{target.channel}:{target.thread}'
 
 
 def successor(store, session):
@@ -88,8 +99,28 @@ def commit(store, old_sid, new_sid, target, request_key):
                AND coalesce(actor,'')!='cortex:wakeup' AND state IN ('queued','staged') LIMIT 1""", (old_sid,)).fetchone()):
         raise LeadRouteBusy('lead_handoff_draining_c2c')
     now = time.time()
-    edge = {'session_id': new_sid, 'channel': target.channel, 'thread_ts': target.thread,
-            'url': link(target), 'at': now, 'request_key': request_key}
+    route = {'session_id': new_sid, 'channel': target.channel, 'thread_ts': target.thread, 'url': link(target)}
+    # Walk backwards from the retiring lead, including ancestors from before
+    # path compression. Read reverse edges once, not one table scan per hop.
+    predecessors = defaultdict(list)
+    for sid, next_sid in store.db.execute("""SELECT session_id,
+        json_extract(data,'$.config.superseded_by.session_id') AS next_sid
+        FROM sessions WHERE next_sid IS NOT NULL"""):
+        predecessors[next_sid].append(sid)
+    visited = {old_sid}
+    stack = [old_sid]
+    while stack:
+        for sid in predecessors.get(stack.pop(), ()):
+            if sid not in visited:
+                visited.add(sid)
+                stack.append(sid)
+    visited.remove(old_sid)
+    # Retain the original retirement timestamp and request of earlier leads.
+    route_json = dumps(route)
+    store.db.executemany("""UPDATE sessions SET data=json_set(data,'$.config.superseded_by',
+                              json_patch(json_extract(data,'$.config.superseded_by'),json(?)))
+                              WHERE session_id=?""", ((route_json, sid) for sid in visited))
+    edge = {**route, 'at': now, 'request_key': request_key}
     store.db.execute("UPDATE sessions SET data=json_set(data,'$.config.superseded_by',json(?)) WHERE session_id=?",
                      (dumps(edge), old_sid))
     store.db.execute("""UPDATE sessions SET data=json_set(data,'$.config.c2c_parent_session_id',?)

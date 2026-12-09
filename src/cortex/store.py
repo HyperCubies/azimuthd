@@ -544,7 +544,8 @@ class Store:
     def take_box(self, session_id):
         with self.tx():
             from .update.gate import admission_paused
-            if self.active_turn(session_id) or admission_paused(self.path):
+            if (self.db.execute(f'SELECT 1 FROM turns WHERE session_id=? AND state IN {ACTIVE_TURN_STATES}',
+                                (session_id,)).fetchone() or admission_paused(self.path)):
                 return None
             pending = self.db.execute("SELECT * FROM inbox WHERE session_id=? AND state IN ('queued','preparing') AND turn_id IS NULL "
                                    'ORDER BY created,rowid', (session_id,)).fetchall()
@@ -1059,11 +1060,25 @@ class Store:
             if budget is not None:receipt={**receipt,'transfer_bytes':budget}
             self.db.execute('UPDATE delivery_parts SET state=?,receipt=? WHERE delivery_id=? AND ordinal=?',
                             ('delivered' if delivered else 'sending', dumps(receipt), delivery_id, ordinal))
-            self.db.execute('UPDATE deliveries SET updated=?,version=version+1 WHERE delivery_id=?', (time.time(), delivery_id))
+            self.db.execute(
+                "UPDATE deliveries SET updated=?,version=version+1,"
+                "error=CASE WHEN ? AND json_extract(error,'$.ordinal')=? "
+                "AND json_extract(error,'$.readback_only') IS NOT NULL THEN NULL ELSE error END "
+                "WHERE delivery_id=?", (time.time(), delivered, ordinal, delivery_id))
 
     def recover_deliveries(self):
         # Called by the one Delivery owner after acquiring its process lock.
         self.db.execute("UPDATE deliveries SET state='delivery_unknown',due=?,version=version+1 WHERE state='sending'", (time.time(),))
+
+    def retry_delivery(self, delivery_id):
+        """Reschedule, preserving platform custody and reconciliation evidence."""
+        now = time.time()
+        with self.tx():
+            return bool(self.db.execute(
+                "UPDATE deliveries SET state='delivery_unknown',due=?,updated=?,version=version+1 "
+                "WHERE delivery_id=? AND state IN ('delivery_failed','delivery_unknown')",
+                (now, now, delivery_id),
+            ).rowcount)
 
     def issue_lease(self, session_id, task_id, *, ttl=3600, context=None):
         token = secrets.token_urlsafe(32)

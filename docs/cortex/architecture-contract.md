@@ -40,3 +40,10 @@ map such as `{"default": 20, "qq": 40}`. This controls ordinary retryable
 failures; ambiguous native writes retain the separate reconciliation window
 and readback-only behavior. Exhaustion is terminal and retains the underlying
 failure code and original request identity for diagnosis.
+
+For public media, native reads stay beneath the session's workspace. For
+semi-public media, an operator can also set the Core host's
+`workspace_data_root` (`qq_work_data_root` is accepted for existing hosts).
+A workspace's `data-workspace` alias may name only the directory with that
+workspace's name under the configured root. Both the alias and that directory's
+direct path work; symlinks below either permitted root are not followed.

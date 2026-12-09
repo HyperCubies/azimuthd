@@ -121,10 +121,24 @@ class NativeHost(BaseNativeHost):
         if required:raise HTTPException(409,detail='task is no longer active')
         return None
 
-    def task_for_turn(self,session_id,turn_id,*,item_id=None):
+    def task_for_turn(self,session_id,turn_id,*,item_id=None,member_preference=False):
         turn=self.core.db.execute("SELECT * FROM turns WHERE session_id=? AND turn_id=? AND state='running'",(session_id,turn_id)).fetchone()
         if not turn:raise HTTPException(409,detail='task is no longer active')
-        row=self.core.db.execute("SELECT * FROM inbox WHERE turn_id=? AND state='processing' AND (? IS NULL OR item_id=?) ORDER BY created LIMIT 1",(turn_id,item_id,item_id)).fetchone()
+        if member_preference:
+            # Check against the active inbox, including newly consumed steers.
+            # An older prompt must not silently act as the newest speaker.
+            rows = self.core.db.execute(
+                "SELECT * FROM inbox WHERE turn_id=? AND state='processing' "
+                "ORDER BY created DESC,rowid DESC LIMIT 2", (turn_id,),
+            ).fetchall()
+            row = rows[0] if rows else None
+            if row and (item_id != row['item_id'] if item_id is not None else len(rows) > 1):
+                raise HTTPException(409, detail='use source_item_id from the current consumed QQ input')
+        else:
+            row = self.core.db.execute(
+                "SELECT * FROM inbox WHERE turn_id=? AND state='processing' AND (? IS NULL OR item_id=?) "
+                "ORDER BY created,rowid LIMIT 1", (turn_id,item_id,item_id),
+            ).fetchone()
         if row is None:raise HTTPException(409,detail='native consumption is not yet confirmed')
         session=self.core.session(session_id);runtime=self.runtimes.get(session.target.channel)
         if runtime is None:raise HTTPException(404,detail='QQ route is unavailable')
@@ -135,7 +149,9 @@ class NativeHost(BaseNativeHost):
         alias=self.core.db.execute("SELECT source_id FROM imports WHERE source=? AND kind IN ('input','live-input') AND dest_id=? ORDER BY kind LIMIT 1",(origin,row['item_id'])).fetchone()
         task=domain.store.get_task(alias[0] if alias else row['item_id'])
         if task is None:raise HTTPException(404,detail='task identity is unavailable')
-        return runtime,domain,{**task,'_session_id':session_id,'_turn_id':turn_id,'_item_id':row['item_id']}
+        return runtime,domain,{**task,'_session_id':session_id,'_turn_id':turn_id,'_item_id':row['item_id'],
+                               '_observation': bool(session.config.get('observation') or row['kind']=='observation'),
+                               '_input_kind': row['kind']}
 
     async def configure(self):
         if self.stopping:raise HTTPException(503,detail="qq_host_draining")
@@ -467,8 +483,17 @@ class NativeHost(BaseNativeHost):
                 # session_id/turn_id to establish a caller.
                 return await self.operation(None, None, None, body['operation'], body.get('payload') or {},
                                             task_token=request.headers.get('x-cortex-task'))
-            runtime,domain,task=self.task_for_turn(str(body['session_id']),str(body['turn_id']))
-            try:return await self.operation(runtime,domain,task,str(body['operation']),body.get('payload') or {})
+            name = str(body['operation'])
+            payload = body.get('payload') or {}
+            member_preference = name == 'personal_preferences'
+            item_id = payload.get('source_item_id') if member_preference else None
+            if item_id is not None and (not isinstance(item_id, str) or not item_id.strip()):
+                raise HTTPException(422, detail='invalid source_item_id')
+            runtime,domain,task=self.task_for_turn(
+                str(body['session_id']), str(body['turn_id']), item_id=item_id,
+                member_preference=member_preference,
+            )
+            try:return await self.operation(runtime,domain,task,name,payload)
             except PermissionError as exc:raise HTTPException(403,detail=str(exc)) from exc
             except (ValueError,KeyError) as exc:raise HTTPException(422,detail=str(exc)) from exc
         return app
@@ -547,18 +572,36 @@ class NativeHost(BaseNativeHost):
         if name.startswith('schedules.'):
             return await self.schedule_operation(runtime,domain,task,name.split('.',1)[1],payload)
         if name=='personal_preferences':
-            if not binding.is_public or not binding.member_context_enabled or not str(task['sender_id']).isdigit():
+            from .protocol.personal_preferences import (
+                effective_preferences, member_preference_route, read_preferences,
+                verified_member_sender, write_preference,
+            )
+            from .protocol.identities import signed_message_id
+            sender = str(task['sender_id'])
+            if not (member_preference_route(public=binding.is_public, semi_public=binding.is_semi_public,
+                                            member_context_enabled=binding.member_context_enabled,
+                                            observation=task.get('_observation'))
+                    and verified_member_sender(sender) and task.get('origin') == 'qq'
+                    and task.get('_input_kind') == 'user'):
                 raise PermissionError('personal preferences unavailable for this task')
             if payload.get('scope','self')!='self':raise PermissionError('only the current sender can edit their own preferences')
-            from cortex_qq.protocol.personal_preferences import read_preferences, write_preference
-            if payload.get('operation','read')=='read':result=read_preferences(binding.workspace,str(task['sender_id']))
+            action = payload.get('operation', 'read')
+            if action == 'read':
+                result = read_preferences(binding.workspace, sender)
             else:
-                quote=str(payload.get('source_quote') or '')
-                if not quote.strip() or quote not in task['text']:raise ValueError('current request source_quote is required')
-                result=await asyncio.to_thread(write_preference,binding.workspace,str(task['sender_id']),operation=payload['operation'],
-                    key=str(payload.get('key') or ''),preference=str(payload.get('preference') or ''),
-                    source={'task_id':task['task_id'],'message_id':task['source_message_id'],'sender_id':task['sender_id'],'quote':quote})
-            return {'status':'ok','scope':'self','preferences':result}
+                if not signed_message_id(task.get('source_message_id')):
+                    raise PermissionError('personal preference writes require a live QQ member message')
+                quote = payload.get('source_quote')
+                if not isinstance(quote, str) or not quote.strip() or quote not in task['text']:
+                    raise ValueError('current request source_quote is required')
+                result = await asyncio.to_thread(
+                    write_preference, binding.workspace, sender, operation=action,
+                    key=str(payload.get('key') or ''), preference=str(payload.get('preference') or ''),
+                    source_kind=payload.get('source_kind', 'explicit_request'), confidence=payload.get('confidence'),
+                    source={'task_id': task['task_id'], 'message_id': task['source_message_id'],
+                            'sender_id': sender, 'quote': quote},
+                )
+            return {'status': 'ok', 'scope': 'self', 'preferences': effective_preferences(result)}
         raise HTTPException(404,detail='unknown QQ operation')
 
     async def schedule_operation(self,runtime,domain,task,action,payload):

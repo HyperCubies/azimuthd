@@ -58,3 +58,21 @@ jobs. The generated jobs have no API target or runner. Before opting in to
 real execution, verify the source and target, configure a runner with authorized
 access, and simulate a run. See the inactive cron/user-timer examples in
 [`deploy/standalone`](../deploy/standalone/README.md).
+
+### Optional QQ member-preference consolidation
+
+An interactive semi-public QQ binding or public QQ binding with member context
+uses task-bound writes immediately; it
+does not need an enabled Dreaming job. A site with `group-profiles-v1` (or its
+legacy format declaration) can separately invoke
+`cortex_qq.protocol.preference_dreaming.consolidate` from a host-side job.
+Read one member and its revision first. Supply only evidence-reviewed equivalent
+keys for each applicable axis (delivery format, explanation depth, blocker
+presentation); include the axis key in the group if it is already occupied by a
+trial that should be merged. Two different member messages corroborating a
+preference can confirm it. The job can pass contradicted keys and an optional
+cutoff for stale trials. Confirmed preferences and requested removals are not
+overwritten by this maintenance pass. A revision conflict means re-read and
+reconsider; there is no default expiry, schedule, or automatic inference of
+equivalence. Legacy AGENTS.md workspaces can use the foreground path as-is; the
+batch primitive only operates on opted-in profiles.

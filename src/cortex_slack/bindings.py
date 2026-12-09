@@ -23,8 +23,10 @@ class SlackBindings:
     def config(self):return json.loads(self.path.read_text())
 
     def _policy(self, cfg, target, runtime):
+        from cortex.routes import sync_preferred_agy_account
         route = self.routes.session_policy(target.platform, target.channel) if self.routes else {}
         cfg.pop('policy_packs', None)
+        sync_preferred_agy_account(cfg, route)
         if 'policy_packs' in runtime:
             cfg['policy_packs'] = runtime['policy_packs']
         # Restore the underlying session value if a hot-reloaded route drops an override.
@@ -52,14 +54,18 @@ class SlackBindings:
             return None
         return replace(template,config={**template.config,'channel_template':True})
 
-    def spawn_session(self,base,target,model=None):
+    def spawn_lead_session(self,base,target,model=None):
+        from cortex.lead_handoff import root_session_id
+        return self.spawn_session(base,target,model,_session_id=root_session_id(base,target))
+
+    def spawn_session(self,base,target,model=None,*,_session_id=None):
         route = self.routes.slack_channel(target.channel) if self.routes else None
         if (route or {}).get('workspace_generation'):
-            return self.resolve(target, _model=model)
+            return self.resolve(target, _model=model, _session_id=_session_id)
         if not base.config.get('channel_template'):
             # Accepted old SpawnSession/Outbox operations retain their IDs.
-            return spawn_session(self.core,base,target,model)
-        fresh=self.resolve(target,_model=model)
+            return spawn_session(self.core,base,target,model,session_id=_session_id)
+        fresh=self.resolve(target,_model=model,_session_id=_session_id)
         if fresh.workspace!=base.workspace:
             raise CortexError('session_binding_changed',fresh.session_id,category='routing')
         return fresh
@@ -132,7 +138,7 @@ class SlackBindings:
                                    register=register),
                 effective_mode(channel, cfg.get('reply_modes_file', self.path.parent/'reply-modes-v2.json')), True)
 
-    def resolve(self,target,*,_persist=True,_model=None):
+    def resolve(self,target,*,_persist=True,_model=None,_session_id=None):
         if target.platform!='slack':return None
         cfg=self.config()
         from cortex_slack.ops.session_policies import session_key
@@ -243,7 +249,7 @@ class SlackBindings:
             explicit_disable=((route or {}).get('fallback_harnesses') == [] or runtime.get('fallback_harnesses') == []),
         )
         canonical=Target('slack',target.channel,target.thread if policy['scope']=='thread' or conv.split(':')[2] not in {'main'} else None)
-        session=assemble_session('slack:'+conv,canonical,runtime['workspace'],backend,native,options,state_dir=self.root.get('state_dir'))
+        session=assemble_session(_session_id or 'slack:'+conv,canonical,runtime['workspace'],backend,native,options,state_dir=self.root.get('state_dir'))
         from cortex.model_selection import apply_choice, bind_choice
         chosen = _model or chosen
         session=apply_choice(bind_choice(session, chosen, pinned=_model is not None), chosen)
@@ -273,18 +279,29 @@ def create_bindings(core,routes,cfg,root):
     return SlackBindings(core,config_path(cfg),routes=routes,root=root)
 
 
-def spawn_session(store,base,target,model=None):
+def spawn_session(store,base,target,model=None,*,session_id=None):
     """Bind a real Slack thread to a logical Core session, preserving old IDs."""
     from cortex.sessions import derive_session
     team=base.config.get('team_id') or str(base.config.get('legacy_session','')).split(':')[0]
-    identity=team+':'+target.channel+':'+str(target.thread)
+    identity=session_id.removeprefix('slack:') if session_id else team+':'+target.channel+':'+str(target.thread)
     existing=[store.session(row[0]) for row in store.db.execute('SELECT session_id FROM sessions')
         if store.session(row[0]).target==target and store.session(row[0]).config.get('channel_session_key',store.session(row[0]).config.get('legacy_session'))==identity]
     if len(existing)>1:raise CortexError('session_route_not_unique',identity,category='routing')
     if existing:
         if existing[0].workspace!=base.workspace:raise CortexError('session_binding_changed',identity,category='routing')
-        return existing[0]
-    fresh=derive_session(store,base,target,model,session_id=base.session_id+':thread:'+str(target.thread),reuse_target=True)
+        return _project_agy_preference(store, existing[0])
+    fresh=derive_session(store,base,target,model,session_id=session_id or base.session_id+':thread:'+str(target.thread),reuse_target=True)
+    fresh=_project_agy_preference(store, fresh)
     if store.db.execute('SELECT 1 FROM sessions WHERE session_id=?',(fresh.session_id,)).fetchone():return fresh
     return replace(fresh,config={**fresh.config,'session_scope':'thread','session_rotation':'persistent',
         'channel_session_key':identity,'legacy_session':identity,'control_presenter':'cortex_slack.commands:present'})
+
+
+def _project_agy_preference(store, session):
+    from cortex.routes import sync_preferred_agy_account
+    table = getattr(store, 'event_route_table', None)
+    if not callable(getattr(table, 'session_policy', None)):
+        return session
+    cfg = dict(session.config)
+    sync_preferred_agy_account(cfg, table.session_policy('slack', session.target.channel))
+    return replace(session, config=cfg)

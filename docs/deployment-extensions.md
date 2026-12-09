@@ -6,12 +6,12 @@ installed Python module to an individual hook in trusted configuration:
 ```json
 {
   "extensions": {
-    "qq.context": {"module": "example_qq.context", "version": "0.4.0"}
+    "qq.context": {"module": "example_qq.context", "version": "0.4.1"}
   }
 }
 ```
 
-The module declares `CORE_VERSION = "0.4.0"` and implements the selected hook.
+The module declares `CORE_VERSION = "0.4.1"` and implements the selected hook.
 The configured and imported versions must both match Core exactly. No entry
 point discovery or environment-based selection runs. These are trusted host
 modules, not code supplied by a model or by an IM user.

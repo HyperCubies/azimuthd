@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from cortex.instructions.policy_packs import (
@@ -9,6 +11,12 @@ from cortex.instructions.policy_packs import (
 from cortex.preferences import profiles
 from cortex.prompts import build_plan_sync
 from cortex.contracts import Session, Target
+from cortex.instruction_admission import validate_manifest_path
+
+
+def test_pack_admission_manifest_for_distribution():
+    root = Path(__file__).resolve().parents[2] / "src/cortex/instructions/packs"
+    assert validate_manifest_path(root, root / "admission.json")["status"] == "valid"
 
 
 @pytest.mark.parametrize(
@@ -154,3 +162,15 @@ def test_inherited_selection_and_audience_boundaries(tmp_path):
             assert token not in rendered, f"leaked {token!r} for chan={chan} extra={extra}"
         if expected_channel_rule:
             assert expected_channel_rule in rendered
+
+
+def test_coldstart_rules_are_admitted_in_both_languages():
+    from pathlib import Path
+    from cortex.instruction_admission import validate_manifest_path
+
+    pack_root = Path(__file__).resolve().parents[2] / "src" / "cortex" / "instructions" / "packs"
+    assert validate_manifest_path(pack_root, pack_root / "admission.json")["status"] == "valid"
+    english = render_policy_packs(["general", "epistemic-probing"])
+    chinese = render_policy_packs(["general", "epistemic-probing"], locale="zh")
+    assert "start without assuming domain knowledge" in english and "record a clear habitual answer" in english
+    assert "先不假设对方有领域基础" in chinese and "一句短问兼顾本次选择与平时做法" in chinese

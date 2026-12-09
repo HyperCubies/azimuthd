@@ -38,7 +38,9 @@ def public_codex(config,binding,root,*,codex_home=None,route=None,layout=None):
                        for rule in layout.rules if rule.mode != 'deny'})
     filesystem[str(home.resolve())] = 'none'
     if getattr(config, 'agy', None) and config.agy.home:
+        from cortex_harness.agy_accounts import public_accounts_root
         filesystem[str(Path(config.agy.home).resolve())] = 'none'
+        filesystem[str(public_accounts_root(config.agy.home))] = 'none'
     if route and route.get('_credential_home'):
         filesystem[str(Path(route['_credential_home']).parent)] = 'none'
     overrides={'project_root_markers':[],'web_search':'live' if (route or {}).get('public_web_search', True) else 'disabled','features.network_proxy':True,

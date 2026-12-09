@@ -6,7 +6,7 @@ Azimuthd 是公开发行名。为兼容已有部署，`src/cortex*` 下六个 Py
 
 ```text
 azimuthd_tools   内置本地 CLI 工具；不导入 Core、驱动或适配器
-cortex_router    路由、执行代次和会话续接；不导入平台适配器
+cortex_router    稳定监听、后端排空和连接级重连；不导入平台适配器
 cortex_input     持久收件；不依赖适配器或 Core
 cortex           路由、存储、提示组装、工作进程、事件及插件 API
 cortex_harness   按 Core 契约接入原生执行后端
@@ -14,6 +14,9 @@ cortex_slack     Slack 接收、绑定和交付；依赖 Core 与驱动
 cortex_qq        OneBot 传输、绑定和交付；依赖方向同上
 dsh-plugin       独立 ESM 包，通过 CLI 和 HTTP 调用，不访问 Python 内部实现
 ```
+
+代理在旧后端排空时暂挂新请求，后端就绪后重连 SSE。它不重建事件，
+也不通过 `Last-Event-ID` 补发事件；任务持久状态和平台交付回执由 Core 维护。
 
 Core 不导入 Slack 或 QQ 的实现。适配器通过 `cortex.platforms` 入口点向 Core 声明平台扩展。`PlatformAdapter` 可以提供路由校验、消息根绑定、原生会话续接、集成绑定和调度回调。传输层各自实现发送与查询，返回检查点或原生确认回执。平台协议和呈现逻辑留在适配器。
 

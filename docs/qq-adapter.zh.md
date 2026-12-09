@@ -13,8 +13,18 @@ Lagrange）。Azimuthd 不安装或操作 QQ 客户端。同一账号和路由�
 
 全新安装优先走[托管上手路径](quickstart.md#3-add-a-real-im-adapter)：把 QQ 账号、群号和
 OneBot 地址传给 `azimuthctl init`，再运行 `doctor` 与 `up`，无需手写路由 JSON。
-下文保留分进程管理方式供已有部署使用；不要对同一实例同时运行手工命令和 `up`。
 
+1. **配置就绪：**运行 `doctor --json`，按 `setup_issues` 修复缺失或不可读的 token 文件；
+   `ok: true` 仍可表示离线配置检查通过。
+2. **平台已连：**运行 `up`，观察 `platform connected=yes`。
+3. **首条目标回执：**在指定群中发 `!help`（公开群先 @ 机器人），确认回复在原群出现，
+   并核对该群的 `delivery_by_channel`。启动不会代发测试消息。
+
+下文的分进程启动仅供高级排障或独立托管；不要对同一实例同时运行手工命令和 `up`。
+前台的 `up` 不自动拉起退出的子进程，生产请用带 `Restart=on-failure` 的 systemd 单元。
+本机回环联调允许不设令牌。跨主机运行请给 OneBot 配置访问令牌，并将对应
+的文件路径交给 `--onebot-token-file`；网关自身若绑定非回环地址，还必须
+独立配置 `local_gateway.token_file`。
 
 ## 使用内置 Gateway
 
@@ -182,11 +192,8 @@ model_list_enabled: false 后仍可查当前模型。
 allow_member_calibration: true 才开放。问答和确认卡在发送它们的群里
 可见；不希望其他成员看到时，请在受限群操作，不要提交秘密。
 
-### 回合状态贴表情
+### 回复呈现与回合状态贴表情
 
-v3 QQ 路由在私域、公开群默认打开状态贴表情。对单个群设置
-`"status_reactions": false` 即可关闭内置状态序列。已经指定工作或完成表情
-的路由仍按原自定义配置运行，除非显式启用内置状态序列。
-内置网关使用 OneBot 的 `set_msg_emoji_like` 扩展，只对已配置会话的消息
-写入表情，不会向仅归档群写入。协议端未实现此扩展时，仅不显示回合状态表情，
-正常回复不受影响。
+普通回复直接发文本；结构化 Markdown 在配置并连通可选渲染器（默认回环端口 `18187`，可用 `renderer_port`、`CORTEX_RENDER_PORT` 或 `azimuthctl render serve --port PORT` 覆盖）时渲染发送，不可达时降级为原始可读文本。
+
+v3 QQ 路由在私域、公开群默认启用状态贴表情：👀（已接单）、🛠（工具活动）、⏳（原生后台运行中）、✅（确认完成），终端回合超时另附简短文本提示。对单个群设置 `"status_reactions": false` 可关闭内置序列；已指定自定义工作/完成表情的路由维持原配置，除非显式启用。内置网关使用 OneBot 的 `set_msg_emoji_like` 扩展，只对已配置会话写入，不写仅归档群；协议端不支持该扩展时正常回复不受影响。

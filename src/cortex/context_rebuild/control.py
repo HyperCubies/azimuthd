@@ -87,6 +87,27 @@ def qq_controls(session):
     return session.target.platform == 'qq' and managed(session)
 
 
+def quota_exempt(session):
+    """Use the effective attempt route, not the channel default or pinned choice."""
+    from cortex_harness.custom_provider import definition
+
+    cfg = session.config
+    if session.harness == 'codex':
+        from cortex_harness.custom_provider import codex_route_provider
+
+        provider = codex_route_provider(cfg)
+    elif session.harness == 'dsh':
+        from cortex_harness.dsh_provider import route_provider
+
+        provider = route_provider(cfg)
+    else:
+        provider = cfg.get('provider')
+    namespace, separator, _ = str(cfg.get('model') or '').partition('/')
+    names = dict.fromkeys((provider, namespace if separator else None))
+    return any((definition(name, cfg) or {}).get('context_quota_exempt') is True
+               for name in names if name)
+
+
 def slack_hint_allowed(session):
     if session.target.platform != 'slack':
         return False
@@ -94,7 +115,7 @@ def slack_hint_allowed(session):
     route = cfg.get('_context_rebuild_route') or {}
     return (not route.get('excluded')
             and not route.get('disabled')
-            and not route.get('quota_exempt')
+            and not quota_exempt(session)
             and cfg.get('context_profile') != 'minimal'
             and route.get('context_profile') != 'minimal'
             and not any(cfg.get(key) or route.get(key)
@@ -147,16 +168,18 @@ def episode(store, session, *, before_turn=None):
     return rows, [json.loads(row['context_decision'] or '{}') for row in rows]
 
 
-def human_idle(store, session, rows, now):
+def human_idle(store, session, rows, now, *, before_turn):
     if not rows:
         return None
     # An idle-triggered episode opens a new window even if it was woken by
     # C2C; subsequent C2C turns in that same episode do not extend the window.
     anchor = rows[0]['started']
+    # The inbox already belongs to the current turn by the time prepare runs.
+    # Only earlier human input can anchor the idle gap this turn is closing.
     observed = store.db.execute(
         "SELECT max(created) FROM inbox WHERE session_id=? AND kind='user' "
-        "AND turn_id IS NOT NULL AND created>=? AND created<?",
-        (session.session_id, anchor, now),
+        "AND turn_id!=? AND created>=? AND created<?",
+        (session.session_id, before_turn, anchor, now),
     ).fetchone()[0]
     return max(0, now - max(anchor, observed or anchor))
 
@@ -242,7 +265,8 @@ async def status(store, session):
                 superseded_by=session.config.get('superseded_by'))
     if session.target.platform == 'slack':
         automatic = slack_controls(session)
-        result.update(staircase_enabled=automatic,
+        result.update(quota_exempt=quota_exempt(session),
+                      staircase_enabled=automatic,
                       watermark_tokens=limited if automatic else None,
                       hint_tokens=(threshold(metric_session, 'hint_tokens') if automatic else
                                    threshold(metric_session, 'codex_hint_tokens')

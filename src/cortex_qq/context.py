@@ -1691,15 +1691,15 @@ async def _qq_dynamic_pieces_with_snapshot(session) -> tuple[list[str | ContextS
                     )
                 )
     sender_id = str(cfg.get('sender_id') or '').strip()
-    if sender_id and sender_id.isdigit() and not cfg.get('public_controller_context_text'):
-        from cortex_qq.protocol.profile_store import enabled as profiles_enabled
+    from cortex_qq.protocol.personal_preferences import member_preference_route, preference_context
 
-        if not profiles_enabled(workspace):
-            from cortex_qq.protocol.personal_preferences import preference_context
-
-            pref = preference_context(workspace, sender_id).strip()
-            if pref:
-                pieces.append(pref)
+    if cfg.get('member_preference_input') and member_preference_route(
+        public=cfg.get('public'), semi_public=cfg.get('semi_public'),
+        member_context_enabled=cfg.get('member_context_enabled'), observation=cfg.get('observation'),
+    ):
+        pref = preference_context(workspace, sender_id, source_item_id=cfg['member_preference_input']).strip()
+        if pref:
+            pieces.append(pref)
     return pieces, sanitized_snapshot
 
 
@@ -1754,11 +1754,15 @@ async def _fallback_private_history_section(cfg: Mapping[str, Any], channel: str
 
 
 async def sections(session, *, box=None, generation=None):
-    cfg = dict(session.config)
+    from .protocol.personal_preferences import verified_member_sender
+
+    cfg = dict(session.config, member_preference_input=None)
     target_item_id = ''
     if box and box.items:
         item = box.items[-1]
         target_item_id = item.item_id
+        if item.kind == 'user' and verified_member_sender(item.actor or ''):
+            cfg['member_preference_input'] = item.item_id
         if item.actor:
             cfg['sender_id'] = item.actor
         if item.source_id.startswith('qq:'):

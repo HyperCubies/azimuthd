@@ -291,9 +291,14 @@ class QQProvider(ProviderTransform):
         )
     def task_docs(self,session):
         from .operations import DOCS
-        if session.config.get('public'):
-            return '\n'.join(line for line in DOCS.splitlines() if not line.startswith('- pr:'))
-        return DOCS
+        from .protocol.personal_preferences import member_preference_route
+        cfg = session.config
+        hidden = ['- pr:'] if cfg.get('public') else []
+        if not member_preference_route(public=cfg.get('public'), semi_public=cfg.get('semi_public'),
+                                       member_context_enabled=cfg.get('member_context_enabled'),
+                                       observation=cfg.get('observation')):
+            hidden.append('- personal_preferences:')
+        return '\n'.join(line for line in DOCS.splitlines() if not line.startswith(tuple(hidden)))
 
     async def operation(self,context,session,operation,payload):
         from .operations import forward

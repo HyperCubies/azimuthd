@@ -20,7 +20,6 @@ POLICY_VERSION = deployment_setting('CORTEX_CONTEXT_POLICY_VERSION', 'continuati
 # Owner-selected local continuation policy.
 # Calibrated from long-running session observations:
 # - carbon: 600s (10m) — daytime/evening >=3m cold-route rate high; keeps 5-10m follow-ups intact
-# - neon: 1800s (30m), owner-selected
 # - hydrogen: 1500s (25m) — covers observed 23.6m warm prefix reuse
 # - argon: 900s (15m)
 THRESHOLDS = {
@@ -28,7 +27,7 @@ THRESHOLDS = {
     'deepseek': 86400,
     'argon': 900,
     'hydrogen': 1500,
-    'neon': 1800,
+    'neon': 2700,  # Owner-approved 45m trial (2026-12-09); review at +24h/+48h.
     'carbon': 600,
     'gemini-flash': 300,
 }
@@ -1109,7 +1108,7 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         rows, decisions = control.episode(store, session, before_turn=turn_id)
         last_input, _, compact = control.latest_metrics(decisions)
         if control.qq_controls(session) or automatic_watermark:
-            human_idle = control.human_idle(store, session, rows, now)
+            human_idle = control.human_idle(store, session, rows, now, before_turn=turn_id)
             if human_idle is not None and items:
                 idle, idle_basis = human_idle, 'last_human_input_or_episode_start'
     data = dict(
