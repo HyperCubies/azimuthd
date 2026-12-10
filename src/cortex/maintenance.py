@@ -87,13 +87,14 @@ def release_transport(store, delivery_id=None, *, sweep_assets=True):
 
 class Maintenance:
     def __init__(self,store,*,grace_seconds=3600,ephemeral_retention=None,batch_size=100,state_dir=None,
-                 notify_config_path=None,notify_state_path=None,update_scheduler=None):
+                 plugin_config=None,update_scheduler=None):
         self.update_scheduler = update_scheduler
         self.store=store;self.grace=grace_seconds;self.batch=batch_size;self.stop=asyncio.Event()
         self.ephemeral_grace=grace_seconds if ephemeral_retention is None else ephemeral_retention
         self.state_dir=Path(state_dir) if state_dir else Path(store.path).resolve().parent
-        self.notify_config_path=Path(notify_config_path) if notify_config_path else None
-        self.notify_state_path=Path(notify_state_path) if notify_state_path else None
+        from .plugin_registry import callbacks
+        self.plugin_config = plugin_config or {}
+        self.plugin_ticks = callbacks(self.plugin_config, 'tick')
 
     def clean_launches(self, *, now=None):
         """Startup artifacts are useful only while an owner is starting/alive."""
@@ -252,9 +253,11 @@ class Maintenance:
                 row=self.store.db.execute(select + ' AND d.delivery_id=?', (cutoff,delivery_id)).fetchone()
                 if row is not None:
                     rows.append(row)
+        from .platform_registry import adapters
+        legacy_fields = tuple(field for adapter in adapters(discover=True) for field in adapter.legacy_send_fields)
         for row in rows:
             request=json.loads(row['request']) if row['request'] else None
-            identity=({key:request[key] for key in ('source_turn_id','destination','requested_target','title','source_label','reply_to_message_id','prepended_root','qq_forward','qq_forward_meta',
+            identity=({key:request[key] for key in ('source_turn_id','destination','requested_target','title','source_label','reply_to_message_id','prepended_root','platform_options', *legacy_fields,
                                     'native_quote_spec','native_quote_report','source_message_ids',
                                     'c2c_provenance','caller_service','system_notice') if key in request}
                       if isinstance(request,dict) else None)
@@ -353,18 +356,6 @@ class Maintenance:
             log.warning('Core maintenance cycle exceeded 1s; wall_ms=%.1f stages_ms=%s',
                         elapsed * 1000, timings)
 
-    async def flush_preference_notifications(self):
-        if not self.notify_config_path or not self.notify_state_path:
-            return False
-        from .preferences import notify
-        if not notify.has_pending(self.notify_state_path):
-            return False
-        return await asyncio.to_thread(
-            notify.notify_pending,
-            state_path=self.notify_state_path,
-            config_path=self.notify_config_path,
-        )
-
     def _resolve_cycle(self):
         if self.store.db.execute("SELECT 1 FROM incidents WHERE incident_key='maintenance' AND resolved IS NULL").fetchone():
             with self.store.tx():
@@ -394,17 +385,18 @@ class Maintenance:
                 self._resolve_cycle()
             except Exception as exc:
                 self.store.incident('maintenance',{'code':type(exc).__name__,'detail':str(exc)})
-            if self.notify_config_path and self.notify_state_path:
+            if self.plugin_ticks:
                 if first_cycle:
                     try:
                         await asyncio.wait_for(self.stop.wait(), 2)
                     except TimeoutError:
                         pass
                 if not self.stop.is_set():
-                    try:
-                        await self.flush_preference_notifications()
-                    except Exception:
-                        pass
+                    for tick in self.plugin_ticks:
+                        try:
+                            await tick(self.plugin_config, self.store)
+                        except Exception:
+                            log.warning('Plugin maintenance failed: %s', tick.__qualname__, exc_info=True)
             if self.update_scheduler is not None:
                 await asyncio.to_thread(self.update_scheduler.tick)
             first_cycle = False

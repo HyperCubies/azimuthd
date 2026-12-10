@@ -7,6 +7,31 @@ No third-party IM client or service account is bundled by this contract.
 
 ## 1. Register and bind explicitly
 
+`SurfaceAdapter` is the northbound contract. `PlatformAdapter` remains an alias
+with its v0.4.2 positional constructor order. The `cortex.platforms` entry point
+group is unchanged. A Surface can represent a CLI, document panel or Web UI.
+The public `test_surface_custom_e2e.py` demonstrates admission through `Ingress`,
+a Turn and a confirmed delivery without importing `cortex_im`.
+
+The optional lifecycle callbacks are `onboarding(action, *args)`, `doctor(...)`
+and `up(action, *args)`. QQ and Slack use them for initialization, command-line
+options, startup plans, services, health checks and deployment contributions.
+Declare `capabilities`, `target_guard`, `control_plane` and `context_policy`
+for supported behavior. Core discovers names before loading implementations.
+
+`compile_routes(section, defaults)` runs once per successful configuration
+reload and returns immutable `SurfaceRoutes`. It must preserve disabled entries,
+missing-entry fallback and explicit field presence. Core queries `RouteView`
+for routes, session policy and context policy. Invalid reloads retain the prior
+view. Live leases and native-write authorization remain outside the view.
+
+Declare option validators in `platform_options`, owned names in
+`owned_send_options` and historical top-level keys in `legacy_send_fields`.
+`send_options` normalizes the request. Active options owned by another Surface
+are rejected before delivery admission. Use `validate_part_options` for
+Surface-specific part source options. Unrelated legacy extension fields retain
+their previous behavior.
+
 Declare your package's adapter in the `cortex.platforms` entry-point group.
 Set the provider factory under `providers.<name>.factory` in the host config.
 The entry point declares optional routing and task hooks; it does not start a
@@ -18,9 +43,9 @@ example = "example_im.adapter:ADAPTER"
 ```
 
 ```python
-from cortex.platform_registry import PlatformAdapter
+from cortex.platform_registry import SurfaceAdapter
 
-ADAPTER = PlatformAdapter(
+ADAPTER = SurfaceAdapter(
     "example",
     task_operations=operations_for_bound_session,
     commentary_sink=make_commentary_sink,   # omit if not supported
@@ -36,6 +61,18 @@ Enable a managed binding by setting `managed_capabilities` on its Session and
 transport until explicitly enrolled with their own managed bindings.
 
 ## 2. Inbound, silent archive and delivery
+
+The shared IM helpers live in `cortex_im.inbound`, `archive`, `audience`,
+`presentation`, `indicators`, `commands` and `triggers`. `ManagedTransport`
+remains in `cortex.managed_transport` as a Core custody contract. A non-IM
+Surface uses Core `Ingress` and `Delivery` directly.
+
+QQ and Slack use `Inbound.for_store(ingress, store)`. The raw `ArchiveEvent`
+is independent of the normalized text/parts sent to `Ingress.submit`.
+`Inbound.existing` and Core's unique source key debounce transport replays
+durably, including process restarts. Distinct message identities retain the
+existing admission timing. `reply_trigger` combines all-message, mention and
+direct-message triggers without interpreting native protocols.
 
 Use `Inbound(MessageIntake(...), archive_for=..., should_reply=...)`. Supply
 verified speaker metadata and a stable event key. For example,

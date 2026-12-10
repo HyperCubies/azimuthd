@@ -24,6 +24,7 @@ def test_managed_config_explicit_external_and_disabled(monkeypatch):
 
 
 def test_optional_local_runtime_and_readiness(tmp_path, monkeypatch):
+    monkeypatch.delenv('CORTEX_RENDER_RUNTIME_DIR', raising=False)
     root = tmp_path / "render-runtime"
     cfg = {"data_dir": str(tmp_path)}
     assert runtime.runtime_dir(cfg) == root

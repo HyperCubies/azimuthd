@@ -3,6 +3,7 @@
 Only import-selector fields change. Rollback keeps a small in-memory field receipt,
 not a copy of route/session documents, and preserves unrelated concurrent updates.
 """
+# Retire in v0.8.0 when persisted selector values have been converted on supported installations.
 from contextlib import contextmanager,closing
 from importlib.resources import files
 import fcntl,json,os,sqlite3,stat,tempfile
@@ -12,8 +13,8 @@ FIELDS={'backend','registry_backend','factory','binding_factory','inbound_contro
         'context_provider','context_consumer','turn_executor','voice_recorder','voice_cache_reader','control_presenter','goal_provider','entrypoint'}
 ABSENT=object()
 SELECTORS={'cortex_slack.transport_service:slack':'cortex_slack.ingress:run',
-           'cortex_slack.learning.profile_preferences':'cortex.preferences.profiles',
-           'cortex_slack.preference_context':'cortex.preferences.profiles',
+           'cortex_slack.learning.profile_preferences':'cortex_plugins.preferences.profiles',
+           'cortex_slack.preference_context':'cortex_plugins.preferences.profiles',
            'cortex_qq.transport_service:qq':'cortex_qq.ingress:run',
            'cortex.intake:run':'cortex.ingress.service:run'}
 

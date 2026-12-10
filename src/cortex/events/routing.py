@@ -83,6 +83,9 @@ def publish(store, *, source: str, event_id: str, type: str, subject: str, paylo
         store.db.execute('''INSERT INTO events(source,event_id,type,subject,payload,public_payload,scope,occurred,
             accepted,retry_until,primary_items) VALUES(:source,:event_id,:type,:subject,:payload,:public_payload,:scope,
             :occurred,:accepted,:retry_until,:primary_items)''', row)
+        from ..plugin_registry import callbacks
+        for receive in callbacks(getattr(store, 'plugin_config', None), 'event'):
+            receive(getattr(store, 'plugin_config', {}), store, dict(row))
         matches = store.db.execute("""SELECT * FROM event_subscriptions WHERE state='active' AND type=?
             AND (source IS NULL OR source=?) AND (subject IS NULL OR subject=?)
             AND (expires IS NULL OR expires>?) ORDER BY created,id""",

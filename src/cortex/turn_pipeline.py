@@ -209,20 +209,10 @@ def _format_channel_error_notice(session, error: dict) -> str:
         return '当前模型不受供应方支持。请在模型菜单中选择其他可用模型，再重试这条请求。'
     if code in {'agy_empty_terminal_response', 'empty_response_after_thinking'}:
         return '这次模型没生成最终回复，之前的进度消息不代表任务已完成。'
-    if session.target.platform == 'qq':
-        if code == 'VoiceUnavailable':
-            return '抱歉，当前语音识别服务暂不可用，暂时无法处理这条语音消息，请稍后再试或改发文字。'
-        if code == 'quota_exhausted':
-            return '当前模型的服务额度已用尽，请等额度恢复后再试。'
-        if code in {'transient_capacity', 'capacity_unavailable'}:
-            return '当前模型服务繁忙，暂时无法处理这条请求，请稍后再试。'
-        if code == 'authentication_required':
-            return '抱歉，当前模型服务认证状态异常，暂时无法处理请求，请稍后再试。'
-        if code in {'turn_timeout', 'print_timeout'}:
-            return '抱歉，这次处理耗时过长已超时中断，请稍后再试或简化问题。'
-        if code in {'turn_incomplete', 'empty_response'}:
-            return '抱歉，这次回复在生成过程中意外中断，没能生成完整内容，请稍后再试。'
-        return '抱歉，刚才处理这条消息时遇到了一点故障，暂时没法完成回复，请稍后再试。'
+    from .platform_registry import behavior
+    surface_notice = behavior(session.target.platform, 'error_notice', code)
+    if surface_notice:
+        return surface_notice
     cleaned_detail = re.sub(r'^\s*⚠\ufe0f?\s*', '', detail)
     cleaned_detail = _ERROR_URL_RE.sub(lambda m: m.group(1) or '', cleaned_detail).strip()
     if cleaned_detail:
@@ -302,8 +292,9 @@ async def _prepare_turn(self,payload):
     components=self.config.get('components',{}).get(session.target.platform,{})
     table = getattr(self.store, 'event_route_table', None)
     roles = {'model_roles': table.data['model_roles']} if table else {}
-    session=replace(session,config={**components,**session.config,**roles})
-    if callable(getattr(table, 'session_policy', None)) and session.target.platform in ('qq', 'slack'):
+    plugins = {'plugins_enabled': self.config['plugins_enabled']} if 'plugins_enabled' in self.config else {}
+    session=replace(session,config={**components,**session.config,**roles,**plugins})
+    if callable(getattr(table, 'session_policy', None)):
         from .routes import sync_preferred_agy_account
         sync_preferred_agy_account(session.config, table.session_policy(session.target.platform, session.target.channel))
     session=refresh_base(session)
@@ -324,9 +315,9 @@ async def _prepare_turn(self,payload):
         if native_key(before_choice.harness, before_choice.config) != native_key(session.harness, session.config):
             session = replace(session, config={**session.config, 'reapplied_choice_changed_native_route': True})
     if active.get('target'):session=replace(session,target=Target(**__import__('json').loads(active['target'])))
-    if session.target.platform == 'slack' and 'slack_context_policy' in payload:
-        from .context_rebuild.control import with_slack_route
-        session = with_slack_route(session, payload['slack_context_policy'])
+    if 'context_policy' in payload:
+        from .context_rebuild.control import with_surface_route
+        session = with_surface_route(session, payload['context_policy'])
     self.session=session
     active=getattr(self.harness,'active',None)
     if active is not None and getattr(active,'native_session_id',None)!=session.native_session_id:
@@ -556,7 +547,7 @@ async def run(self,payload,emit):
 
         personal_actor = profile.metadata.get('actor') if profile else None
         if plan and plan.get('bound_member_preferences'):
-            from .calibration.isolation import turn_actor
+            from .native_actor_affinity import turn_actor
             personal_actor = turn_actor(effective)
         prepared_routes={}
         prepared_inputs={}
@@ -593,7 +584,7 @@ async def run(self,payload,emit):
             previous=rebuild_record
             import inspect as _inspect
             _prep_kw = {'items': attempt_items} if 'items' in _inspect.signature(prepare_rebuild).parameters else {}
-            from .calibration.isolation import separate
+            from .native_actor_affinity import separate
             chosen, history, rebuild_record = separate(self.store, chosen, box.turn_id, personal_actor)
             if rebuild_record is None:
                 chosen,history,rebuild_record=await prepare_rebuild(self.store,chosen,box.turn_id,**_prep_kw)
@@ -668,10 +659,10 @@ async def run(self,payload,emit):
             and session.config.get('tool_reuse_guard', True) is not False
             and any(getattr(it, 'kind', '') == 'user' for it in effective.items)
         )
-        from .preferences.profiles import resolve_announce_tool_reuse
+        from .plugin_registry import call
         announce_reuse_in_reply = (profile.metadata['announce_tool_reuse']
                                    if profile and 'announce_tool_reuse' in profile.metadata
-                                   else resolve_announce_tool_reuse(session.config))
+                                   else call(session.config, 'announce_tool_reuse', session.config, default=False))
         bin_before = snapshot_workspace_bin(session.workspace) if reuse_guard_enabled else {}
         tracked_tools = {}
         adhoc_commands = []
@@ -696,7 +687,10 @@ async def run(self,payload,emit):
                 if phase == 'review_output':
                     return
             if value.kind == 'native_output_point':
-                if session.target.platform == 'slack' and value.native_session_id and value.data.get('turn_id'):
+                from .platform_registry import behavior
+                if behavior(session.target.platform, 'native_output_anchor', session, value, default=False):
+                    if not value.native_session_id or not value.data.get('turn_id'):
+                        return
                     anchor = {'native_id':value.native_session_id,
                               **{k:value.data[k] for k in ('turn_id','item_id') if value.data.get(k)}}
                     def save_native_output_point():
@@ -752,7 +746,7 @@ async def run(self,payload,emit):
                       value.native_session_id)
             if value.native_session_id and identity!=native_seen:
                 if personal_actor:
-                    from .calibration.isolation import mark_native
+                    from .native_actor_affinity import mark_native
                     await retry_sqlite_write(self.store, mark_native, self.store, identity[0],
                                              value.native_session_id, personal_actor)
                 if value.kind=='started' and value.data.get('harness'):
@@ -779,15 +773,8 @@ async def run(self,payload,emit):
             if value.kind == 'subturn_final':
                 assistant_chunks.clear()
                 explicit_handled = session.config.get('explicit_final_turn_id') == box.turn_id
-                if (
-                    session.target.platform == 'slack'
-                    and not explicit_handled
-                    and not session.config.get('public')
-                    and not session.config.get('observation')
-                    and not session.config.get('ephemeral')
-                    and not session.config.get('companion')
-                    and 'managed_capabilities' not in session.config
-                ):
+                from .platform_registry import behavior
+                if behavior(session.target.platform, 'subturn_final', session, explicit_handled, default=False):
                     subturn_text = strip_inline_reuse_markers(strip_agy_retry_banners(value.text or '')).lstrip('\r\n').rstrip()
                     subturn_text = redact_credential(subturn_text, session.config.get('environment', {}).get('CORTEX_TASK_TOKEN'))
                     if subturn_text.strip() and subturn_text.strip() not in NO_REPLY_MARKERS and not is_agy_system_banner(subturn_text):

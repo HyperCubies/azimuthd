@@ -27,6 +27,32 @@ def _compatible_release(candidate_release, core_release):
     return candidate_release[0] == core_release[0]
 
 
+def configured_bindings(config):
+    """Select explicit binding versions for the Core generation in this process.
+
+    During a rolling upgrade the default bindings remain readable by the old
+    generation, including after rollback.
+    """
+    bindings = config.get('extensions', {})
+    if not isinstance(bindings, dict):
+        raise ExtensionError('extensions must be a mapping')
+    by_core = config.get('extension_versions_by_core', {})
+    if not isinstance(by_core, dict):
+        raise ExtensionError('extension_versions_by_core must be a mapping')
+    core = _version_release(__version__, 'extensions', 'Core version')
+    series = f'{core[0]}.{core[1]}' if core[0] == 0 else str(core[0])
+    versions = by_core.get(series, {})
+    if not isinstance(versions, dict) or versions.keys() - bindings.keys():
+        raise ExtensionError(f'extensions: invalid binding versions for Core {series}')
+    result = dict(bindings)
+    for name, value in versions.items():
+        spec = bindings[name]
+        if not isinstance(spec, dict) or set(spec) != {'module', 'version'}:
+            raise ExtensionError(f'{name}: expected an explicit module and version')
+        result[name] = {**spec, 'version': value}
+    return result
+
+
 def component(config, name):
     """Load only the module explicitly bound to this hook; no entry-point scan.
 
@@ -34,9 +60,7 @@ def component(config, name):
     requested; callers which accept legacy feature flags must pass required=True
     through require_component rather than silently dropping the old feature.
     """
-    bindings = config.get('extensions', {})
-    if not isinstance(bindings, dict):
-        raise ExtensionError(f'{name}: extensions must be a mapping')
+    bindings = configured_bindings(config)
     if name not in bindings:
         return None
     spec = bindings[name]
@@ -51,9 +75,13 @@ def component(config, name):
         module = import_module(spec['module'])
     except (ImportError, OSError) as exc:
         raise ExtensionError(f'{name}: configured extension could not be loaded') from exc
-    extension_release = _version_release(getattr(module, 'CORE_VERSION', None), name,
-                                         'extension version')
-    if not _compatible_release(extension_release, core_release):
+    versions = getattr(module, 'CORE_VERSIONS', None)
+    if versions is None:
+        versions = (getattr(module, 'CORE_VERSION', None),)
+    if not isinstance(versions, (list, tuple)) or not versions:
+        raise ExtensionError(f'{name}: extension versions are invalid')
+    if not any(_compatible_release(_version_release(value, name, 'extension version'), core_release)
+               for value in versions):
         raise ExtensionError(f'{name}: extension does not match Core {__version__}')
     return module
 

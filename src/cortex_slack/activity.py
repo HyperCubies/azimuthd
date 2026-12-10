@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import time
 from cortex.contracts import CortexError
-from cortex.indicators import Indicators
+from cortex_im.indicators import Indicators
 from cortex.store import dumps
 
 EMOJI={'queued':'hourglass_flowing_sand','running':'eyes','completed':'white_check_mark','failed':'x','interrupted':'warning','unknown':'warning'}
@@ -67,8 +67,8 @@ def _card_payload(tools, commentary=None):
     return {'text':text,'mrkdwn':False,'blocks':[{'type':'rich_text','elements':elements}]}
 
 
-def _ended_payload(payload, *, compact=False):
-    footer={'type':'rich_text_section','elements':[{'type':'text','text':ENDED_LINE}]}
+def _ended_payload(payload, *, compact=False, ending=ENDED_LINE):
+    footer={'type':'rich_text_section','elements':[{'type':'text','text':ending}]}
     raw_text=payload.get('text') or '工具活动'
     blocks=payload.get('blocks') or []
     block=blocks[0] if blocks and isinstance(blocks[0],dict) and blocks[0].get('type')=='rich_text' else None
@@ -76,11 +76,31 @@ def _ended_payload(payload, *, compact=False):
         header={'type':'rich_text_section','elements':[{'type':'text','text':'工具活动','style':{'bold':True}}]}
         tail=block['elements'][-1:] if block and len(block.get('elements',[]))>1 else []
         trimmed=_trim_line(raw_text,2980,3450)
-        return {'text':f'{trimmed}\n{ENDED_LINE}','mrkdwn':False,
+        return {'text':f'{trimmed}\n{ending}','mrkdwn':False,
                 'blocks':[{'type':'rich_text','elements':[header,*tail,footer]}]}
     elems=list(block.get('elements',[])) if block else [{'type':'rich_text_section','elements':[{'type':'text','text':raw_text}]}]
-    return {'text':f'{raw_text}\n{ENDED_LINE}','mrkdwn':False,
+    return {'text':f'{raw_text}\n{ending}','mrkdwn':False,
             'blocks':[{'type':'rich_text','elements':[*elems,footer]}]}
+
+
+def _private_slack_c2c(session, row):
+    """Recognize an ordinary private Slack work-thread input."""
+    cfg = session.config
+    if (session.target.platform != 'slack' or not session.target.thread or row.get('kind') != 'c2c'
+            or any(cfg.get(k) for k in ('public', 'semi_public', 'observation', 'companion',
+                                        'caller_service', 'hidden_c2c'))
+            or 'managed_capabilities' in cfg or cfg.get('notice_projection') == 'local_only'):
+        return False
+    try:
+        context = row.get('source_context') or {}
+        if isinstance(context, str):
+            context = json.loads(context)
+    except ValueError:
+        return False
+    if not isinstance(context, dict):
+        return False
+    scope = str(context.get('execution_scope') or '')
+    return not (context.get('caller_service') or scope.startswith(('incident:', 'companion:')))
 
 
 class SlackActivity(Indicators):
@@ -187,14 +207,36 @@ class SlackActivity(Indicators):
         self._flush_card(key)
         return self.cards[key]
 
-    async def _close_card_message(self,channel,ts,payload):
+    def show_local_failure(self, session, row):
+        return _private_slack_c2c(session, row)
+
+    def _ending(self, key):
+        row = self.store.db.execute('SELECT * FROM inbox WHERE session_id=? AND turn_id=? AND kind=? '
+                                    'ORDER BY created LIMIT 1',(key[0],key[1],'c2c')).fetchone()
+        if not row or row['state'] not in {'failed','unknown'}:
+            return ENDED_LINE
         try:
-            await self.provider.call('chat.update',channel=channel,ts=ts,**_ended_payload(payload))
+            session = self.store.session(key[0])
+        except KeyError:
+            return ENDED_LINE
+        if not self.show_local_failure(session, dict(row)):
+            return ENDED_LINE
+        try:
+            error = json.loads(row['error'] or '{}')
+        except ValueError:
+            error = {}
+        from cortex.turn_pipeline import _format_channel_error_notice
+        detail = _format_channel_error_notice(session, error)
+        return '❌ 本轮执行失败：' + _trim_line(' '.join(detail.split()), 400, 800)
+
+    async def _close_card_message(self,channel,ts,payload,ending=ENDED_LINE):
+        try:
+            await self.provider.call('chat.update',channel=channel,ts=ts,**_ended_payload(payload,ending=ending))
             return True
         except CortexError as error:
             if error.code=='slack:msg_too_long':
                 try:
-                    await self.provider.call('chat.update',channel=channel,ts=ts,**_ended_payload(payload,compact=True))
+                    await self.provider.call('chat.update',channel=channel,ts=ts,**_ended_payload(payload,compact=True,ending=ending))
                     return True
                 except CortexError as inner:
                     return inner.code in TERMINAL_SLACK_CARD_ERRORS
@@ -205,18 +247,31 @@ class SlackActivity(Indicators):
             self._flush_card(key)
         current={tuple(key):value for key,value in self.hub.turns.items()}
         persisted=self._persisted_cards()
+        # A failed C2C turn may never have emitted a tool or retry event.
+        for key in self.ended_turns - set(current) - set(self.cards) - set(persisted):
+            if self._ending(key) == ENDED_LINE:
+                continue
+            session = self.store.session(key[0])
+            row = self.store.db.execute('SELECT target FROM turns WHERE turn_id=?', (key[1],)).fetchone()
+            route = json.loads(row[0]) if row and row[0] else {
+                'channel': session.target.channel, 'thread': session.target.thread}
+            await self._post_card(key, route, _card_payload([]))
         for key,turn in current.items():
             try:session=self.store.session(turn['session_id'])
             except KeyError:continue
             if session.target.platform!='slack':continue
             cfg=session.config.get('tool_activity',{})
-            if cfg.get('enabled',True) is False or not turn.get('tools'):continue
+            private_retry = (not any(session.config.get(k) for k in
+                ('public','semi_public','observation','companion','caller_service','hidden_c2c'))
+                and 'managed_capabilities' not in session.config
+                and turn.get('provider_retry'))
+            if cfg.get('enabled',True) is False or not (turn.get('tools') or private_retry):continue
             interval=float(cfg.get('interval_seconds',1));now=time.monotonic()
             if now<self.card_due.get(key,0):continue
             active=[x for x in turn['tools'] if x.get('phase') in {'running','pending'}]
             recent=[x for x in turn['tools'] if x.get('phase') not in {'running','pending'}][-int(cfg.get('recent_tools',6)):]
             # This is a transient status summary, not final answer content.
-            payload=_card_payload([*recent,*active],commentary=turn.get('commentary'))
+            payload=_card_payload([*recent,*active],commentary=private_retry or turn.get('commentary'))
             previous=self.cards.get(key)
             if previous is None and key in persisted:
                 saved=persisted[key]
@@ -243,7 +298,7 @@ class SlackActivity(Indicators):
                 self.cards[key]={**previous,'payload':payload}
             except CortexError as error:
                 if error.code=='slack:msg_too_long':
-                    fallback=_card_payload(active[-1:] or recent[-1:],commentary=turn.get('commentary'))
+                    fallback=_card_payload(active[-1:] or recent[-1:],commentary=private_retry or turn.get('commentary'))
                     try:
                         if previous:await self.provider.call('chat.update',channel=previous['channel'],ts=previous['ts'],**fallback)
                         else:
@@ -261,7 +316,7 @@ class SlackActivity(Indicators):
                 continue
             previous=self.cards[key]
             try:
-                if await self._close_card_message(previous['channel'],previous['ts'],previous['payload']):
+                if await self._close_card_message(previous['channel'],previous['ts'],previous['payload'],self._ending(key)):
                     self._drop_card(key);self.ended_turns.discard(key)
             finally:
                 self.cards.pop(key,None);self.card_due.pop(key,None)
@@ -287,7 +342,7 @@ class SlackActivity(Indicators):
                 if msg is None or ENDED_LINE in unescape(msg.get('text') or ''):
                     self._drop_card(key);self.ended_turns.discard(key);continue
                 reconstructed={'text':unescape(msg.get('text') or '工具活动'),'blocks':msg.get('blocks') or []}
-                if await self._close_card_message(saved['channel'],saved['ts'],reconstructed):
+                if await self._close_card_message(saved['channel'],saved['ts'],reconstructed,self._ending(key)):
                     self._drop_card(key);self.ended_turns.discard(key)
             except CortexError as error:
                 if error.code in TERMINAL_SLACK_CARD_ERRORS:

@@ -263,10 +263,13 @@ class Dispatcher:
         try:
             payload = {'box': asdict(box)}
             routes = getattr(self.bindings, 'routes', None)
-            if session.target.platform == 'slack' and routes is not None:
+            if routes is not None:
                 # C2C and timers can queue directly on an existing session without
-                # refreshing SlackBindings. Resolve the latest policy at dispatch.
-                payload['slack_context_policy'] = routes.slack_context_policy(session.target.channel)
+                # refreshing its binding. Resolve the latest policy at dispatch.
+                from .context_rebuild.control import with_surface_route
+                payload['context_policy'] = routes.context_policy(
+                    session.target.platform, session.target.channel)
+                session = with_surface_route(session, payload['context_policy'])
             await self.pool.run(session,payload,factory=self.factory,config=self.config,
                                 submitted=submitted,write_started=write_started)
         except (Exception, asyncio.CancelledError) as exc:

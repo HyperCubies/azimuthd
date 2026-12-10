@@ -18,6 +18,7 @@ import httpx
 from .configuration import credentials
 from .contracts import CortexError,Part,Session,Target
 from .transport import invoke
+from .platform_registry import supports
 @asynccontextmanager
 async def file_lock(path):
     handle = os.fdopen(os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'a')
@@ -94,7 +95,7 @@ class MediaAdapter:
         url = httpx.URL(raw_url)
         if url.scheme not in {'http', 'https'} or not url.host or url.userinfo:
             raise CortexError('media_url_unavailable', category='media', retryable=True)
-        if self.platform != 'qq' or self._origin(url) in self.trusted_download_origins():
+        if not supports(self.platform, 'private_media_destination') or self._origin(url) in self.trusted_download_origins():
             return url, {}, {}
         # Resolve once and connect to an address that was checked, not a second
         # DNS answer. Preserve the original HTTP Host and TLS verification name.
@@ -176,7 +177,7 @@ class MediaAdapter:
             except (httpx.RequestError, TimeoutError):
                 # Never let a proxy resolve an untrusted media hostname again.
                 # SOCKS preserves the checked IP + separate TLS server name.
-                if not proxy or (self.platform == 'qq' and httpx.URL(proxy).scheme not in {'socks5', 'socks5h'}):
+                if not proxy or (supports(self.platform, 'private_media_destination') and httpx.URL(proxy).scheme not in {'socks5', 'socks5h'}):
                     raise
                 async with httpx.AsyncClient(proxy=proxy, timeout=stall, trust_env=False) as fallback:
                     return await fetch(fallback, stall)

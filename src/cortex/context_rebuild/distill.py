@@ -8,6 +8,7 @@ automatically fails over across the remaining ecosystems and updates shared
 cooldown state in ``ProviderAvailability``.
 """
 from __future__ import annotations
+from cortex.runtime.environment import LEGACY_SECRET_ENV_PREFIXES
 from cortex import paths
 
 import argparse
@@ -318,7 +319,7 @@ async def run_distill_inference(
 
         env = {
             k: v for k, v in os.environ.items()
-            if not k.startswith(('CORTEX_TASK', 'STATION_', 'QQ_AGENT_'))
+            if not k.startswith(('CORTEX_TASK', 'STATION_', *LEGACY_SECRET_ENV_PREFIXES))
         }
         env['CODEX_HOME'] = str(codex_home)
         env['HOME'] = str(isolated_home)
@@ -789,7 +790,7 @@ def spawn_detached_distill(db_path: str | Path, session_id: str, *, task_close=N
     src_root = str(Path(__file__).resolve().parents[2])
     env = {
         k: v for k, v in os.environ.items()
-        if not k.startswith(('CORTEX_TASK', 'STATION_', 'QQ_AGENT_'))
+        if not k.startswith(('CORTEX_TASK', 'STATION_', *LEGACY_SECRET_ENV_PREFIXES))
     }
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     existing_py = env.get('PYTHONPATH', '')

@@ -16,7 +16,13 @@ from typing import Literal
 
 from cortex.contracts import Target
 from cortex.routes import edit_routes
-from cortex.managed_actions import QQActionAuthorizer
+from cortex.managed_actions import OriginActionAuthorizer
+
+
+class QQActionAuthorizer(OriginActionAuthorizer):
+    def __init__(self, policy):
+        super().__init__(policy, 'qq')
+
 from cortex.sandbox_layout import ActionAuthorizer
 from cortex.update.im_commands import owner
 
@@ -187,6 +193,9 @@ def user_cli(plan, preview):
 
 
 def mount(app, store, table, lease, permitted, activity=None):
+    policy = getattr(app.state, 'live_policy', None)
+    if policy is not None:
+        app.state.qq_action_authorizer = QQActionAuthorizer(policy)
     def scope(context, *, management=False):
         session = store.session(context['session_id'])
         cfg = session.config
@@ -434,11 +443,13 @@ def mount(app, store, table, lease, permitted, activity=None):
     async def managed_apply(token, payload):
         return await apply_group(token, Apply.model_validate(payload), managed=True)
 
-    app.state.qq_managed_controls = {
+    controls = dict(getattr(app.state, 'surface_managed_controls', {}))
+    controls['qq'] = {
         'qq.groups.list': managed_list,
         'qq.groups.preview': managed_preview,
         'qq.groups.apply': managed_apply,
     }
+    app.state.surface_managed_controls = controls
 
     async def managed_catalog(token):
         try:
@@ -456,4 +467,6 @@ def mount(app, store, table, lease, permitted, activity=None):
                  Apply.model_json_schema()),
             )
         ]
-    app.state.qq_managed_catalog = managed_catalog
+    catalogs = dict(getattr(app.state, 'surface_managed_catalogs', {}))
+    catalogs['qq'] = managed_catalog
+    app.state.surface_managed_catalogs = catalogs

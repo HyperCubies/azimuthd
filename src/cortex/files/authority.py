@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+from ..platform_registry import behavior
 
 def birth(pid):
     try:
@@ -27,12 +28,7 @@ class PlatformRejected(FileError):
 def task_alive(context):
     """Task lifetime is distinct from a particular execution worker's lease."""
     with closing(sqlite3.connect(Path(context['db_path']).resolve().as_uri() + '?mode=ro', uri=True)) as db:
-        if context['platform'] == 'slack':
-            row = db.execute('select status from tasks where event_id=? and conversation=?',
-                             (context['task_id'], context['conversation'])).fetchone()
-        else:
-            row = db.execute('select state from tasks where task_id=?', (context['task_id'],)).fetchone()
-    return row is not None and row[0] in ('queued', 'running')
+        return bool(behavior(context['platform'], 'legacy_task_alive', db, context))
 
 
 def active(context, *, allow_queued=False):
@@ -40,20 +36,7 @@ def active(context, *, allow_queued=False):
         raise FileError("task_owner_exited", 410)
     with closing(sqlite3.connect(Path(context["db_path"]).resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
-        if context["platform"] == "slack":
-            row = db.execute("""select t.status,t.channel,t.reply_thread from tasks t
-                join execution_workers w on w.current_event=t.event_id and w.conversation=t.conversation
-                where t.event_id=? and t.conversation=? and w.pid=? and w.state='running'""",
-                (context["task_id"], context["conversation"], context["pid"])).fetchone()
-            valid = row is not None and row["status"] == "running"
-            if valid:
-                valid = (row["channel"] == context["default_target"]["channel"] and
-                         (row["reply_thread"] or None) == context["default_target"].get("thread_ts"))
-        else:
-            row = db.execute("select state,group_id from tasks where task_id=?", (context["task_id"],)).fetchone()
-            valid = row is not None and row["state"] in (("queued", "running") if allow_queued else ("running",))
-            if valid:
-                valid = str(row["group_id"]) == str(context["default_target"]["group_id"])
+        valid = behavior(context['platform'], 'legacy_active', db, context, allow_queued)
     if not valid:
         raise FileError("task_not_active", 410)
 
@@ -72,8 +55,8 @@ def input_usage(context):
 
 
 def authorize_target(context, target):
-    if context.get("public") and (target.get("platform") != "qq" or
-            str(target.get("group_id")) != str(context["default_target"]["group_id"])):
+    if context.get('public') and not behavior(context.get('platform', target.get('platform')),
+                                             'legacy_authorize_target', context, target):
         raise FileError("public_cross_target_denied", 403)
 
 
@@ -81,7 +64,8 @@ def media_authority(session, scope, config):
     """Host policy, shared by admission and transport; no roots from a send body."""
     workspace = Path(os.path.abspath(session.workspace))
     result = {'public': True, 'workspace': workspace}
-    base = config.get('workspace_data_root') or config.get('qq_work_data_root')
+    from ..platform_registry import config_value
+    base = config_value(config, 'workspace_data_root')
     if scope == 'semi_public' and base:
         alias = workspace / 'data-workspace'
         # The writable workspace can name a mount, but cannot grant authority

@@ -17,7 +17,9 @@ def scheduler_platforms(spec):
     configured = spec.get('platforms', [])
     if not isinstance(configured, list) or any(not isinstance(name, str) or not name for name in configured):
         raise ValueError('unified_scheduler.platforms must be a list of platform names')
-    legacy = (platform for key, platform in (('slack', 'slack'), ('fade', 'qq')) if key in spec)
+    from ..platform_registry import adapters, behavior
+    legacy = (adapter.name for adapter in adapters(discover=True)
+              if behavior(adapter.name, 'scheduler_selected', spec, default=False))
     return tuple(dict.fromkeys((*legacy, *configured)))
 
 
@@ -73,15 +75,6 @@ class UnifiedScheduler:
         record_tick(self.store,name,at=now,receipt=receipt)
         return slot
 
-    async def qq(self, scope):
-        import httpx
-        socket=self.config[f'qq_{scope}_http_socket']
-        async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=socket),
-                                     base_url='http://qq-scheduler',timeout=None) as client:
-            result=await client.post('/internal/scheduler/tick',
-                                     headers={TICK_HEADER: tick_credential(self.spec)})
-            result.raise_for_status()
-            return result.json()
 
     async def run(self):
         async def run_minute(name):
@@ -97,31 +90,13 @@ class UnifiedScheduler:
                 except TimeoutError:
                     pass
 
-        async def run_qq(scope):
-            next_in=0.
-            while not self.stop.is_set():
-                if next_in:
-                    try:
-                        await asyncio.wait_for(self.stop.wait(),next_in)
-                        return
-                    except TimeoutError:
-                        pass
-                try:
-                    result=await self.qq(scope)
-                    if result['runs']:
-                        record_tick(self.store,'qq.'+scope,at=time.time(),receipt=result['runs'])
-                    next_in=float(result['after_seconds'])
-                except Exception as exc:
-                    log.warning('Scheduled QQ source %s unavailable: %s',scope,exc)
-                    next_in=self.wakeups.interval
-
         # Source callbacks are concurrent. A slow native platform or business
         # proof cannot hold another source's accepted/due entries.
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self.wakeups.run(),name='scheduler:wakeups')
-            for scope in ('private','public'):
-                if not self.config.get(f'qq_{scope}_http_socket'):
-                    continue
-                tasks.create_task(run_qq(scope),name='scheduler:qq.'+scope)
+            from ..platform_registry import lifecycle
+            for jobs in lifecycle('scheduler_jobs', self):
+                for name, coroutine in jobs:
+                    tasks.create_task(coroutine, name='scheduler:' + name)
             for name in self.minute_sources:
                 tasks.create_task(run_minute(name),name='scheduler:'+name)

@@ -108,7 +108,7 @@ class TaskTools:
         return session.get('target', {}).get('platform'), 'managed_capabilities' in session.get('config', {})
 
     def plugin(self, command, args):
-        from cortex.plugin_support import PLUGIN_BIN, registry
+        from cortex.plugin_registry import call
         unavailable = ('Tool is not available in this context', True)
         try:
             lease = self.lease()
@@ -116,7 +116,7 @@ class TaskTools:
             if 'managed_capabilities' in session.get('config', {}) or json.loads(lease['context']).get('origin_lease'):
                 return self.request('POST', '/cortex/v1/operation',
                                     {'operation': 'plugin.' + command, 'payload': {'args': args}})
-            catalog = registry()
+            catalog = call(session.get('config'), 'host_tool_registry')
             if catalog is None:
                 return unavailable
             target = session['target']
@@ -144,7 +144,7 @@ class TaskTools:
             workspace = Path(session['workspace']).resolve(strict=True)
             executable = Path(spec['target'])
             if command != spec['bin']:
-                paths = (PLUGIN_BIN / 'controllers' / identity, PLUGIN_BIN / 'public', PLUGIN_BIN / 'private')
+                paths = (catalog.plugin_bin / 'controllers' / identity, catalog.plugin_bin / 'public', catalog.plugin_bin / 'private')
                 executable = next((path / command for path in paths if (path / command).is_symlink()
                                    and (path / command).resolve() == executable), executable)
             env = {
@@ -196,8 +196,8 @@ class TaskTools:
             raise PermissionError('This task has no published-service ingress configured')
         target = session.get('target') or {}
         group_id = str(target.get('channel') or '') or None
-        from cortex.plugin_support import registry
-        catalog = registry()
+        from cortex.plugin_registry import call
+        catalog = call(session.get('config'), 'host_tool_registry')
         if catalog is not None:
             decoded = urllib.parse.unquote(urllib.parse.urlsplit(path).path)
             # Match decoded paths as ingress does; forbid ambiguous path traversal
@@ -325,29 +325,6 @@ def server(tools=None):
         return CallToolResult(content=[TextContent(type='text', text=text)], isError=failed)
 
     @mcp.tool()
-    def qq_subthreads() -> CallToolResult:
-        """Read the current QQ coordinator's same-group background milestones. No raw logs or thread IDs."""
-        return request('GET', '/cortex/v1/subthreads')
-
-    @mcp.tool()
-    def qq_groups() -> CallToolResult:
-        """List groups visible to the QQ gateway and their configuration status (private QQ owner only)."""
-        return request('GET', '/cortex/v1/qq/groups')
-
-    @mcp.tool()
-    def qq_route_preview(action: str, group_id: str | None = None, access: str | None = None, mode: str | None = None,
-                         workspace_slug: str | None = None, model: str | None = None, group_name: str | None = None) -> CallToolResult:
-        """Preview QQ add-group/set-mode. Use the exact typed or spoken group name or its ID. Show settings and confirmation text or four digits. Do not apply in the same turn."""
-        return request('POST', '/cortex/v1/qq/groups/preview',
-                       dict(action=action, group_id=group_id, group_name=group_name, access=access, mode=mode,
-                            workspace_slug=workspace_slug, model=model))
-
-    @mcp.tool()
-    def qq_route_apply(preview_id: str) -> CallToolResult:
-        """Apply that preview only after the owner sends its confirmation in a subsequent native QQ turn."""
-        return request('POST', '/cortex/v1/qq/groups/apply', {'preview_id': preview_id})
-
-    @mcp.tool()
     async def published_service(
         path: str,
         method: str = 'GET',
@@ -412,10 +389,10 @@ def server(tools=None):
 
     platform, managed = (tools.bound_platform() if callable(getattr(tools, 'bound_platform', None))
                          else (None, False))
-    if platform != 'qq' or managed:
-        for name in tuple(mcp.tools):
-            if name.startswith('qq_'):
-                del mcp.tools[name]
+    from .platform_registry import supports
+    if not managed:
+        from .platform_registry import behavior
+        behavior(platform, 'mcp_tools', mcp, request)
     if managed:
         for name in ('published_service', 'input_images', 'view_image'):
             del mcp.tools[name]

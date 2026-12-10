@@ -10,6 +10,8 @@ Layer 2 (read-only coarse recall + conditional direct deepseek-chat JSON filter,
   - Filters noisy lexical candidates via 2.5s direct HTTP JSON call (graceful deterministic fallback)
 """
 from __future__ import annotations
+
+from .migration import legacy_record_platform
 from cortex import paths
 
 from collections import OrderedDict
@@ -83,8 +85,10 @@ def reset_caches() -> None:
 
 def _strip_trace_envelope(text: str) -> str:
     s = text or ''
-    if 'Slack context:' in s and 'User message:' in s:
-        s = s.split('User message:', 1)[1]
+    from .platform_registry import lifecycle
+    legacy_texts = lifecycle('history_text', s)
+    if legacy_texts:
+        s = legacy_texts[0]
     s = re.sub(r'^\[cortex-input:[^\]]+\][^\n]*\n?', '', s.strip())
     return s.strip()
 
@@ -136,8 +140,8 @@ def shared_tools_index(tools_root: str | Path = DEFAULT_TOOLS_ROOT, *, controlle
                          if not p.parent.name.startswith(('.', '_')) and p.is_file())
     except OSError:
         return ''
-    from cortex.plugin_support import registry
-    catalog = registry()
+    from cortex.plugin_registry import call
+    catalog = call(None, 'host_tool_registry')
     try:
         plugins = catalog.read_index(root) if catalog is not None else []
         policy = catalog.read_policy() if plugins else {}
@@ -618,10 +622,11 @@ def coarse_experience_candidates(
                     if t_matched == 0:
                         continue
                     excl.add(cid)
-                    plat = str(r['platform'] or 'slack')
+                    plat = legacy_record_platform(r)
                     chan = str(r['channel_id'] or r['profile'] or '')
                     ch_name = ch_map.get(chan, '')
-                    ch_lbl = (f'qq:{ch_name or chan}' if plat == 'qq' else (f'#{ch_name}({chan})' if ch_name else chan))
+                    from .platform_registry import behavior
+                    ch_lbl = behavior(plat, 'format_channel', plat, chan, {chan: ch_name}, default=chan)
                     role_lbl = '历史结论' if r['role'] == 'assistant' else 'Owner历史说明'
                     ts_lbl = str(r['ts'] or '')[:16].replace('T', ' ')
                     trace_hits.append({

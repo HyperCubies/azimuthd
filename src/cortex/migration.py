@@ -3,7 +3,15 @@
 Original history/media remain authoritative. Every unmapped record gets a small
 queryable source locator in the existing imports table, not a copied audit DB.
 """
+# Retire in v1.0.0 when persisted pre-Surface records no longer need conversion.
 from __future__ import annotations
+
+
+def legacy_record_platform(record):
+    """Pre-Surface history records without a platform were Slack records."""
+    return str(record.get('platform') or 'slack')
+
+
 from cortex.egress import Egress
 
 from contextlib import closing
@@ -710,3 +718,12 @@ class Importer:
                 self._output(sid, 'upload:' + identity + ':' + row['request_key'], parts,
                              target=target, receipts=receipts, state='delivery_unknown',source_target=origin_target)
             self._attempt('uploads', {'source': row['source'], 'request_key': row['request_key']}, upload)
+
+
+def legacy_input_kind(kind, key, context):
+    """Normalize historical Inbox identities. Retire after the v0.8 schema cutover."""
+    origin = context.get('origin')
+    if kind == 'user' and ((origin == 'scheduled' and key.startswith('slack-peripheral:slack-schedule:'))
+                           or (origin == 'range' and key.startswith('slack-peripheral:range:'))):
+        return 'automatic'
+    return None

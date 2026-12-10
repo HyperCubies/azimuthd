@@ -15,17 +15,19 @@ class LeadRouteBusy(CortexError):
 
 
 def link(target):
-    return f"https://app.slack.com/archives/{target.channel}/p{target.thread.replace('.', '')}"
+    from .platform_registry import behavior
+    result = behavior(target.platform, 'target_link', target)
+    if result is None:
+        raise CortexError('surface_handoff_unsupported', category='routing')
+    return result
 
 
 def root_session_id(base, target):
-    binding = base.config.get('channel_session_key') or base.config.get('legacy_session')
-    team = base.config.get('team_id') or (binding or '').partition(':')[0]
-    if not team and base.session_id.startswith('slack:'):
-        team = base.session_id.split(':', 2)[1]
-    if not team:
-        raise CortexError('slack_team_binding_missing', category='routing')
-    return f'slack:{team}:{target.channel}:{target.thread}'
+    from .platform_registry import behavior
+    result = behavior(base.target.platform, 'root_session_id', base, target)
+    if result is None:
+        raise CortexError('surface_handoff_unsupported', category='routing')
+    return result
 
 
 def successor(store, session):
@@ -190,9 +192,9 @@ def redirect_input(store, old, source_key):
 
 def retired_session(store, target):
     row = store.db.execute("""SELECT session_id FROM sessions
-        WHERE json_extract(data,'$.target.platform')='slack'
+        WHERE json_extract(data,'$.target.platform')=?
           AND json_extract(data,'$.target.channel')=?
           AND json_extract(data,'$.target.thread')=?
           AND json_extract(data,'$.config.superseded_by') IS NOT NULL""",
-        (target.channel, target.thread)).fetchone()
+        (target.platform, target.channel, target.thread)).fetchone()
     return store.session(row[0]) if row else None

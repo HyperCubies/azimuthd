@@ -16,17 +16,19 @@ import urllib.parse
 import uuid
 
 
-ALL_SYSTEMD_UNITS = (
-    # Establish stable source custody before replacing any downstream host.
-    "cortex-qq-listener.service",
-    "cortex-slack-listener.service",
-    "cortex-message.service",
-    "cortex-workers.service",
-    "cortex-slack.service",
-    "cortex-qq-private.service",
-    "cortex-qq-public.service",
-    "cortex-activity.service",
-)
+from .platform_registry import activate, adapters, lifecycle, names as surface_names
+
+
+def deployment_values(config, name):
+    return tuple(value for spec in lifecycle('deployment', config) for value in spec.get(name, ()))
+
+
+def deployment_mapping(config, name):
+    return {key: value for spec in lifecycle('deployment', config) for key, value in spec.get(name, {}).items()}
+
+
+ALL_SYSTEMD_UNITS = (*deployment_values({}, 'source_units'), 'cortex-message.service',
+                     'cortex-workers.service', *deployment_values({}, 'host_units'))
 
 
 def _load_pinned_config(config_path: Path) -> dict:
@@ -181,8 +183,7 @@ def unit_health(config, unit):
     bind = config.get('bind') or f"{config.get('host', '127.0.0.1')}:{config.get('port', 18184)}"
     urls = {
         'cortex-message.service': f'http://{bind}/health',
-        'cortex-qq-private.service': 'http://' + config.get('qq_private_bind', '127.0.0.1:18185') + '/health',
-        'cortex-qq-public.service': 'http://' + config.get('qq_public_bind', '127.0.0.1:18186') + '/health',
+        **deployment_mapping(config, 'http_health'),
     }
     if unit in urls:
         return _http_get_json(urls[unit], timeout=config.get('health_probe_timeout', 5)) or {}
@@ -222,7 +223,7 @@ def verify_units(config, target_commit, *, timeout=25, restarting=(), units=None
         for unit in selected:
             try:
                 runtime = unit_runtime(unit); health = unit_health(config, unit)
-                http_unit = unit in {'cortex-message.service', 'cortex-qq-private.service', 'cortex-qq-public.service'}
+                http_unit = unit == 'cortex-message.service' or unit in deployment_mapping(config, 'http_health')
                 stamp = health.get('heartbeat', health.get('updated_at', 0))
                 fresh = http_unit or 0 <= time.time() - stamp < 30
                 functional = bool(health.get('ok') or health.get('status') == 'ok' or health.get('running'))
@@ -334,10 +335,10 @@ def _deploy_locked(args, config):
     router_url = config.get('router_admin_url') or base
     router_config = json.loads(Path(config['router_config']).read_text()) if config.get('router_config') else {}
     switched = checkout.switch(target_commit, expected=runtime_base)
-    groups = {'cortex-message.service': 'message', 'cortex-qq-private.service': 'qq-private', 'cortex-qq-public.service': 'qq-public'}
+    groups = {'cortex-message.service': 'message', **deployment_mapping(config, 'router_groups')}
     # Peripheral hosts may drain in the background; network backends remain
     # fronted by the stable router.
-    peripheral = {'cortex-activity.service', 'cortex-slack.service'}
+    peripheral = set(deployment_values(config, 'peripheral_units'))
     attempted = []
     selector_migration=None
     try:
@@ -368,10 +369,8 @@ def _deploy_locked(args, config):
                         time.sleep(.1)
                     else:raise RuntimeError('upstream_recovery_timeout: ' + unit)
         retired = asyncio.run(_retire_old_idle_workers(config, target_commit))
-        for name, url in (
-            ('message', manage + '/cortex/v1/routes/reload'),
-            ('qq_private', 'http://' + config.get('qq_private_bind', '127.0.0.1:18185') + '/internal/routes/reload'),
-            ('qq_public', 'http://' + config.get('qq_public_bind', '127.0.0.1:18186') + '/internal/routes/reload')):
+        for name, url in {'message': manage + '/cortex/v1/routes/reload',
+                          **deployment_mapping(config, 'reload_urls')}.items():
             result = _http_post_json(url, headers=admin_headers(config)) if name == 'message' and config.get('admin_token_file') else _http_post_json(url)
             if result is not None: reloads[name] = result
         verified = verify_units(config, target_commit, restarting=attempted)
@@ -414,27 +413,27 @@ def main(argv=None):
 
     sub.add_parser("context", help="Inspect or rebuild session context")
 
-    for name in ("service", "workers", "ingress", "qq-private", "qq-public", "activity"):
+    for name in ("service", "workers", "ingress"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--config", required=True, type=Path)
         if name == "ingress":
-            cmd.add_argument("--platform", choices=["slack", "qq"], required=True)
+            cmd.add_argument("--platform", choices=surface_names(), required=True)
 
-    slack_cmd = sub.add_parser("slack")
-    slack_cmd.add_argument("--config", required=True, type=Path)
-    slack_cmd.add_argument("--host-config", type=Path, default=None)
+    for adapter in adapters(discover=True):
+        if adapter.onboarding:
+            adapter.onboarding('cli_options', sub)
 
     host = sub.add_parser("host")
     host.add_argument("--config", required=True, type=Path)
     host.add_argument("--host-config", required=True, type=Path)
-    host.add_argument("--platform", choices=["slack", "qq"], required=True)
+    host.add_argument("--platform", choices=surface_names(), required=True)
 
     status = sub.add_parser("status")
     status.add_argument("--db", type=Path, required=True)
 
     imp = sub.add_parser("import")
     imp.add_argument("--source", required=True, type=Path)
-    imp.add_argument("--platform", choices=["slack", "qq", "uploads"], required=True)
+    imp.add_argument("--platform", choices=(*surface_names(), "uploads"), required=True)
     imp.add_argument("--db", type=Path, required=True)
     imp.add_argument("--bindings", type=Path, required=True)
 
@@ -463,11 +462,9 @@ def main(argv=None):
     send_p.add_argument("--model", "-m", default=None)
     send_p.add_argument("--harness", default=None)
     send_p.add_argument("--reply-to", dest="reply_to_message_id", default=None)
-    send_p.add_argument("--qq-forward", "--forward", dest="qq_forward", action="store_true", help="Compress QQ display parts into one merged-forward card")
-    send_p.add_argument("--forward-source", default=None, help="Optional QQ forward card header/source label")
-    send_p.add_argument("--forward-summary", default=None, help="Optional QQ forward card footer summary")
-    send_p.add_argument("--forward-prompt", default=None, help="Optional QQ forward chat-list preview prompt")
-    send_p.add_argument("--forward-news", action="append", default=None, help="Optional QQ forward outer preview line (repeatable)")
+    for adapter in adapters(discover=True):
+        if adapter.onboarding:
+            adapter.onboarding('send_options', send_p)
     send_p.add_argument("--text", default=None)
     send_p.add_argument("--markdown", default=None)
     send_p.add_argument("--file", dest="file_path", default=None)
@@ -574,7 +571,6 @@ def main(argv=None):
     _add_watch_common(wx_p)
 
     from .instructions import policy_packs
-    from .dreaming import cli as dream_cli
     from .plugins import cli as plugins_cli
     from .events import cli as events_cli
     from . import onboarding, route_cli
@@ -583,9 +579,23 @@ def main(argv=None):
     serve_cmd = sub.add_parser("serve", help="Run standalone Core and manage an installed local renderer")
     serve_cmd.add_argument("--config", type=Path)
     from .adapters import mock_cli
-    from .preferences import cli as pref_cli
-    for module in (policy_packs, dream_cli, plugins_cli, events_cli, onboarding, mock_cli, render_cli, update_cli, route_cli, pref_cli):
+    from .plugin_registry import callbacks
+    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selector.add_argument('--config', type=Path)
+    selected, _ = selector.parse_known_args(raw)
+    plugin_config = {}
+    if selected.config and selected.config.is_file():
+        # Read selection before building argparse; the command validates the
+        # rest of the configuration as usual.
+        try:
+            plugin_config = onboarding._read(selected.config)
+        except (OSError, ValueError, TypeError):
+            pass
+    onboarding.register(sub, plugin_config)
+    for module in (policy_packs, plugins_cli, events_cli, mock_cli, render_cli, update_cli, route_cli):
         module.register(sub)
+    for register in callbacks(plugin_config, 'cli'):
+        register(sub)
     args = parser.parse_args(argv)
     if args.command == "serve":
         from .adapters.local_api import serve
@@ -702,8 +712,8 @@ def main(argv=None):
                 if not sep:
                     channel = platform
                     platform = (target_sid or os.environ.get('CORTEX_SESSION_ID', '')).split(':', 1)[0]
-                if platform not in {'slack', 'qq'} or not channel:
-                    wt_p.error('use --channel slack:ID or qq:ID if the current platform is unknown')
+                if activate(platform) is None or not channel:
+                    wt_p.error('use --channel SURFACE:ID if the current platform is unknown')
                 extra['target'] = {'platform': platform, 'channel': channel}
             spec = {
                 **({'due_at': due} if due is not None else {'delay_seconds': delay}),
@@ -969,20 +979,9 @@ def main(argv=None):
             payload["harness"] = args.harness
         if args.reply_to_message_id is not None:
             payload["reply_to_message_id"] = args.reply_to_message_id
-        if args.qq_forward:
-            payload["qq_forward"] = True
-        forward_meta = {}
-        if args.forward_source is not None:
-            forward_meta["source"] = args.forward_source
-        if args.forward_summary is not None:
-            forward_meta["summary"] = args.forward_summary
-        if args.forward_prompt is not None:
-            forward_meta["prompt"] = args.forward_prompt
-        if args.forward_news:
-            forward_meta["news"] = list(args.forward_news)
-        if forward_meta:
-            payload["qq_forward"] = True
-            payload["qq_forward_meta"] = {**(payload.get("qq_forward_meta") or {}), **forward_meta}
+        for adapter in adapters(discover=True):
+            if adapter.onboarding:
+                adapter.onboarding('send_payload', args, payload)
         res = resilient_send(
             api_url=args.api_url,
             token=args.token,
@@ -1003,13 +1002,13 @@ def main(argv=None):
         )
         return
 
-    if args.command in {"service", "workers", "ingress", "host", "slack", "qq-private", "qq-public", "activity"}:
+    if args.command in {"service", "workers", "ingress", "host"}:
         config = _load_pinned_config(args.config)
-        if args.command in {'host','slack','qq-private','qq-public','activity'}:
+        if args.command == 'host':
             from .components import load
             name='host:'+args.platform if args.command=='host' else args.command
-            from .runtime.daemon import SERVICES
-            entrypoint=config.get('entrypoints',{}).get(name) or SERVICES.get(name)
+            from .runtime.daemon import service_entries
+            entrypoint=config.get('entrypoints',{}).get(name) or service_entries().get(name)
             if not entrypoint:raise ValueError('configured service entrypoint missing: '+name)
             return asyncio.run(load(entrypoint)(config,host_config=getattr(args,'host_config',None)))
         if args.command == "ingress":

@@ -14,7 +14,7 @@ import time
 from fastapi import HTTPException,Request
 from fastapi.responses import JSONResponse
 from cortex.contracts import Part
-from cortex.rendering import normalize_qq_forward_meta
+from .presentation_options import normalize_forward_meta
 from .presentation import pack_forward_bundle
 
 
@@ -35,7 +35,7 @@ async def final(host,runtime,task,payload,*,request_key=None,explicit=True):
     if raw_forward_meta is not None and not forward and not raw_forward_parts:
         raise HTTPException(422,detail='forward_meta requires forward=true or forward_parts')
     try:
-        forward_meta=normalize_qq_forward_meta(raw_forward_meta)
+        forward_meta=normalize_forward_meta(raw_forward_meta)
     except ValueError as exc:
         raise HTTPException(422,detail=str(exc)) from exc
     raw_reaction=payload.get('reaction')

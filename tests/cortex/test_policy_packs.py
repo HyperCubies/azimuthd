@@ -8,7 +8,7 @@ from cortex.instructions.policy_packs import (
     resolve_policy_packs,
     render_policy_packs,
 )
-from cortex.preferences import profiles
+from cortex_plugins.preferences import profiles
 from cortex.prompts import build_plan_sync
 from cortex.contracts import Session, Target
 from cortex.instruction_admission import validate_manifest_path
@@ -60,13 +60,22 @@ def test_invalid(value):
         resolve_policy_packs({"policy_packs": value})
 
 
-@pytest.mark.parametrize(("locale", "opening", "ending"), [
+@pytest.mark.parametrize(("locale", "opening", "safeguards"), [
     ("en", "Evaluate safeguards, cutoffs and savings by end-to-end expected cost to real completion",
-     "over destructive auto-cleanup triggered by transient control-plane faults or recoverable local errors."),
+     (
+         "over destructive auto-cleanup triggered by transient control-plane faults or recoverable local errors.",
+         "Pre-run time estimates and review-exemption heuristics are intake guides, never runtime kill switches: "
+         "never wrap progressing workloads in wall-clock timeouts or read a taskbook time estimate as authority "
+         "for destructive mid-run termination.",
+         "Design volatile remote jobs for anytime preemption (per-unit atomic persistence inside synced output "
+         "roots with incremental sync) so reclamation never discards completed units; never delete "
+         "unconfirmed-artifact recovery disks without salvage, and escalate mid-run aborts of healthy jobs or "
+         "abandonment of unconfirmed disks to the coordinator or owner.",
+     )),
     ("zh", "评估防损、截断与节省措施须按“直至真实交付完成”的端到端总期望核算",
-     "不以破坏性自动清理一刀切毁态。"),
+     ("不以破坏性自动清理一刀切毁态。",)),
 ])
-def test_constraint_hierarchy_end_to_end_cost_is_in_rendered_plan(tmp_path, locale, opening, ending):
+def test_constraint_hierarchy_safeguards_are_in_rendered_plan(tmp_path, locale, opening, safeguards):
     session = Session("sample", Target("slack", "C1"), str(tmp_path), config={
         "policy_packs": ["constraint-hierarchy"], "policy_pack_locale": locale,
     })
@@ -74,7 +83,9 @@ def test_constraint_hierarchy_end_to_end_cost_is_in_rendered_plan(tmp_path, loca
     pack_text = plan.get("policy_packs").text
     assert pack_text in plan.render_context()
     [paragraph] = [line for line in pack_text.splitlines() if line.startswith(opening)]
-    assert paragraph.endswith(ending)
+    for safeguard in safeguards:
+        assert safeguard in paragraph
+    assert paragraph.endswith(safeguards[-1])
 
 
 def test_inherited_selection_and_audience_boundaries(tmp_path):

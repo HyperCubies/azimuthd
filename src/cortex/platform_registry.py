@@ -16,8 +16,9 @@ class PolicyField:
 
 
 @dataclass(frozen=True)
-class PlatformAdapter:
+class SurfaceAdapter:
     name: str
+    # Preserve the positional v0.4.2 constructor contract. New slots follow it.
     validate_routes: Callable | None = None
     bind_root: Callable | None = None
     continuation: Callable | None = None
@@ -27,22 +28,62 @@ class PlatformAdapter:
     discover_routes: Callable | None = None
     configure_route: Callable | None = None
     mount_task_controls: Callable | None = None
-    # Explicit platform-owned factories; Core never discovers a credential or
-    # imports a private adapter by guessing a deployment's platform name.
     task_operations: Callable | None = None
     commentary_sink: Callable | None = None
-    # receipt name -> (configuration key, callable(source configuration, epoch))
     ticks: Mapping[str, tuple[str, Callable]] = field(default_factory=dict)
     policy_fields: Mapping[str, PolicyField] = field(default_factory=dict)
-    # Host-owned resolution from the current binding to a scheduled session.
     job_binding: Callable | None = None
     display_references: Callable | None = None
     resolve_display_ref: Callable | None = None
     present_human: Callable | None = None
     member_preferences: Callable | None = None
+    capabilities: frozenset[str] = frozenset()
+    compile_routes: Callable | None = None
+    route_collection: str = 'routes'
+    legacy_config_key: str | None = None
+    route_requires_workspace: bool = True
+    create_missing_model_route: bool = False
+    canonicalize_route: Callable | None = None
+    normalize_routes: Callable | None = None
+    validate_document: Callable | None = None
+    model_route_disabled: Callable | None = None
+    onboarding: Callable | None = None
+    doctor: Callable | None = None
+    up: Callable | None = None
+    target_guard: Callable | None = None
+    platform_options: Mapping[str, Callable] = field(default_factory=dict)
+    part_options: Mapping[str, Callable] = field(default_factory=dict)
+    is_markdown_image: Callable | None = None
+    control_plane: Callable | None = None
+    context_policy: Callable | None = None
+    project_commentary: Callable | None = None
+    markdown_renderer: Callable | None = None
+    prepare_human: Callable | None = None
+    prepare_delivery: Callable | None = None
+    context_behavior: Callable | None = None
+    actor_policy: Callable | None = None
+    owner_id: Callable | None = None
+    owner_matches: Callable | None = None
+    collaborator_input: Callable | None = None
+    admitted_thread_starter: Callable | None = None
+    may_interrupt: Callable | None = None
+    owned_send_options: tuple[str, ...] = ()
+    legacy_send_fields: tuple[str, ...] = ()
+    send_options: Callable | None = None
+    part_option_keys: Callable | None = None
+    validate_part_options: Callable | None = None
+    # Optional Surface-owned policies that do not fit a lifecycle slot above.
+    # Core supplies named requests and opaque domain arguments, while the
+    # Surface keeps protocol interpretation and native IDs out of Core.
+    behaviors: Mapping[str, Callable] = field(default_factory=dict)
+    policy: Callable | None = None
+    configuration_aliases: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-_registry = {name: PlatformAdapter(name) for name in ('mock', 'cli', 'slack', 'qq')}
+# Platform implementations are discovered from the standard entry-point group.
+# This compatibility name lets existing adapters upgrade without changing callers.
+PlatformAdapter = SurfaceAdapter
+_registry = {}
 
 
 @lru_cache(maxsize=1)
@@ -68,6 +109,11 @@ def get(name):
     return _registry.get(name)
 
 
+def names():
+    """Discover Surface names without importing their implementations."""
+    return tuple(dict.fromkeys((*_extensions(), *_registry)))
+
+
 def extension_modules(names):
     """Resolve declared module names without loading or activating adapters."""
     installed = _extensions()
@@ -91,5 +137,42 @@ def activate(name):
     return get(name)
 
 
-def adapters():
+def adapters(*, discover=False):
+    if discover:
+        for name in _extensions():
+            activate(name)
     return tuple(_registry.values())
+
+
+def is_markdown_image(platform, part):
+    adapter = activate(platform)
+    return bool(adapter and adapter.is_markdown_image and adapter.is_markdown_image(part))
+
+
+def behavior(platform, name, *args, default=None, **kwargs):
+    adapter = activate(platform)
+    callback = (adapter.behaviors.get(name) or adapter.policy) if adapter else None
+    result = callback(name, *args, **kwargs) if callback else None
+    return default if result is None else result
+
+
+def supports(platform, capability):
+    adapter = activate(platform)
+    return bool(adapter and capability in adapter.capabilities)
+
+
+def lifecycle(action, *args):
+    """Collect optional Surface lifecycle contributions without a platform list."""
+    return tuple(value for adapter in adapters(discover=True)
+                 if adapter.up and (value := adapter.up(action, *args)) is not None)
+
+
+def config_value(config, name, default=None):
+    """Read a common setting, including Surface-owned historical aliases."""
+    if config.get(name):
+        return config[name]
+    for adapter in adapters(discover=True):
+        for alias in adapter.configuration_aliases.get(name, ()):
+            if config.get(alias):
+                return config[alias]
+    return default

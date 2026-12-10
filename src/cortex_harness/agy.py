@@ -31,6 +31,7 @@ from cortex_harness.agy_acp import (
     translate_content_safety_refusal,
 )
 from cortex_harness.turn_diff import AcpFileChanges
+from cortex.harness_registry import HarnessRegistration
 from cortex.contracts import CortexError, HarnessEvent, InterruptResult, Part, TurnResult
 from .common import task_mcp_args
 from .common import (MARKER, NO_REPLY_MARKERS, SYSTEM_INPUT_KINDS, Consumption, environment, prepare_audio,
@@ -1465,3 +1466,14 @@ class AgyHarness(Consumption):
         core, self.core = self.core, None
         if core is not None:
             await core.close()
+
+
+async def _fork_point(session, point, *, request_key, lease_values):
+    from . import agy_fork
+    marker = ({'input_id': point.input_id} if point.input_id else
+              {'turn_input_ids': point.input_ids, 'assistant_text': point.text,
+               'step_index': int(point.item_id) if point.item_id.isdecimal() else None})
+    return await agy_fork.fork(session, marker, lease_values=lease_values)
+
+
+ADAPTER = HarnessRegistration(AgyHarness, fork=_fork_point)

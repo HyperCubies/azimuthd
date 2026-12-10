@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import time
 from cortex.contracts import CortexError,Session,Target
+from cortex.extensions import configured_bindings
 from cortex.model_selection import refresh_model
 from cortex.native_bindings import assemble_session
 from cortex_harness.availability import default_agy_model, reconcile_fallback_harnesses
@@ -98,7 +99,7 @@ class SlackBindings:
         for key in ('model_capacity_recovery', 'transient_retry'):
             if key in runtime:
                 cfg[key] = runtime[key]
-        cfg['extensions'] = {name: spec for name, spec in self.root.get('extensions', {}).items()
+        cfg['extensions'] = {name: spec for name, spec in configured_bindings(self.root).items()
                              if name == 'task.published-service'}
         for key in ('profile_preferences_file', 'team_id'):
             if key in runtime or key in self.root:
@@ -214,7 +215,7 @@ class SlackBindings:
             rows=self._read('SELECT native_id FROM harness_sessions WHERE conversation=? AND harness=?',(conv,backend));native=rows[0]['native_id'] if rows else None
         from cortex_slack.base_instructions import configured_base
         options={k:runtime[k] for k in ('codex_home','codex_executable','team_id','owner_user_id','owner_user_ids','profile_preferences_file','voice_model','voice_timeout','file_fetching','model_capacity_recovery','transient_retry') if runtime.get(k) is not None}
-        options['extensions'] = {name: spec for name, spec in self.root.get('extensions', {}).items()
+        options['extensions'] = {name: spec for name, spec in configured_bindings(self.root).items()
                                  if name == 'task.published-service'}
         for key in ('managed_capabilities', 'audience_context'):
             if key in runtime:

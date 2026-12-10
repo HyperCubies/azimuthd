@@ -6,17 +6,18 @@ from pathlib import Path
 import sqlite3
 import time
 from urllib.parse import quote
+from .platform_registry import behavior
 
 
 @asynccontextmanager
 async def admission(session):
-    if (session.target.platform!='slack' or not session.config.get('legacy_source')
-            or not session.config.get('legacy_session')):
+    if not session.config.get('legacy_source') or not session.config.get('legacy_session'):
         yield;return
-    directory=Path(session.config['legacy_source']).parent/'worker-locks'
-    directory.mkdir(exist_ok=True)
+    path = behavior(session.target.platform, 'legacy_admission_path', session)
+    if path is None:
+        yield;return
     from .media import file_lock
-    async with file_lock(directory/('cortex-owner-'+quote(session.config['legacy_session'],safe='')+'.lock')):
+    async with file_lock(path):
         yield
 
 
@@ -37,21 +38,8 @@ def before_turn(session):
     if not path or not old:return False,session
     with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=5)) as db:
         db.row_factory=sqlite3.Row
-        if session.target.platform=='slack':
-            rows=db.execute("SELECT * FROM execution_workers WHERE conversation=? AND state NOT IN ('exited')",(old,)).fetchall()
-            for row in rows:
-                owner=pid_alive(row['pid'],row['birth']) if row['pid'] else row['state']=='starting' and time.time()-row['heartbeat']<30
-                native=pid_alive(row['native_pid'],row['native_birth']) if row['native_pid'] else False
-                if (owner and row['current_event']) or (row['state']=='lost' and native):return True,session
-            if session.harness=='codex':
-                row=db.execute('SELECT thread_id FROM sessions WHERE conversation=?',(old,)).fetchone()
-            else:
-                exists=db.execute("SELECT 1 FROM sqlite_master WHERE name='harness_sessions'").fetchone()
-                row=db.execute('SELECT native_id FROM harness_sessions WHERE conversation=? AND harness=?',(old,session.harness)).fetchone() if exists else None
-        else:
-            group,_,section=old.partition(':')
-            row=db.execute('SELECT current_physical_id FROM logical_sessions WHERE group_id=? AND section_id=?',(group,section)).fetchone()
-        return False,replace(session,native_session_id=row[0]) if row else session
+        return behavior(session.target.platform, 'legacy_before_turn', db, session, old,
+                        default=(False, session))
 
 
 def project(session):
@@ -60,16 +48,7 @@ def project(session):
     path=session.config.get('legacy_source');old=session.config.get('legacy_session')
     if not path or not old or not session.native_session_id:return
     with closing(sqlite3.connect(path,timeout=5)) as db:
-        if session.target.platform=='slack':
-            if session.harness=='codex':
-                db.execute('INSERT INTO sessions VALUES(?,?) ON CONFLICT(conversation) DO UPDATE SET thread_id=excluded.thread_id',(old,session.native_session_id))
-            else:
-                db.execute('CREATE TABLE IF NOT EXISTS harness_sessions(conversation TEXT,harness TEXT,native_id TEXT,workspace TEXT,PRIMARY KEY(conversation,harness))')
-                db.execute('INSERT INTO harness_sessions(conversation,harness,native_id,workspace) VALUES(?,?,?,?) ON CONFLICT(conversation,harness) DO UPDATE SET native_id=excluded.native_id,workspace=excluded.workspace',(old,session.harness,session.native_session_id,session.workspace))
-        else:
-            group,_,section=old.partition(':')
-            db.execute('UPDATE logical_sessions SET current_physical_id=?,updated_at=? WHERE group_id=? AND section_id=?',
-                       (session.native_session_id,time.time(),group,section))
+        behavior(session.target.platform, 'legacy_project', db, session, old)
         db.commit()
 
 

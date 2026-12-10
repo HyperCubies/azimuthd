@@ -30,71 +30,12 @@ PRESETS = {
 
 
 def routes_for(args, routing, config, workspace, data):
-    """Project scenario policy into the real route schema, not a second router."""
-    preset = args.preset
-    platforms = routing['platforms']
-    public = PRESETS[preset][1] == 'public'
-    if public and 'slack' in platforms and (preset != 'frontback' or 'qq' not in platforms):
-        raise ValueError('Public isolation is available on QQ; for a Slack back office select both Slack and QQ with frontback.')
-    qq = platforms.get('qq')
-    if qq is not None:
-        ids = args.qq_group_id or []
-        if any(not name.isascii() or not name.isdigit() for name in ids + (args.qq_backoffice_group_id or [])):
-            raise ValueError('QQ group IDs must contain digits only')
-        back = args.qq_backoffice_group_id or []
-        owner = args.qq_owner_id or args.owner_user_id
-        collaborators = args.qq_collaborator_id or []
-        if collaborators and (preset != 'collaboration' or not owner):
-            raise ValueError('QQ collaborators require the collaboration preset and a QQ owner.')
-        for value in filter(None, (owner, args.qq_bot_id, *collaborators)):
-            if not value.isascii() or not value.isdigit():
-                raise ValueError('QQ bot, owner and collaborator IDs must be numeric; use --qq-owner-id with Slack.')
-
-        if back and (preset != 'frontback' or set(back) & set(ids)):
-            raise ValueError('Back-office groups require frontback and must differ from audience groups')
-        if preset == 'frontback' and ids and not back and not ('slack' in platforms and args.slack_channel_id):
-            raise ValueError('Choose a private back office with --qq-backoffice-group-id or --slack-channel-id')
-        provider = {
-            'factory': 'cortex_qq.provider:create_provider',
-            'binding_factory': 'cortex_qq.bindings:create_bindings',
-            'base_url': f'http://127.0.0.1:{args.qq_gateway_port}',
-            'local_gateway': {'port': args.qq_gateway_port},
-        }
-        for key, value in (('bot_user_id', args.qq_bot_id), ('owner_user_id', owner),
-                           ('onebot_token_file', args.onebot_token_file)):
-            if value:
-                provider[key] = str(Path(value).expanduser().absolute()) if key.endswith('_file') else value
-        for key, value in (('onebot_http_url', args.onebot_http_url), ('onebot_ws_url', args.onebot_ws_url)):
-            if value:
-                provider['local_gateway'][key] = value
-        qq['groups'] = {}
-        if preset in ('fleet', 'frontback') and args.shared_service:
-            routing['defaults'].setdefault('qq', {})['service_packs'] = {'shared': str(Path(args.shared_service).expanduser().resolve())}
-        if preset == 'fleet' and ids and not args.shared_service:
-            raise ValueError('Choose an existing shared service directory with --shared-service')
-        for group in dict.fromkeys([*ids, *back]):
-            access = 'private' if group in back else PRESETS[preset][1]
-            route = {'access': access, 'announce_tool_reuse': False}
-            if access == 'private' and (args.workspace or group in back):
-                route['workspace'] = str(workspace)
-            if access == 'semi_public' and collaborators:
-                route['authorized_senders'] = list(dict.fromkeys([owner, *collaborators]))
-            if access == 'public':
-                if args.shared_service and preset in ('fleet', 'frontback'):
-                    route['service_pack'] = 'shared'
-                if preset == 'frontback':
-                    # Start with an empty public authority ceiling. Deployment
-                    # may opt into individual managed actions after review.
-                    route['managed_capabilities'] = {}
-                    route['audience_context'] = {'path': str(data / 'audience-behavior'),
-                                                 'scope': f'group:{group}', 'common_scope': 'common', 'key': 'guidance'}
-            qq['groups'][group] = route
-        config.setdefault('providers', {})['qq'] = provider
-    if 'slack' in platforms and args.slack_channel_id:
-        platforms['slack']['channels'][args.slack_channel_id] = {
-            'workspace': str(workspace), 'semi_public': preset == 'collaboration',
-            'announce_tool_reuse': False,
-        }
+    """Let each selected Surface project its own route schema."""
+    from .platform_registry import activate
+    for platform in routing['platforms']:
+        adapter = activate(platform)
+        if adapter and adapter.onboarding:
+            adapter.onboarding('routes_for', args, routing, config, workspace, data)
 
 
 @dataclass(frozen=True)
@@ -108,29 +49,25 @@ class Component:
 
 
 def compile_plan(config, routes):
-    platforms = routes.get('platforms', {})
-    platforms = {p: spec for p, spec in platforms.items()
-                 if p not in ('qq', 'slack') or p in config.get('providers', {})
-                 or spec.get('groups' if p == 'qq' else 'channels')}
-    groups = [r for r in (routes.get('qq') or platforms.get('qq', {})).get('groups', {}).values() if r.get("enabled", True)]
-    providers = config.get('providers', {})
-    # Core's Slack sender captures the token when it constructs the provider.
-    # Wait for that local setup, not for the Slack socket to connect.
-    core_setup = ('slack-listener',) if 'slack' in platforms else ()
-    components = [Component('core', requires_setup=core_setup), Component('workers', ('core',))]
+    from .platform_registry import activate
+    selected = {}
+    additions = []
+    core_setup = []
+    for name, spec in routes.get('platforms', {}).items():
+        adapter = activate(name)
+        if adapter and adapter.up:
+            plan = adapter.up('components', config, routes)
+            if plan is None:
+                continue
+            additions.extend(plan.get('components', ()))
+            core_setup.extend(plan.get('core_setup', ()))
+        selected[name] = spec
+    components = [Component('core', requires_setup=tuple(core_setup)), Component('workers', ('core',))]
     if config.get('renderer_enabled') is not False or config.get('renderer_url'):
         components.append(Component('renderer', optional=True, external=bool(config.get('renderer_url'))))
-    if 'qq' in platforms:
-        qq = providers.get('qq', {})
-        components.append(Component('qq-gateway', platform='qq', external='local_gateway' not in qq))
-        scopes = sorted({'public' if g.get('access', g.get('scope')) == 'public'
-                         or g.get('scope') == 'public' else 'private' for g in groups}) or ['private']
-        components.extend(Component(f'qq-{scope}', ('core', 'qq-gateway'), platform='qq') for scope in scopes)
-    if 'slack' in platforms:
-        # Stable source custody must not depend on the updateable host.
-        components += [Component('slack-listener', platform='slack'), Component('slack', ('core',), platform='slack')]
+    components.extend(additions)
     preset = config.get('onboarding_preset', 'personal')
-    return {'preset': preset, 'name': PRESETS[preset][0], 'platforms': list(platforms),
+    return {'preset': preset, 'name': PRESETS[preset][0], 'platforms': list(selected),
             'components': [asdict(component) for component in components]}
 
 
@@ -139,60 +76,26 @@ UP_MODE = ('Foreground integration runner: exited components are not restarted. 
 
 
 def setup_problem(component, path, config, routes):
-    name = component['name']
+    from .platform_registry import activate
     platform = component['platform']
-    provider = config.get('providers', {}).get(platform, {})
-    if platform and (importlib.util.find_spec('cortex_' + platform) is None
-                     or importlib.util.find_spec('slack_sdk' if platform == 'slack' else 'websockets') is None):
-        return f"Install azimuthd[{platform}] in this environment."
-    if platform == 'slack':
-        preflight = load('cortex_slack.settings:preflight')
-        try:
-            preflight(config)
-        except (OSError, ValueError, KeyError) as exc:
-            return f'Complete the Slack app IDs and token file; rerun doctor. {exc}'
-    if platform == 'qq':
-        if not provider.get('base_url') or not provider.get('bot_user_id'):
-            return 'Set the QQ bot ID and bridge endpoint; see the QQ setup guide.'
-        if not provider.get('owner_user_id') and not config.get('qq_owner_user_id'):
-            return 'Set the QQ owner ID with --owner-user-id at init.'
-        if not any(r.get('enabled', True) for r in routes.get('qq', {}).get('groups', {}).values()):
-            return 'Choose a QQ group (azimuthctl qq add-group); the bot must already be a member.'
-        # A configured token file is required even when the gateway runs
-        # externally. A local tokenless loopback test remains supported.
-        local = provider.get('local_gateway', {})
-        from .config_guard import check_file
-        for field, source in (('onebot_token_file', local.get('onebot_token_file') or provider.get('onebot_token_file')),
-                              ('local_gateway.token_file', local.get('token_file'))):
-            if not source:
-                continue
-            try:
-                token_path = path.parent / source
-                if check_file(token_path, os.geteuid()).st_mode & 0o077:
-                    raise ValueError('use mode 0600')
-                if not token_path.read_text(encoding='utf-8').strip():
-                    raise ValueError('token file is empty')
-            except (OSError, ValueError, TypeError):
-                return f'QQ {field} is missing, unreadable, empty, or not private. Set a readable mode-0600 token file and rerun doctor.'
-        if 'local_gateway' in provider:
-            settings = load('cortex_qq.local_gateway:Settings')
-            try:
-                settings.load(path)
-            except (OSError, ValueError, TypeError) as exc:
-                return f'Check the OneBot endpoints and bridge token file; rerun doctor. {exc}'
-    if name == 'renderer' and not component['external']:
+    if platform:
+        adapter = activate(platform)
+        if adapter is None:
+            return f'Install the {platform} Surface in this environment.'
+        if adapter.up:
+            return adapter.up('setup_problem', component, path, config, routes)
+    if component['name'] == 'renderer' and not component['external']:
         from .rendering.runtime import inspect, runtime_dir
         if not inspect(runtime_dir(config))['ready']:
             return 'Plain text is available. For rich images, install azimuthd[rendering] and run azimuthctl render setup.'
     return None
 
 
-def _snapshot(data, name, pid=None):
+def _snapshot(data, name, pid=None, *, freshness=15):
     from .onboarding import _read
     try:
         record = _read(data / f'{name}-health.json')
         heartbeat = time.time() - float(record['heartbeat'])
-        freshness = load('cortex_slack.listener:HEALTH_MAX_AGE_SECONDS') if name == 'slack-listener' else 15
         if pid is not None and record['pid'] != pid:
             return {}
         if type(record['pid']) is not int or record['pid'] <= 0:
@@ -241,6 +144,7 @@ def _receipts(db, platform, channels, since):
 
 def observe(path, config, routes, plan, *, supervised=None, since=None):
     from .onboarding import runtime_paths, _read
+    from .platform_registry import activate
     from .rendering.runtime import healthy, managed_url
 
     data, _, _ = runtime_paths(path, config)
@@ -270,14 +174,8 @@ def observe(path, config, routes, plan, *, supervised=None, since=None):
         elif name == 'core':
             state = _health(config.get('api_url') or config.get('api_base_url') or 'http://127.0.0.1:18184')
             ready = state.get('ok') is True and (supervised is None or pid is not None and state.get('pid') == pid)
-        elif name == 'qq-gateway':
-            state = _health(providers.get('qq', {}).get('base_url', 'http://127.0.0.1:9088'))
-            ready = state.get('status') == 'ok' and (component['external'] or supervised is None or pid is not None and state.get('pid') == pid)
-        elif name.startswith('qq-'):
-            scope = name.split('-')[1]
-            bind = config.get(f'qq_{scope}_bind', f"127.0.0.1:{18185 if scope == 'private' else 18186}")
-            state = _health('http://' + bind)
-            ready = state.get('status') == 'ok' and (supervised is None or pid is not None and state.get('pid') == pid)
+        elif platform and (adapter := activate(platform)) and adapter.up:
+            state, ready = adapter.up('observe', component, config, data, pid, supervised)
         elif name == 'renderer':
             url = config.get('renderer_url') if component['external'] else managed_url(config)
             ready = bool(url and healthy(url, local=not component['external'])) and (
@@ -285,26 +183,22 @@ def observe(path, config, routes, plan, *, supervised=None, since=None):
         else:
             state = _snapshot(data, name, pid) if supervised is None or pid is not None else {}
             ready = bool(state.get('fresh') and (
-                state.get('running') or name == 'slack' and not state.get('failed_loops')))
+                state.get('running')))
         if process and process.poll() is not None:
             issue = f'Process exited ({process.returncode}); up will not restart it. Inspect startup-logs/{name}.log.'
             actionable = True
-        connected = None
-        if name == 'qq-gateway':
-            connected = ready and state.get('onebot_ws_connected') is True
-        if name == 'slack-listener':
-            connected = ready and state.get('socket_connected') is True
+        connected = state.get('platform_connected')
         if connected is False and (pid or ready or state.get('pid')) and not issue:
-            issue = ('Check the OneBot HTTP/forward WebSocket addresses and bridge authentication.' if platform == 'qq'
-                     else 'Check Slack Socket Mode, network and credentials; the listener can reconnect.')
+            issue = state.get('connection_issue')
         if not ready and not issue:
             issue = f'{name} not ready; run azimuthctl up or inspect startup-logs/{name}.log.'
         rows.append({'component': name, 'pid': pid or state.get('pid'), 'process_started': bool(pid or state.get('pid') or ready),
                      'ready': bool(ready), 'platform_connected': connected, 'optional': component['optional'],
                      'next_step': issue, 'actionable': actionable, 'setup_ready': not problems[name] and not awaiting_setup})
-    targets = {'qq': routes.get('qq', {}).get('groups', {}),
-               'slack': routes.get('slack', {}).get('channels', {}),
-               **{p: {'local': {}} for p in ('mock', 'cli') if p in routes.get('platforms', {})}}
+    targets = {}
+    for platform, spec in routes.get('platforms', {}).items():
+        adapter = activate(platform)
+        targets[platform] = spec.get(adapter.route_collection if adapter else 'routes', {})
     db = path.parent / (config.get('db') or config.get('db_path') or data / 'core.sqlite3')
     platform_states = {}
     for platform in plan.get('platforms', []):
@@ -328,14 +222,13 @@ def first_failure(rows):
 
 
 def _command(name, path):
-    if name == 'qq-gateway':
-        command = ('cortex_qq.local_gateway',)
-    elif name == 'slack-listener':
-        command = ('cortex_input.daemon', 'slack')
-    elif name == 'renderer':
-        command = ('cortex.cli', 'render', 'serve')
-    else:
-        command = ('cortex.runtime.daemon', 'message' if name == 'core' else name)
+    from .platform_registry import adapters
+    for adapter in adapters(discover=True):
+        command = adapter.up('command', name) if adapter.up else None
+        if command:
+            return [sys.executable, '-m', *command, '--config', str(path)]
+    command = (('cortex.cli', 'render', 'serve') if name == 'renderer' else
+               ('cortex.runtime.daemon', 'message' if name == 'core' else name))
     return [sys.executable, '-m', *command, '--config', str(path)]
 
 

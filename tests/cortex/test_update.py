@@ -194,7 +194,7 @@ def test_busy_and_blacklist_without_installer(monkeypatch, tmp_path):
 @pytest.mark.parametrize('platform', ['slack', 'qq'])
 @pytest.mark.parametrize('visibility', ['private', 'semi_public', 'public'])
 async def test_im_delivers_and_edits(platform, visibility, tmp_path, monkeypatch):
-    from cortex.preferences import profiles
+    from cortex_plugins.preferences import profiles
     from cortex_qq.bindings import build_session, build_subthread_session
     from cortex_qq.configuration import parse_route
     from cortex_qq.ingress import QQIngress

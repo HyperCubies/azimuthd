@@ -106,8 +106,10 @@ def _route_config(ctx):
     _, routes, _ = runtime_paths(ctx.path, raw)
     try:
         mapping = json.loads(routes.read_text())
-        raw['platforms'] = {k for k in ('slack', 'qq') if
-                            (mapping.get('platforms') or {}).get(k) or mapping.get(k)}
+        from ..platform_registry import adapters
+        raw['platforms'] = set(mapping.get('platforms') or {})
+        raw['platforms'].update(adapter.name for adapter in adapters(discover=True)
+                                if adapter.legacy_config_key and mapping.get(adapter.legacy_config_key))
     except (OSError, ValueError, AttributeError):
         pass
     return raw

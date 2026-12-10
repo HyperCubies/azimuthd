@@ -91,7 +91,6 @@ def for_turn(store, session, turn_id, policy_path, *, policy_platforms=()):
     from ..live_policy import LivePolicy
     from ..managed_actions import issued_origin, managed
     from ..platform_registry import activate
-    from .audience import Audience, project_text, visibility
 
     if not (policy_path and managed(session)) or session.config.get('observation'):
         return None
@@ -121,7 +120,7 @@ def for_turn(store, session, turn_id, policy_path, *, policy_platforms=()):
         except PermissionError:
             return False
 
+    project = adapter.project_commentary
     return CommentaryProjection(session.session_id, turn_id,
                                 adapter.commentary_sink(target, check_commit), enabled=enabled,
-                                present=lambda text: project_text(
-                                    text, Audience(target, session.target, visibility(session)), adapter))
+                                present=(lambda text: project(text, target, session)) if project else (lambda text: text))

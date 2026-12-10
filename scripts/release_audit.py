@@ -21,8 +21,27 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 ADAPTERS = {'cortex_slack', 'cortex_qq'}
 CORE = {'azimuthd_tools', 'cortex', 'cortex_harness', 'cortex_input', 'cortex_router'}
+OFFICIAL_PLUGINS = 'cortex_plugins'
+SOURCE_PACKAGES = {
+    'azimuthd_tools', 'azimuthd_site', 'cortex', 'cortex_harness', 'cortex_im',
+    'cortex_input', 'cortex_plugins', 'cortex_qq', 'cortex_router', 'cortex_slack',
+}
+PLATFORM_MIGRATION_ALLOWLIST = {
+    'src/cortex/migration.py',
+    'src/cortex/route_migration.py',
+    'src/cortex/runtime/selector_migration.py',
+}
+_MIGRATION_RETIREMENT = re.compile(
+    r'(?im)^\s*#.*\bRetire in v(?:0\.8\.0|1\.0\.0) when .+\.$'
+)
 PUBLIC_TREES = ('src', 'packages', 'deploy', 'docs', 'examples', '.github')
 PUBLIC_TESTS = (
+    'test_bwrap_sandbox.py',
+    'test_harness_conformance.py',
+    'test_im_inbound.py',
+    'test_route_view.py',
+    'test_surface_send_options.py',
+    'test_surface_custom_e2e.py',
     'test_claude_harness.py',
     'test_onboarding_and_mock.py',
     "test_startup_plan.py",
@@ -40,6 +59,7 @@ PUBLIC_TESTS = (
     'test_preference_cli.py',
     'test_events_sdk.py',
     'test_plugins_sdk.py',
+    'test_plugin_registry.py',
     'test_example_plugins.py',
     'test_wakeup_new_thread.py',
     'test_deferred_revisit_plugin.py',
@@ -50,7 +70,9 @@ PUBLIC_TESTS = (
     'test_release_security_boundaries.py',
     'test_platform_registry.py',
     'test_slack_listener_boundary.py',
+    'test_runtime_generation.py',
     'test_stage1_recovery.py',
+    'test_stage1_router.py',
     'test_stage2a_gate.py',
     'test_qq_public_filesystem_policy.py',
     'test_stage2b_probe.py',
@@ -58,6 +80,8 @@ PUBLIC_TESTS = (
     'test_stage3a_boundaries.py',
 )
 PUBLIC_FILES = (
+    'bin/azimuth-harness-ci-check',
+    'bin/azimuthd-surface-verify',
     'bin/azimuth-claude-smoke',
     '.gitignore',
     '.dockerignore',
@@ -156,6 +180,111 @@ def workflow_yaml_findings(rel, data):
     return []
 
 
+def _source_imports(node):
+    """Return absolute source package names imported by one AST node."""
+    if isinstance(node, ast.Import):
+        candidates = [item.name for item in node.names]
+    elif isinstance(node, ast.ImportFrom) and not node.level:
+        candidates = [node.module or '']
+    elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
+        function = node.func
+        name = function.id if isinstance(function, ast.Name) else function.attr if isinstance(function, ast.Attribute) else ''
+        if name not in {'__import__', 'import_module'} or not isinstance(node.args[0].value, str):
+            return ()
+        candidates = [node.args[0].value]
+    else:
+        return ()
+    return tuple(name.partition('.')[0] for name in candidates)
+
+
+def _platform_branch_nodes(tree):
+    """Reject platform selection in control flow, comparisons and comprehensions."""
+    nodes = []
+
+    def platform_selector(expression):
+        for part in ast.walk(expression):
+            if isinstance(part, ast.Constant) and isinstance(part.value, (str, bytes)):
+                value = part.value.decode('utf-8', errors='replace') if isinstance(part.value, bytes) else part.value
+                if re.match(r'^(?:cortex[_.-])?(?:qq|slack)(?:$|[-_:.\s])', value, re.IGNORECASE):
+                    return True
+            name = part.id if isinstance(part, ast.Name) else part.attr if isinstance(part, ast.Attribute) else ''
+            if re.match(r'^(?:qq|slack)(?:$|_)', name):
+                return True
+        return False
+
+    for node in ast.walk(tree):
+        expressions = []
+        if isinstance(node, (ast.If, ast.IfExp, ast.While, ast.Assert)):
+            expressions = [node.test]
+        elif isinstance(node, (ast.Compare, ast.BoolOp)):
+            expressions = [node]
+        elif isinstance(node, ast.Dict):
+            expressions = [key for key in node.keys if key is not None]
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            expressions = [node.iter]
+        elif isinstance(node, ast.comprehension):
+            expressions = [node.iter, *node.ifs]
+        elif isinstance(node, ast.Match):
+            expressions = [case.pattern for case in node.cases]
+        if any(platform_selector(expression) for expression in expressions):
+            # comprehension nodes lack their own source coordinate.
+            coordinate = getattr(node, 'lineno', None)
+            if coordinate is not None:
+                nodes.append(node)
+            else:
+                nodes.extend(expression for expression in expressions if hasattr(expression, 'lineno')
+                             and platform_selector(expression))
+    return sorted({node.lineno: node for node in nodes}.values(), key=lambda node: node.lineno)
+
+
+def architecture_findings(root, members):
+    """Enforce the release package DAG and Core's platform-neutral branches."""
+    findings = []
+    core_denied = {'cortex_im', 'cortex_qq', 'cortex_slack', 'cortex_plugins', 'azimuthd_site'}
+    # Architecture also covers source omitted from the release manifest.
+    sources = set(members) | {path.relative_to(root).as_posix()
+                              for path in (root / 'src').rglob('*.py')}
+    for name in sorted(sources):
+        rel = Path(name)
+        if len(rel.parts) < 3 or rel.parts[0] != 'src' or rel.suffix != '.py':
+            continue
+        package = rel.parts[1]
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            source = path.read_text(encoding='utf-8')
+            tree = ast.parse(source, filename=name)
+        except (OSError, SyntaxError):
+            continue
+
+        for node in ast.walk(tree):
+            for target in _source_imports(node):
+                denied = (
+                    package == 'cortex' and target in core_denied
+                    or package in {'cortex_im', 'cortex_plugins'}
+                    and target in SOURCE_PACKAGES - {'cortex', package}
+                    or package == 'cortex_router' and target in SOURCE_PACKAGES - {'cortex_router', 'cortex'}
+                )
+                if denied:
+                    findings.append(dict(kind='dependency_dag', file=name,
+                                         line=getattr(node, 'lineno', 0), target=target))
+
+        if package != 'cortex' or name in PLATFORM_MIGRATION_ALLOWLIST:
+            continue
+        for node in _platform_branch_nodes(tree):
+            findings.append(dict(kind='core_surface_branch', file=name, line=node.lineno))
+
+    for name in sorted(PLATFORM_MIGRATION_ALLOWLIST & sources):
+        try:
+            source = (root / name).read_text(encoding='utf-8')
+        except OSError:
+            continue
+        if not _MIGRATION_RETIREMENT.search(source):
+            findings.append(dict(kind='migration_retirement_missing', file=name, line=1))
+    return findings
+
+
 def audit(root, scope='all', exclude_qq=False):
     findings = []
     members = members_for(root)
@@ -181,7 +310,7 @@ def audit(root, scope='all', exclude_qq=False):
                 findings.extend(privacy_findings(rel, data))
             if rel.parent == Path('.github/workflows') and rel.suffix in {'.yml', '.yaml'}:
                 findings.extend(workflow_yaml_findings(rel, data))
-            if file.suffix != '.py' or pkg not in CORE | ADAPTERS:
+            if file.suffix != '.py' or pkg not in CORE | ADAPTERS | {OFFICIAL_PLUGINS}:
                 continue
             try:
                 syntax = ast.parse(data, filename=str(rel))
@@ -197,8 +326,12 @@ def audit(root, scope='all', exclude_qq=False):
                     continue
                 for name in names:
                     target = name.partition('.')[0]
-                    if target in ADAPTERS and target != pkg:
+                    if ((target in ADAPTERS and target != pkg) or target == 'azimuthd_site'
+                        or (target == OFFICIAL_PLUGINS and pkg != OFFICIAL_PLUGINS)
+                        or (pkg == OFFICIAL_PLUGINS and target in CORE - {'cortex'})):
                         findings.append(dict(kind='import', file=str(rel), line=node.lineno, target=name))
+    if scope in {'all', 'core'}:
+        findings.extend(architecture_findings(root, members))
     if scope == 'all' and root == ROOT:
         for name in sorted(set(PUBLIC_FILES) - members):
             findings.append(dict(kind='unregistered_public_file', file=name, line=0))

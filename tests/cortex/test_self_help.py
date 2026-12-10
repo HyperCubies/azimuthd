@@ -11,12 +11,12 @@ from types import SimpleNamespace
 import pytest
 
 from cortex.api import create_app
-from cortex.calibration import im_flow
-from cortex.calibration.persistence import change
+from cortex_plugins.calibration import im_flow
+from cortex_plugins.calibration.persistence import change
 from cortex.contracts import Part, Session, Target
 from cortex.egress import Delivery
 from cortex.ingress import Ingress
-from cortex.preferences import profiles
+from cortex_plugins.preferences import profiles
 from cortex.prompts import build_plan_sync
 from cortex.self_help import render, snapshot
 from cortex.store import Store

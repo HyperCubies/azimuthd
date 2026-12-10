@@ -478,7 +478,7 @@ def build_context(result, *, request_ts, anchor=None, n=None, max_chars=40000,
                   seen=None, own_user=None, questionnaires=None, questionnaire_gaps=(),
                   external_ts=(), only_external=False, owner_user_id=None):
     if owner_user_id:
-        from cortex.slack_identity import identity
+        from cortex.actor_trust import identity
         def marked(message):
             if message['author_type'] != 'user' or message['author_id'].startswith('unknown:'):
                 return message

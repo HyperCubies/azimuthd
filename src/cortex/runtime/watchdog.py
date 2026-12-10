@@ -5,6 +5,7 @@ the already available good Git source temporarily, then uses its cortexctl deplo
 implementation; a broken new CLI is not its own recovery dependency.
 """
 import argparse
+from functools import lru_cache
 import fcntl
 import http.client
 import io
@@ -22,14 +23,48 @@ import time
 import urllib.error
 import urllib.request
 
-UNITS = (
+CORE_UNITS = (
     'cortex-router.service',
     'cortex-message.service',
     'cortex-workers.service',
-    'cortex-slack.service',
-    'cortex-qq-private.service',
-    'cortex-qq-public.service',
 )
+
+# prepare_watchdog replaces this value with the selected Surface hook sources.
+# Installed recovery never imports the mutable runtime checkout.
+SURFACE_RECOVERY_SOURCES = None
+
+
+@lru_cache(maxsize=1)
+def surface_recovery_modules():
+    sources = SURFACE_RECOVERY_SOURCES
+    if sources is None:
+        from cortex.platform_registry import lifecycle
+        sources = lifecycle('watchdog_source')
+    modules = []
+    for source in sources:
+        namespace = {'__name__': 'surface_recovery'}
+        exec(compile(source, '<surface-recovery>', 'exec'), namespace)
+        modules.append(namespace)
+    return modules
+
+
+def surface_recovery(action, *args):
+    results = []
+    for namespace in surface_recovery_modules():
+        callback = namespace.get(action)
+        if callback is not None:
+            results.append(callback(*args))
+    return results
+
+
+UNITS = (*CORE_UNITS, *(unit for units in surface_recovery('units') for unit in units))
+
+
+def standalone_source():
+    from cortex.platform_registry import lifecycle
+    source = Path(__file__).read_text()
+    return source.replace('SURFACE_RECOVERY_SOURCES = None',
+                          'SURFACE_RECOVERY_SOURCES = ' + repr(lifecycle('watchdog_source')), 1)
 
 _DURATION_RE = re.compile(r'(\d+(?:\.\d+)?)\s*(usec|us|msec|ms|sec|s|min|m|hr|h|d|w)?', re.IGNORECASE)
 _DURATION_FACTORS = {
@@ -117,77 +152,11 @@ def read_health(opener, url):
     return read(), recovered_error
 
 
-def _read_env_token(path, key='SLACK_BOT_TOKEN'):
-    if not path:
-        return None
-    try:
-        p = Path(path)
-        if not p.is_file():
-            return None
-        raw = p.read_text(encoding='utf-8', errors='replace')
-    except OSError:
-        return None
-    if raw.lstrip().startswith('{'):
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            return None
-        val = str(parsed.get(key) or '').strip() if isinstance(parsed, dict) else ''
-        return val or None
-    for raw_line in raw.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith('#'):
-            continue
-        if line.startswith('export '):
-            line = line[7:].strip()
-        name, sep, value = line.partition('=')
-        if sep and name.strip() == key:
-            val = value.strip()
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-                val = val[1:-1]
-            return val or None
-    return None
 
 
 def send_oob_slack_alert(config, *, text, thread_ts=None):
-    """Send a zero-Cortex-dependency Slack Web API message (direct first, proxy fallback)."""
-    cred_file = (
-        config.get('watchdog_slack_credential_file')
-        or config.get('providers', {}).get('slack', {}).get('credential_file')
-    )
-    token = _read_env_token(cred_file, 'SLACK_BOT_TOKEN')
-    channel = (
-        config.get('watchdog_alert_channel')
-        or (config.get('services', {}).get('infra-incidents')
-            or config.get('companions', {}).get('infra-incidents', {})).get('default_target', {}).get('channel')
-    )
-    if not token or not channel:
-        return {'sent': False, 'reason': 'missing_slack_credentials_or_channel'}
-    body = {'channel': channel, 'text': text}
-    if thread_ts:
-        body['thread_ts'] = str(thread_ts)
-    encoded = json.dumps(body, ensure_ascii=False).encode('utf-8')
-    headers = {
-        'Authorization': f'Bearer {token}',
-        'Content-Type': 'application/json; charset=utf-8',
-    }
-    proxy = config.get('watchdog_slack_proxy')
-    attempts = [('direct', urllib.request.ProxyHandler({}), 8)]
-    if proxy:
-        attempts.append(('proxy', urllib.request.ProxyHandler({'https': proxy, 'http': proxy}), 10))
-    last_error = None
-    for via, handler, timeout in attempts:
-        opener = urllib.request.build_opener(handler)
-        req = urllib.request.Request('https://slack.com/api/chat.postMessage', data=encoded, headers=headers, method='POST')
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode('utf-8'))
-            if payload.get('ok'):
-                return {'sent': True, 'ts': payload.get('ts'), 'channel': payload.get('channel') or channel, 'via': via}
-            last_error = f"slack_api:{payload.get('error', 'unknown')}"
-        except Exception as exc:
-            last_error = f'{via}:{type(exc).__name__}:{exc}'
-    return {'sent': False, 'reason': last_error or 'unknown_error'}
+    results = surface_recovery('out_of_band_alert', config, text, thread_ts)
+    return results[0] if results else {'sent': False, 'reason': 'alert_surface_unavailable'}
 
 
 def command(args, **kwargs):
@@ -256,15 +225,12 @@ class Watchdog:
             except Exception as exc:
                 snapshots[unit]={'healthy':False,'pending':False,'stuck':False,'error':type(exc).__name__}
         base=self.config.get('api_base_url','http://127.0.0.1:18184')
-        qq_private_url='http://'+str(self.config.get('qq_private_bind') or '127.0.0.1:18185')+'/health'
-        qq_public_url='http://'+str(self.config.get('qq_public_bind') or '127.0.0.1:18186')+'/health'
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         http_targets=(
             ('cortex-router.service', base+'/_router/health'),
             ('cortex-message.service', base+'/health?liveness=true'),
-            ('cortex-qq-private.service', qq_private_url),
-            ('cortex-qq-public.service', qq_public_url),
         )
+        http_targets += tuple(entry for entries in surface_recovery('health_targets', self.config) for entry in entries)
         for unit,url in http_targets:
             try:
                 health,recovered_error=read_health(opener,url)
@@ -300,10 +266,10 @@ class Watchdog:
 
         heartbeat(snapshots['cortex-workers.service'],'workers-health.json',
                   lambda h:h.get('running') is True)
-        slack_disconnect_budget=self.config.get('watchdog_slack_disconnect_seconds',180)
-        heartbeat(snapshots['cortex-slack.service'],'slack-health.json',
-                  lambda h:not h.get('failed_loops') and (h.get('socket_connected') is not False
-                            or (h.get('socket_disconnected_seconds') or 0) < slack_disconnect_budget))
+        for probes in surface_recovery('watchdog_health', self.config):
+            for unit, filename, functional in probes:
+                if unit in snapshots:
+                    heartbeat(snapshots[unit], filename, functional)
         expired=[row for row in snapshots.values() if row.get('observation_expired')
                  and row.get('ActiveState')=='active' and row.get('SubState')=='running'
                  and int(row.get('MainPID') or 0)>0 and not row.get('Job')]

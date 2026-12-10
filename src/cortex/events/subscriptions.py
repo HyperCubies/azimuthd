@@ -17,28 +17,14 @@ def current_session(store, sid):
     table = getattr(store, 'event_route_table', None)
     if table is None:
         return session
-    platform, channel = domain(session.target)
-    topology = table.data
-    if platform == 'qq':
-        groups = topology.get('qq', {}).get('groups') or {}
-        entry = groups.get(channel)
-        if groups and (not entry or not entry.get('enabled', True)):
-            raise KeyError(sid)
-        if entry:
-            binding = ((entry.get('configuration') or {}).get('bindings') or {}).get(channel, {})
-            access = entry.get('access') or binding.get('access')
-            # Never loosen an admitted session based on a stale binding snapshot.
-            if entry.get('scope') == 'public' or access == 'public':
-                session = replace(session, config={**session.config, 'public': True})
-            elif access == 'semi_public':
-                session = replace(session, config={**session.config, 'semi_public': True})
-    elif platform == 'slack':
-        channels = topology.get('slack', {}).get('channels') or {}
-        route = channels.get(channel, {})
-        if not route.get('enabled', True):
-            raise KeyError(sid)
-        if route.get('semi_public'):
-            session = replace(session, config={**session.config, 'semi_public': True})
+    from ..platform_registry import behavior
+    policy = behavior(session.target.platform, 'subscription_route', table, session, default={}) or {}
+    if policy.get('disabled'):
+        raise KeyError(sid)
+    if policy.get('public'):
+        session = replace(session, config={**session.config, 'public': True})
+    elif policy.get('semi_public'):
+        session = replace(session, config={**session.config, 'semi_public': True})
     return session
 
 

@@ -8,10 +8,10 @@ import pytest
 
 from cortex.cli import main
 from cortex.contracts import Session, Target
-from cortex.dreaming.dispatcher import CallableRunner
-from cortex.dreaming.engine import DreamEngine
-from cortex.dreaming.probes import PROBES
-from cortex.dreaming.schema import DreamConfig, DreamJobSpec
+from cortex_plugins.dreaming.dispatcher import CallableRunner
+from cortex_plugins.dreaming.engine import DreamEngine
+from cortex_plugins.dreaming.probes import PROBES
+from cortex_plugins.dreaming.schema import DreamConfig, DreamJobSpec
 from cortex.events.sdk import EventClient, DREAM_RUN_COMPLETED
 from cortex.store import Store
 
@@ -267,144 +267,10 @@ def test_bad_source_emits_failure_without_advancing(tmp_path):
         )
 
 
-def test_scheduled_session_probe_preserves_private_owner_and_pending_cursor(tmp_path):
-    # Isolate the deployed settings from the generic engine and from other tests.
-    db = tmp_path / "core.db"
-    cfg = tmp_path / "settings.json"
-    cfg.write_text(json.dumps({
-        "version": 1, "core_db": str(db), "material_db": str(tmp_path / "material.db"),
-        "slack_metadata_cli": "fixture-metadata", "excluded_channels": [],
-        "owner_slack": "owner", "owner_qq": "123",
-        "channel_projects": {"guest": "docs", "member": "docs", "team": "docs"},
-        "path_projects": {}, "unclassified_project": "other",
-    }))
-    with closing(sqlite3.connect(db)) as conn:
-        conn.executescript("""
-            CREATE TABLE sessions(session_id TEXT PRIMARY KEY, data TEXT);
-            CREATE TABLE turns(turn_id TEXT PRIMARY KEY, session_id TEXT, state TEXT, finished REAL);
-            CREATE TABLE inbox(item_id TEXT PRIMARY KEY, session_id TEXT, turn_id TEXT,
-                               state TEXT, kind TEXT, actor TEXT, parts TEXT, created REAL);
-        """)
-        for name, flags in [("guest", {"public": True}), ("member", {"semi_public": True}), ("team", {})]:
-            data = {"target": {"platform": "slack", "channel": name}, "config": flags}
-            conn.execute("INSERT INTO sessions VALUES (?,?)", (name, json.dumps(data)))
-            conn.execute("INSERT INTO turns VALUES (?,?,?,?)", (name, name, "completed", 8))
-            parts = json.dumps([{"kind": "text", "text": f"actually {name}"}])
-            conn.execute("INSERT INTO inbox VALUES (?,?,?,?,?,?,?,?)",
-                         (name, name, name, "completed", "user", "owner", parts, 3))
-        conn.execute("INSERT INTO inbox VALUES (?,?,?,?,?,?,?,?)",
-                     ("collaborator", "team", "team", "completed", "user", "non-owner", '[{"kind":"text","text":"not owner evidence"}]', 4))
-        conn.execute("INSERT INTO inbox VALUES (?,?,?,?,?,?,?,?)",
-                     ("pending", "other", "b", "queued", "user", "owner", "[]", 5))
-        conn.execute("INSERT INTO sessions VALUES (?,?)", ("other", json.dumps({
-            "target": {"platform": "slack", "channel": "team"}, "config": {},
-        })))
-        conn.execute("INSERT INTO turns VALUES (?,?,?,?)", ("b", "other", "running", None))
-        conn.commit()
-
-    import sys
-
-    call = """
-import json, sqlite3, sys
-from contextlib import closing
-from cortex.dreaming.deployment import configure
-configure(sys.argv[1])
-from cortex.dreaming.session_deltas import collect_session_deltas
-snapshot = collect_session_deltas(
-    mode='preference', since_ts=2, now=10,
-    slack_visibility={'guest': False, 'member': True, 'team': True},
-)
-
-with closing(sqlite3.connect(sys.argv[2])) as conn:
-    conn.execute("UPDATE inbox SET state='completed' WHERE item_id='pending'")
-    conn.execute("UPDATE turns SET state='completed',finished=12 WHERE turn_id='b'")
-    conn.commit()
-followup = collect_session_deltas(mode='preference', since_ts=snapshot['max_ts'], now=13,
-                                 slack_visibility={'team': True})
-print(json.dumps([snapshot, followup]))
-"""
-    data, followup = json.loads(subprocess.check_output([sys.executable, "-c", call, str(cfg), str(db)]))
-    assert 4 < data["max_ts"] < 5
-    assert data["total_count"] == 1
-    assert data["sessions"][0]["sample_inputs"] == ["actually team"]
-    assert data["sessions"][0]["correction_hint"]
-    assert [row["owner_input_ids"] for row in data["sessions"]] == [["team"]]
-    assert [row["owner_input_ids"] for row in followup["sessions"]] == [["pending"]]
 
 
-def test_scheduled_prompt_templates_are_host_owned(tmp_path):
-    import sys
-
-    cfg = tmp_path / "settings.json"
-    cfg.write_text(json.dumps({
-        "version": 1,
-        "prompts": {
-            "sample": "Hello {name} on {day}",
-        },
-    }))
-    call = """
-import json, sys
-from cortex.dreaming.deployment import configure, render_prompt
-configure(sys.argv[1])
-ok = render_prompt("sample", name="demo", day="2026-12-02")
-missing = False
-try:
-    render_prompt("missing_template")
-except KeyError:
-    missing = True
-print(json.dumps({"ok": ok, "missing": missing}))
-"""
-    res = json.loads(subprocess.check_output([sys.executable, "-c", call, str(cfg)]))
-    assert res == {"ok": "Hello demo on 2026-12-02", "missing": True}
 
 
-def test_preference_replays_actual_admission_and_report_day_after_midnight(tmp_path):
-    import sys
-    call = """
-from datetime import datetime
-from pathlib import Path
-from zoneinfo import ZoneInfo
-import json, sys
-from cortex.dreaming import deployment
-root = Path(sys.argv[1])
-values = dict(timezone='Asia/Shanghai', excluded_channels=[], channel_projects={}, path_projects={},
-              project_state_dir=str(root), preference_state=str(root/'pref.json'),
-              preference_entry='pref-dream-tick')
-deployment.setting = lambda key, default=str(root): values.get(key, default)
-from cortex.dreaming import preference_cli as cli
-zone = ZoneInfo('Asia/Shanghai')
-now = datetime(2026, 12, 2, 23, 59, tzinfo=zone)
-cli.now_sh = lambda: now
-cli.read_slack_channel_visibility = lambda: {}
-cli.scan_drift = lambda: []
-cli.count_pending_materials = lambda: 0
-cli.dreaming_quota_gate = lambda model: {'allowed': True}
-cli.resolve_last_run_session = lambda state: None
-cli.collect_session_deltas = lambda **kw: {'total_count': 1, 'max_ts': kw['now'],
-    'sessions': [{'session_id': 'work', 'correction_hint': False, 'owner_input_ids': ['in-1']}]}
-calls = []
-def dispatch(**request):
-    calls.append(request)
-    if len(calls) == 1:
-        raise TimeoutError('Core accepted, caller did not read acknowledgement')
-    return {'delivery_id': 'same', 'delivery_state': 'delivered'}
-cli.dispatch_dreaming_turn = dispatch
-try:
-    cli.tick(dry_run=False, force=False)
-except TimeoutError:
-    pass
-else:
-    raise AssertionError('fixture did not interrupt after admission')
-now = datetime(2026, 12, 3, 0, 1, tzinfo=zone)
-cli.collect_session_deltas = lambda **kw: (_ for _ in ()).throw(AssertionError('reconstructed'))
-result = cli.tick(dry_run=False, force=False)
-state = cli.load_state(now.timestamp())
-assert calls[0] == calls[1] and '2026-12-02' in calls[1]['prompt']
-assert result['delivery_id'] == 'same'
-assert list(state['runs_by_day']) == ['2026-12-02']
-assert not state.get('pending_dispatch')
-"""
-    subprocess.run([sys.executable, "-c", call, str(tmp_path)], check=True)
 
 
 def test_git_probe_limits_subdirectory_to_its_own_tree(tmp_path):

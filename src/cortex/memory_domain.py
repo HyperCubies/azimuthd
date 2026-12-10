@@ -9,8 +9,8 @@ from typing import Any, Iterable
 
 from .contracts import ContextSection
 from .files import atomic_write_json, atomic_write_text
-from .preferences.storage import config_lock
-from .preferences.provenance import audit_fields, read_source
+from .profile_storage import config_lock
+from .write_provenance import audit_fields, read_source
 
 
 @dataclass(frozen=True)

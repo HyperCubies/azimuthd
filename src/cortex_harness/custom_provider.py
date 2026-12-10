@@ -119,7 +119,7 @@ def resolve_credentials(entry, env, load_env_value):
     return key_env, key, url
 
 
-def codex_custom_overrides(cfg, env):
+def codex_custom_overrides(cfg, env, *, guard_url=None):
     name = codex_route_provider(cfg)
     entry = definition(name, cfg)
     if entry is None:
@@ -132,26 +132,58 @@ def codex_custom_overrides(cfg, env):
     overrides = {
         'model_provider': name,
         prefix + 'name': entry.get('display_name') or name,
-        prefix + 'base_url': base_url(url or ''),
+        prefix + 'base_url': base_url(guard_url or url or ''),
         prefix + 'wire_api': 'responses',
         prefix + 'env_key': key_env,
         prefix + 'requires_openai_auth': False,
         prefix + 'supports_websockets': False,
         'features.apps': False,
     }
+    for setting in ('stream_idle_timeout_ms', 'stream_max_retries'):
+        value = entry.get(setting)
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f'{setting} must be a positive integer')
+            overrides[prefix + setting] = value
     if model := cfg.get('model'):
         overrides['model'] = upstream_model_id(model, name)
     return overrides
 
 
-def codex_launch_command(cfg, env):
+def codex_launch_command(cfg, env, *, guard_url=None):
     prefix = list(cfg.get('codex_prefix') or [cfg.get('codex_executable', paths.resolve_codex_executable())])
-    overrides = {**codex_custom_overrides(cfg, env), **dict(cfg.get('codex_overrides') or {})}
+    overrides = {**codex_custom_overrides(cfg, env, guard_url=guard_url), **dict(cfg.get('codex_overrides') or {})}
+    if guard_url:
+        overrides[f'model_providers.{codex_route_provider(cfg)}.base_url'] = guard_url
     if cfg.get('native_project_dir') and not cfg.get('public') and cfg.get('sandbox') == 'workspace-write':
         key = 'sandbox_workspace_write.writable_roots'
         overrides[key] = list(dict.fromkeys([*overrides.get(key, ()), cfg['native_project_dir']]))
     flags = [arg for key, value in overrides.items() for arg in ('-c', key + '=' + json.dumps(value))]
     return [*prefix, *flags, 'app-server', *(cfg.get('codex_raw_args') or ())]
+
+
+async def start_codex_stream_guard(cfg, env, *, on_pre_header_timeout=None):
+    entry = definition(codex_route_provider(cfg), cfg)
+    options = entry.get('stream_guard') if entry else None
+    if not options:
+        return None, None
+    if not isinstance(options, dict) or not isinstance(options.get('enabled', False), bool):
+        raise ValueError('invalid stream_guard configuration')
+    if not options.get('enabled'):
+        return None, None
+    from .common import load_env_value
+    from .stream_guard import StreamGuard
+    _, _, url = resolve_credentials(entry, env, load_env_value)
+    upstream = base_url(url or '')
+    guard = StreamGuard(upstream, options, direct=entry.get('direct_no_proxy') is True,
+                        on_pre_header_timeout=on_pre_header_timeout)
+    try:
+        guard_url = await guard.start()
+    except BaseException:
+        await guard.close()
+        raise
+    ensure_direct_no_proxy(env, guard_url)
+    return guard, guard_url
 
 
 def codex_catalog_routes(cfg, env, *, load_env_value_fn, effort=None):

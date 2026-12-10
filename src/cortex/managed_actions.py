@@ -17,10 +17,11 @@ def managed(session):
     return 'managed_capabilities' in session.config
 
 
-class QQActionAuthorizer:
-    """The QQ route writer supplies its fresh Inbox principal under transaction."""
-    def __init__(self, policy):
+class OriginActionAuthorizer:
+    """Revalidate an admitted Surface principal at the policy commit point."""
+    def __init__(self, policy, platform):
         self.policy = policy
+        self.platform = platform
 
     @contextmanager
     def hold(self, *, lease, group, actor, capability):
@@ -30,9 +31,9 @@ class QQActionAuthorizer:
             raise PermissionError('task_capability_denied') from None
         if (self.policy is None
                 or (origin.turn_origin, origin.platform, origin.channel, origin.subject)
-                != ('owner', 'qq', group, actor)):
+                != ('owner', self.platform, group, actor)):
             raise PermissionError('task_capability_denied')
-        with self.policy.commit(origin, capability, target=Target('qq', group)):
+        with self.policy.commit(origin, capability, target=Target(self.platform, group)):
             yield
 
 
@@ -60,13 +61,8 @@ def turn_identity(store, session, task_id):
         if session.config.get('public') or configured == 'public_frontend':
             return 'public_frontend', subject
         roles = {json.loads(r['source_context'] or '{}').get('actor_role') for r in rows}
-        if session.target.platform == 'qq':
-            from .update.im_commands import owner
-            if roles == {'owner'} and owner(session.config, subject, platform='qq'):
-                return 'owner', subject
-            return 'collaborator', subject
-        owner = session.config.get('owner_user_id')
-        if owner and subject == owner and roles == {'owner'}:
+        from .update.im_commands import owner
+        if roles == {'owner'} and owner(session.config, subject, platform=session.target.platform):
             return 'owner', subject
         return 'collaborator', subject
     return 'collaborator', 'unverified'

@@ -8,8 +8,9 @@ import httpx
 from pathlib import Path
 import re
 from cortex.contracts import CortexError,Part,part_media_paths
-from cortex.egress.presentation import PresentationProfile,prepare_parts as prepare,renderer_for
-from cortex.rendering import is_markdown_image_part, normalize_qq_forward_meta, qq_presentation_options
+from cortex_im.presentation import PresentationProfile,prepare_parts as prepare,renderer_for
+from cortex_im.parts import is_markdown_image_part
+from .presentation_options import normalize_forward_meta, presentation_options
 from cortex_qq.configs.qq import DEFAULT_QQ_SCHEDULED_IMAGE_FORWARD_THRESHOLD
 from cortex_qq.protocol.math_auto_render import detect_formulas,normalize_markdown_math
 from cortex.rendering.markdown import fenced_parts,part as span_part
@@ -122,6 +123,10 @@ def split_qq_text(text, *, max_chars=MAX_QQ_SEGMENT_CHARS):
 
 @dataclass(frozen=True)
 class Presentation(PresentationProfile):
+    def __post_init__(self):
+        if self.diff_renderer is None:
+            object.__setattr__(self, 'diff_renderer', _turn_diff)
+
     async def parts(self,part,**kwargs):
         try:
             result = await super().parts(part, **kwargs)
@@ -134,7 +139,8 @@ class Presentation(PresentationProfile):
                 log.warning('QQ automatic rendering degraded to text: %s', type(exc).__name__)
             # A fresh profile skips the optional parser and renderer, while
             # retaining the normal turn-diff and text segmentation policy.
-            profile = PresentationProfile(turn_diff=self.turn_diff, markdown_images=False, formula_images=False)
+            profile = PresentationProfile(turn_diff=self.turn_diff, markdown_images=False,
+                                          formula_images=False, diff_renderer=self.diff_renderer)
             result = await profile.parts(part, **kwargs)
         if result and part.source.startswith('qq:presentation:'):
             result=(replace(result[0],source=part.source),*result[1:])
@@ -145,7 +151,11 @@ class Presentation(PresentationProfile):
     def qq_payloads(self,part,*,max_chars=MAX_QQ_SEGMENT_CHARS):return split_qq_text(part.text,max_chars=max_chars)
 
 
-presentation_options = qq_presentation_options
+def _turn_diff(raw, source):
+    from cortex_harness.turn_diff import diff_message
+    return diff_message(raw, source)
+
+
 
 
 def _with_presentation_options(part: Part, updates: dict) -> Part:
@@ -180,7 +190,7 @@ def pack_forward_bundle(parts, *, reason: str = 'explicit', meta: dict | None = 
             raise ValueError(f'unsupported part kind for QQ merged-forward bundle: {item.kind}')
     if not nodes:
         raise ValueError('forward bundle produced no sendable nodes')
-    normalized_meta = normalize_qq_forward_meta(meta)
+    normalized_meta = normalize_forward_meta(meta)
     opts: dict = {
         'forward_bundle': True,
         'forward_reason': reason,
@@ -298,7 +308,7 @@ async def prepare_parts(session,parts,*,force_markdown_images=False,allow_image_
     if session.config.get('_delivery_qq_forward'):
         if not allow_image_forward:
             raise CortexError('qq_forward_transport_unavailable', category='configuration')
-        meta = normalize_qq_forward_meta(session.config.get('_delivery_qq_forward_meta'))
+        meta = normalize_forward_meta(session.config.get('_delivery_qq_forward_meta'))
         return (pack_forward_bundle(parts, reason='explicit', meta=meta, source_part_count=len(parts)),)
     renderer = renderer_for(session)
     profile = Presentation(turn_diff=bool(session.config.get('turn_diff',False)), renderer=renderer,

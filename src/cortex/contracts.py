@@ -29,6 +29,13 @@ class DeliveryState(StrEnum):
 
 
 @dataclass(frozen=True)
+class Reference:
+    kind: str
+    value: str
+    label: str = ''
+
+
+@dataclass(frozen=True)
 class Target:
     platform: str
     channel: str
@@ -108,6 +115,9 @@ class ContextSection:
     static_key: str = ''
     continuation_text: str = ''
     static_version: str = ''
+    metadata: dict[str, Any] = field(default_factory=dict)
+    variant: str = 'default'
+    reason: str = ''
 
 
 @dataclass(frozen=True)

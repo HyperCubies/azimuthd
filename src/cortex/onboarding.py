@@ -13,15 +13,16 @@ from urllib.parse import urlsplit
 import httpx
 import yaml
 
-from . import __version__
+from . import __version__, plugin_registry
 from .atomic_config import write_json
 from .config_guard import check_file, config_lock, require_service_user
 from .instructions.policy_packs import resolve_policy_packs
 from .paths import resolve_cortex_config_path, resolve_dsh_executable
 from .routes import validate_routes_payload
+from .platform_registry import activate, adapters, supports, names as surface_names
 
 API_URL = 'http://127.0.0.1:18184'
-PLATFORMS = ('mock', 'cli', 'slack', 'qq')
+PLATFORMS = surface_names()
 HARNESSES = ('mock', 'dsh', 'codex', 'agy', 'claude')
 
 
@@ -86,25 +87,12 @@ def _bundled_catalog():
 
 def initialize(args):
     from .plugins import projection
-    if args.dream_preset and not args.enable_dreaming:
-        raise ValueError('--dream-preset requires --enable-dreaming')
-
     data = _absolute(args.data_dir or os.environ.get('CORTEX_DATA_DIR') or './cortex-data')
     workspace = _absolute(args.workspace or data / 'workspace')
     path, routes = data / 'config.json', data / 'routes.json'
-    pref = data / 'profile-preferences.json'
-    from .preferences import profiles
-    saved = profiles.load(pref) if pref.exists() and not pref.is_symlink() else None
-    team = args.team_id or (saved or {}).get('team_id') or 'local'
-    owner = args.owner_user_id or (saved or {}).get('owner_user_id') or 'owner'
-    prefs_cfg = {'profile_preferences_file': str(pref), 'team_id': team, 'owner_user_id': owner}
-    snapshot = {'schema_version': 1, 'revision': 1, 'team_id': team, 'owner_user_id': owner,
-                'profiles': {}, 'global': [], 'tags': {}, 'channels': {}}
-    profiles.validate(snapshot)
-    dream = data / 'dreaming.json' if args.enable_dreaming else None
     platforms = list(dict.fromkeys(args.platform or ['mock']))
     harness = args.harness or ('dsh' if args.dsh_executable else
-                               'codex' if set(platforms) <= {'qq', 'slack'} else 'mock')
+                               'codex' if all(supports(p, 'interactive_commands') for p in platforms) else 'mock')
     dsh = args.dsh_executable or shutil.which(resolve_dsh_executable())
     if dsh and os.sep in dsh:
         dsh = str(_absolute(dsh))
@@ -120,7 +108,6 @@ def initialize(args):
         'state_dir': str(data), 'db_path': db, 'routes_file': str(routes),
         'api_base_url': api,
         'admin_token_file': str(data / 'admin.token'),
-        **prefs_cfg,
         'host': '127.0.0.1',
         'port': (parsed.port or 80) if parsed.scheme == 'http' and parsed.hostname == '127.0.0.1' else 18184,
     }
@@ -129,8 +116,6 @@ def initialize(args):
     if dsh:
         config['dsh_executable'] = dsh
         config['harnesses']['dsh'] = {'executable': dsh}
-    if dream:
-        config['dreaming_config'] = str(dream)
     from .model_roles import DEFAULT_ROLES
     model = {'harness': harness, 'model': getattr(args, 'model', None) or 'default'}
     if getattr(args, 'effort', None):
@@ -141,25 +126,23 @@ def initialize(args):
         'defaults': {'workspace_root': str(data / 'workspaces'), 'workspace': str(workspace), 'policy_packs': policy, 'preferred_harness': harness},
         'platforms': {
             p: ({'routes': {'local': {'workspace': str(workspace)}}}
-                if p in ('mock', 'cli') else {'channels' if p == 'slack' else 'groups': {}})
+                if p in ('mock', 'cli') else {(activate(p).route_collection if activate(p) else 'routes'): {}})
             for p in platforms
         },
     }
     files = {routes: routing, path: config}
-    slack_path = data / 'slack-adapter' / 'config.json'
-    if 'slack' in platforms:
-        credential_file = _absolute(args.slack_credential_file or data / 'slack.env')
-        channel = args.slack_channel_id or 'REPLACE_WITH_SLACK_CHANNEL_ID'
-        slack = {'team_id': team, 'bot_user_id': args.slack_bot_user_id or 'REPLACE_WITH_SLACK_BOT_USER_ID',
-                 'owner_user_id': owner, 'channel_id': channel, 'credential_file': str(credential_file),
-                 'workspace': str(workspace), 'codex_home': str(data / 'codex-home'),
-                 'cortex_db': db, 'profile_preferences_file': str(pref), 'preferred_harness': harness,
-                 'allow_joined_channels': False, 'channel_members_enabled': args.preset == 'collaboration'}
-        config.setdefault('providers', {})['slack'] = {
-            'factory': 'cortex_slack.provider:create_provider',
-            'binding_factory': 'cortex_slack.bindings:create_bindings',
-            'config_file': str(slack_path), 'credential_file': str(credential_file), 'team_id': team}
-        files[slack_path] = slack
+    identity = {'team_id': args.team_id or 'local', 'owner_user_id': args.owner_user_id or 'owner'}
+    if os.environ.get('AZIMUTHD_PLUGINS') == 'none':
+        config['plugins_enabled'] = False
+    setup = plugin_registry.Setup(args, config, data, workspace, files, identity)
+    for provision in plugin_registry.callbacks(config, 'initialize'):
+        provision(setup)
+    team, owner = identity['team_id'], identity['owner_user_id']
+    opt = '--config ' + shlex.quote(str(path))
+    for platform in platforms:
+        adapter = activate(platform)
+        if adapter and adapter.onboarding:
+            adapter.onboarding('initialize', setup, harness, db)
     from .startup import compile_plan, routes_for
     config['onboarding_preset'] = args.preset
     if args.without_renderer:
@@ -167,13 +150,6 @@ def initialize(args):
     routes_for(args, routing, config, workspace, data)
     normalized = validate_routes_payload(routing, root=config)
     plan = compile_plan(config, normalized)
-    if dream:
-        from .dreaming.schema import preset_config
-        # References never include a runner or install a schedule.
-        jobs = preset_config(args.dream_preset, core_db=data / 'core.sqlite3',
-                             workspace=workspace, group_history=data / 'group-history.jsonl'
-                             ) if args.dream_preset else {'jobs': []}
-        files = {dream: jobs, **files}
     catalog = None if args.no_bundled else _bundled_catalog()
     def preflight():
         if data.is_symlink() or (data.exists() and not data.is_dir()):
@@ -187,10 +163,8 @@ def initialize(args):
                     if not args.force:
                         raise FileExistsError(f'{file} exists; use --force to replace generated files')
                     check_file(file, uid)
-        if pref.exists() or pref.is_symlink():
-            uid = require_service_user(data)
-            check_file(pref, uid)
-            profiles.load(pref, prefs_cfg)
+        for validate_plugin in setup.preflight:
+            validate_plugin()
         if workspace.exists() and not workspace.is_dir():
             raise ValueError('workspace must be a directory')
 
@@ -201,11 +175,10 @@ def initialize(args):
         with config_lock(path):
             preflight()
             workspace.mkdir(parents=True, exist_ok=True)
-            if 'slack' in platforms:
-                if slack_path.parent.is_symlink():
-                    raise ValueError('Slack config directory must not be a symlink')
-                slack_path.parent.mkdir(mode=0o700, exist_ok=True)
-                require_service_user(slack_path.parent)
+            for platform in platforms:
+                adapter = activate(platform)
+                if adapter and adapter.onboarding:
+                    adapter.onboarding('prepare_files', setup)
             if catalog is not None:
                 dest = projection.directory(workspace)
                 if dest.exists():
@@ -216,8 +189,8 @@ def initialize(args):
                     projection.sync(workspace, catalog)
             from .events.registration import ensure_credential
             ensure_credential(data / 'admin.token', require_service_user(data))
-            profiles.initialize(pref, snapshot, prefs_cfg)
-            pref.chmod(0o600)
+            for activate_plugin in setup.activate:
+                activate_plugin()
             for file, content in files.items():
                 if file.exists():
                     file.chmod(0o600)
@@ -227,31 +200,21 @@ def initialize(args):
                 else:
                     write_json(file, content)
                 file.chmod(0o600)
-    opt = '--config ' + shlex.quote(str(path))
     next_steps = []
-    if 'qq' in platforms:
-        next_steps.append('Complete the QQ bridge, bot and group settings if not supplied at init; see docs/qq-adapter.md.')
-    if 'slack' in platforms:
-        next_steps.extend([
-            'Install a Slack app with Socket Mode and invite it to the selected channel.',
-            f'Put SLACK_BOT_TOKEN and SLACK_APP_TOKEN in {shlex.quote(str(credential_file))} (mode 0600).',
-        ])
-    next_steps += [f'azimuthctl doctor {opt}', f'azimuthctl up {opt}',
-                   f'Optional: azimuthctl calibrate {opt}']
-    if dream and not args.dream_preset:
-        example = shlex.quote(str(data / 'dreaming.example.json'))
-        next_steps.append(f'azimuthctl dream init --preset starter --output {example}'
-                          f' --workspace {shlex.quote(str(workspace))}')
-
+    for platform in platforms:
+        adapter = activate(platform)
+        if adapter and adapter.onboarding:
+            next_steps.extend(adapter.onboarding('next_steps', setup) or ())
+    next_steps += [f'azimuthctl doctor {opt}', f'azimuthctl up {opt}', *setup.next_steps]
     if set(platforms) & {'mock', 'cli'}:
         command = f'azimuthctl chat {opt}'
         next_steps.append(command + (' --harness mock' if harness not in ('mock', 'dsh', 'claude') else '') + ' --once ping')
     return {
         'ok': True, 'dry_run': args.dry_run, 'data_dir': str(data), 'config_path': str(path),
-        'routes_path': str(routes), 'dreaming_config_path': str(dream) if dream else None, 'profile_preferences_file': str(pref),
+        'routes_path': str(routes), **setup.results,
         'workspace': str(workspace), 'preferred_harness': harness, 'dsh_executable': dsh,
-        'platforms': platforms, 'policy_packs': policy, 'dreaming_enabled': bool(dream),
-        'created_files': [] if args.dry_run else [str(p) for p in (*files, *((pref,) if not saved else ()))],
+        'platforms': platforms, 'policy_packs': policy,
+        'created_files': [] if args.dry_run else [str(p) for p in (*files, *setup.extra_created)],
         'next_steps': next_steps, 'startup_plan': plan,
     }
 
@@ -279,7 +242,7 @@ def diagnose(args):
     platforms = []
     try:
         cfg = _read(path)
-        data, routes, dream = runtime_paths(path, cfg)
+        data, routes, _ = runtime_paths(path, cfg)
         preferred = getattr(args, 'harness', None) or cfg.get('preferred_harness') or 'mock'
         add('config_file', 'pass', path)
     except (OSError, ValueError, TypeError) as exc:
@@ -309,35 +272,25 @@ def diagnose(args):
         add("render_service", render_status, render_detail)
 
     if cfg is None:
-        for id in ('config_permissions', 'routes_schema', 'model_routes', 'harness_executable', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file'):
+        for id in ('config_permissions', 'routes_schema', 'model_routes', 'harness_executable', 'policy_packs', 'plugin_projection'):
             unavailable(id)
     else:
         def permissions():
             uid = require_service_user(data)
             if data.stat().st_mode & 0o022:
                 raise ValueError('data directory is group- or world-writable')
-            for file in (path, routes, dream):
-                if file:
-                    check_file(file, uid)
+            for file in (path, routes):
+                check_file(file, uid)
             return 'service owner and configuration write permissions verified'
 
         def read_routes():
             raw = _read(routes)
             value = validate_routes_payload(raw, root={**cfg, 'data_dir': str(data)})
-            platforms.extend(dict.fromkeys((*raw.get('platforms', {}), *(p for p in ('slack', 'qq') if p in raw))))
+            platforms.extend(value.get('platforms', {}))
             return value
 
         route_data = None
         check('config_permissions', permissions)
-        def preference_health():
-            from .preferences import profiles
-            if not cfg.get('profile_preferences_file'):
-                return 'not configured (optional for existing deployments)'
-            pref_path = _absolute(path.parent / cfg['profile_preferences_file'])
-            check_file(pref_path, require_service_user(data))
-            profiles.load(pref_path, cfg)
-            return 'profile schema, owner and team verified'
-        check('profile_preferences_file', preference_health)
         try:
             route_data = read_routes()
             add('routes_schema', 'pass', f'schema {route_data["schema_version"]}')
@@ -443,11 +396,14 @@ def diagnose(args):
             check('plugin_projection', plugins)
         else:
             add('plugin_projection', 'pass', 'not managed by init')
-        if dream:
-            from .dreaming.schema import DreamConfig
-            check('dreaming_config', lambda: f'{len(DreamConfig.load(dream).jobs)} configured jobs')
-        else:
-            add('dreaming_config', 'pass', 'not configured (optional)')
+        for platform in platforms:
+            surface = activate(platform)
+            if surface and surface.doctor:
+                for name, inspect in surface.doctor(cfg, path, data).items():
+                    check(name, inspect)
+        for diagnostic in plugin_registry.callbacks(cfg, 'doctor'):
+            for name, inspect in diagnostic(cfg, path, data).items():
+                check(name, inspect)
 
     if cfg is None:
         unavailable('update_status')
@@ -459,8 +415,8 @@ def diagnose(args):
             status, detail = 'fail', str(exc)
         add('update_status', status, detail)
     order = ('update_status', 'python_version', 'config_file', 'config_permissions', 'routes_schema', 'model_routes', 'harness_executable',
-             'dsh_credentials', 'custom_provider_transport', 'claude_auth', 'api_health', 'render_service', 'policy_packs', 'dreaming_config', 'plugin_projection', 'profile_preferences_file')
-    checks.sort(key=lambda c: order.index(c['id']))
+             'dsh_credentials', 'custom_provider_transport', 'claude_auth', 'api_health', 'render_service', 'policy_packs', 'plugin_projection')
+    checks.sort(key=lambda c: order.index(c['id']) if c['id'] in order else len(order))
     ok = all(c['status'] != 'fail' for c in checks)
     first_failure = (startup_state or {}).get('first_failure')
     setup_issues = [
@@ -479,22 +435,13 @@ def diagnose(args):
                 startup_plan=startup_plan, startup_state=startup_state)
 
 
-def register(sub):
+def register(sub, config=None):
     from .startup import PRESETS as STARTUP_PRESETS, up
     init = sub.add_parser('init', help='Generate a portable Cortex configuration')
     init.add_argument('--data-dir', type=Path)
     init.add_argument('--workspace', type=Path)
     init.add_argument('--preset', choices=STARTUP_PRESETS, default='personal',
                       help='Choose a scenario: ' + '; '.join(f'{k}: {v[0]}' for k, v in STARTUP_PRESETS.items()))
-    init.add_argument('--qq-group-id', action='append', help='QQ group to serve (repeat for multiple groups)')
-    init.add_argument('--qq-backoffice-group-id', action='append', help='Private back-office group for frontback')
-    init.add_argument('--qq-bot-id', help='QQ bot account number')
-    init.add_argument('--qq-owner-id', help='QQ owner account number when Slack has a different owner ID')
-    init.add_argument('--qq-collaborator-id', action='append', help='Allow a QQ collaborator without granting owner rights (repeatable)')
-    init.add_argument('--onebot-http-url', help='OneBot HTTP server URL')
-    init.add_argument('--onebot-ws-url', help='OneBot forward WebSocket URL')
-    init.add_argument('--onebot-token-file', help='Owner-only file containing the bridge access token')
-    init.add_argument('--qq-gateway-port', type=int, default=9088)
     init.add_argument('--shared-service', type=Path, help='Existing read-only service directory for fleet or frontback')
     init.add_argument('--without-renderer', action='store_true', help='Use readable text without an image renderer')
 
@@ -504,14 +451,13 @@ def register(sub):
     init.add_argument('--effort', help='Default reasoning effort')
     init.add_argument('--dsh-executable')
     init.add_argument('--policy-pack', action='append')
-    from .dreaming.schema import PRESETS
     init.add_argument('--team-id', help='Identity of the profile registry workspace (default: local)')
     init.add_argument('--owner-user-id', help='Owner identity for the profile registry (default: owner)')
-    init.add_argument('--slack-bot-user-id', help='Bot user ID from Slack auth.test')
-    init.add_argument('--slack-channel-id', help='Slack channel to serve')
-    init.add_argument('--slack-credential-file', type=Path, help='Slack token dotenv (default: DATA/slack.env)')
-    init.add_argument('--enable-dreaming', action='store_true')
-    init.add_argument('--dream-preset', choices=('starter', *PRESETS))
+    for adapter in adapters(discover=True):
+        if adapter.onboarding:
+            adapter.onboarding('init_options', init)
+    for register_options in plugin_registry.callbacks(config, 'init_options'):
+        register_options(init)
     init.add_argument('--auto-update', action='store_true', help='opt into stable package updates')
     init.add_argument('--no-bundled', action='store_true', help='do not project the official local CLI tools')
     init.add_argument('--api-url', default=API_URL)
@@ -533,5 +479,3 @@ def register(sub):
 
     from .voice.cli import register as register_voice
     register_voice(sub)
-    from .calibration.cli import register as register_calibrate
-    register_calibrate(sub)

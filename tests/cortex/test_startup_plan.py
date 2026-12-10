@@ -111,7 +111,8 @@ def test_missing_credentials_and_stale_transport_are_not_delivery(tmp_path, caps
     assert report['platform_states'][platform]['delivery_verified'] is False
 
 
-def test_mock_up_reports_actual_confirmed_chat_and_keeps_core_without_renderer(tmp_path):
+def test_mock_up_reports_actual_confirmed_chat_and_keeps_core_without_renderer(tmp_path, monkeypatch):
+    monkeypatch.delenv('CORTEX_RENDER_RUNTIME_DIR', raising=False)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         api = f'http://127.0.0.1:{sock.getsockname()[1]}'

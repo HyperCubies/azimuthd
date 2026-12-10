@@ -83,6 +83,10 @@ class ActivityHub:
                 history=list(current.get('commentaries') or [])
                 history.append({'text':text,'at':wire['at'],'sequence':wire['sequence'],'final':bool(wire.get('final'))})
                 current['commentaries']=history[-24:]
+        elif wire['kind']=='custom' and wire.get('event_name')=='provider_retry':
+            current['provider_retry']=wire.get('summary') or wire.get('text')
+        if wire['kind'] in {'tool_activity','commentary'}:
+            current.pop('provider_retry',None)
         terminal=wire['kind']=='lifecycle' and wire['phase'] in {'completed','failed','interrupted'}
         if terminal:
             self.turns.pop(key,None);self.source_sequences.pop(key,None)

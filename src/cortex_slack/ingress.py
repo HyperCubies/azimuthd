@@ -4,7 +4,10 @@ from pathlib import Path
 from cortex.contracts import CortexError,Part,Target,MessageRequest,IngressContext
 from cortex.ingress import Ingress
 from cortex.ingress.messages import local_media
-from cortex.slack_identity import identity
+from cortex.actor_trust import identity
+from cortex_im.archive import ArchiveEvent
+from cortex_im.inbound import Inbound
+from cortex_im.triggers import reply_trigger
 
 
 def candidate(payload,cfg):
@@ -53,10 +56,12 @@ class SlackIngress:
             bindings=bindings if hasattr(bindings,'resolve') else None,prepare_media=prepare_media,
             prepare_immediately=prepare_immediately,catalog=catalog,interrupt=interrupt,force_stop=force_stop)
         self.core.messages.platform='slack'
+        self.inbound=Inbound.for_store(self.core, store)
 
     async def receive(self,payload,*,config=None,mode=None,source_context=None):
         cfg=config or self.config
         event=payload.get('event',payload)
+        should_reply = True
         if cfg:
             if not candidate(payload,cfg):return None
             owner=cfg.get('owner_user_id')
@@ -78,8 +83,10 @@ class SlackIngress:
                                                register=register),
                             effective_mode(channel, config.get('reply_modes_file', directory/'reply-modes-v2.json')), True)
             policy, reply_mode, enabled = route_policy(event['channel'], cfg)
-            if not enabled or (event['type']=='message' and event.get('channel_type') != 'im' and reply_mode!='all'):
+            if not enabled:
                 return None
+            should_reply = reply_trigger(all_messages=reply_mode=='all',
+                    mentioned=event['type']=='app_mention', direct=event.get('channel_type')=='im')
             member_access=cfg.get('channel_members_enabled') is True
             public_access=cfg.get('public_channel_members_enabled') is True
             if event['user'] != owner and (owner or cfg.get('allowed_user_ids')):
@@ -87,12 +94,22 @@ class SlackIngress:
                     pass  # Legacy configurations without a designated Slack owner.
                 else:
                     if not (member_access or public_access) or payload.get('update_slash'):return None
-                    prior=self.store.db.execute(
-                        "SELECT item_id FROM inbox WHERE source_key=? AND actor=? AND kind IN ('user','control') LIMIT 1",
-                        ('slack:'+event['channel']+':'+event['ts'],event['user'])).fetchone()
+                    prior=self.inbound.existing('slack:'+event['channel']+':'+event['ts'], actor=event['user'])
                     if prior:self.watch(prior['item_id']);return prior['item_id']
                     if not await asyncio.to_thread(channel_member,self.web,event,bot_user_id=cfg['bot_user_id'],
                                                    include_private=member_access):return None
+        if event.get('type') not in ('message','app_mention') or event.get('subtype') not in (None,'','file_share','thread_broadcast','me_message'):return None
+        if event.get('bot_id') or event.get('app_id') or event.get('hidden') or self.bot_user_id and event.get('user')==self.bot_user_id:return None
+        channel,ts=event.get('channel'),event.get('ts')
+        if not channel or not ts:raise CortexError('slack_input_identity_missing',category='input')
+        archive_root = None if payload.get('update_slash') is True else event.get('thread_ts') or str(ts)
+        target=Target('slack',str(channel),archive_root)
+        archive_event=ArchiveEvent('slack:'+str(channel)+':'+str(ts),str(ts),'message_new',
+                                   str(event.get('text') or ''))
+        self.inbound.archive_only(target, archive_event)
+        if not should_reply:
+            return None
+        if cfg:
             if getattr(self.bindings,'source',Path('/nonexistent-slack-source')).is_file() and self.bindings._has('tasks'):
                 prior=self.bindings._read('SELECT event_id FROM tasks WHERE event_id=? OR (channel=? AND message_ts=?) LIMIT 1',(payload['event_id'],event['channel'],event['ts']))
                 if prior:
@@ -111,10 +128,6 @@ class SlackIngress:
                 'scope':policy['scope'],'scope_thread':event.get('thread_ts','') if policy['scope']=='thread' else '',
                 'audio_files':audio,'audio_settings':settings,'image_files':images,**(source_context or {})}
             event={**event,'files':list(files.values())}
-        if event.get('type') not in ('message','app_mention') or event.get('subtype') not in (None,'','file_share','thread_broadcast','me_message'):return None
-        if event.get('bot_id') or event.get('app_id') or event.get('hidden') or self.bot_user_id and event.get('user')==self.bot_user_id:return None
-        channel,ts=event.get('channel'),event.get('ts')
-        if not channel or not ts:raise CortexError('slack_input_identity_missing',category='input')
         references=tuple({'platform':'slack','file_id':f.get('id'),'name':f.get('name'),'mimetype':f.get('mimetype'),
             'kind':f.get('kind'),'team_id':payload.get('team_id'),'source_event_id':payload.get('event_id'),'source_message_ts':ts}
             for f in event.get('files',[]) if not f.get('local_path'))
@@ -144,8 +157,8 @@ class SlackIngress:
         if command and command.name in ('m','model','interrupt','stop','goal','h','help','login','calibrate','update'):
             item=await receive(self,command,target=target,ts=str(ts),actor=event.get('user'),parts=parts,references=references,mode=mode,source_context=source_context)
         elif event.get('thread_ts') and text and not parts and not references and not command:
-            from cortex.calibration.im_flow import has_draft
-            if has_draft(self.store, target, event.get('user')):
+            from cortex.plugin_registry import call
+            if call(cfg, 'calibration_has_draft', self.store, target, event.get('user'), default=False):
                 context = IngressContext(source_key='slack:'+str(channel)+':'+str(ts), actor=event.get('user'),
                     source_context=source_context, presenter='cortex_slack.commands:present')
                 item = await calibration(self, target, context, 'reply', text)
@@ -195,10 +208,10 @@ class SlackIngress:
             for line in text.splitlines():
                 (quoted if line.lstrip().startswith(('>', '&gt;')) else author).append(line)
             context = replace(context, author_input=AuthorInput('\n'.join(author), '\n'.join(quoted)))
-            result=await self.core.submit(MessageRequest(target=target,session_id=selected.session_id if selected else None,
-                parts=((Part('text',text=text),) if text else ())+parts,
-                references=references,mode='queue' if command and command.name=='goal' else mode),context=context)
-            item=result.item_id
+            item=await self.inbound.receive(target,archive_event,actor=event.get('user'),
+                admission=context.source_context,parts=((Part('text',text=text),) if text else ())+parts,
+                references=references,mode='queue' if command and command.name=='goal' else mode,
+                session=selected,text='',author_input=context.author_input)
         self.watch(item);return item
 
     async def recover_preparing(self,**kwargs):return await self.core.recover_preparing(**kwargs)

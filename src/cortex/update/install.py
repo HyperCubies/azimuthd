@@ -52,8 +52,10 @@ def _extras(dist, raw):
     selected.update(extra for extra, present in groups.items() if all(present))
     # Init uses routes.json, so use its enabled platform bindings too.
     platforms = raw.get('platforms') or {}
-    selected.update(set(platforms) & {'slack', 'qq'} & offered)
-    selected.update(k for k in ('slack', 'qq') if raw.get(k) and k in offered)
+    from ..platform_registry import adapters
+    selected.update(set(platforms) & offered)
+    selected.update(adapter.name for adapter in adapters(discover=True)
+                    if adapter.legacy_config_key and raw.get(adapter.legacy_config_key) and adapter.name in offered)
     return tuple(sorted(selected))
 
 

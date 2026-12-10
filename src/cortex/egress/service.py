@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 from typing import Literal
 
+from ..platform_registry import behavior
 from ..contracts import Part, Target, TurnResult, signed_message_id
 from ..store import dumps, uid
 
@@ -75,23 +76,20 @@ class Egress:
         self.store = store
 
     def _send(self, source_session, request_key, target, parts, mode='display', request=None,
-              source_target=None, prepared=False, *, integration_jobs=(), frozen_provenance=None):
+              source_target=None, prepared=False, *, frozen_provenance=None):
         existing=self.resolve_retry(source_session,request_key,target,parts,mode=mode,request=request)
         if existing:return existing
         payload = dumps([asdict(p) for p in parts])
         target_json = dumps(asdict(target))
         now, delivery_id = time.time(), uid()
         if mode == 'c2c':
-            from ..slack_identity import C2C_PROVENANCES, delivery_provenance
+            from ..actor_trust import C2C_PROVENANCES, delivery_provenance
             if isinstance(request, dict):
                 request = dict(request)
             else:
                 request = {'original_parts': request if request is not None else [asdict(p) for p in parts],
                            'lead_unstructured_input': True}
-            if integration_jobs:
-                from ..integration import escalation_provenance
-                provenance = escalation_provenance(self.store, integration_jobs)
-            elif frozen_provenance is not None:
+            if frozen_provenance is not None:
                 # Only host code can supply a provenance captured at admission.
                 if frozen_provenance not in C2C_PROVENANCES:
                     raise ValueError('invalid_frozen_c2c_provenance')
@@ -120,7 +118,7 @@ class Egress:
 
     def send(self, source_session: str, request_key: str, target: Target, parts: tuple[Part, ...], *,
              mode: Literal['display', 'c2c'] = 'display', request=None,
-             source_target: Target | None = None, prepared: bool = False, integration_jobs=(),
+             source_target: Target | None = None, prepared: bool = False,
              frozen_provenance: str | None = None) -> str:
         if not parts:
             raise ValueError('empty outbound message')
@@ -131,7 +129,7 @@ class Egress:
                      'original_parts':request.get('original_parts',[asdict(p) for p in parts])}
         with self.store.tx():
             return self._send(source_session, request_key, target, parts, mode, request,
-                              source_target, prepared, integration_jobs=integration_jobs, frozen_provenance=frozen_provenance)
+                              source_target, prepared, frozen_provenance=frozen_provenance)
 
     def resolve_retry(self, source_session: str, request_key: str, target: Target | None,
                       parts: tuple[Part, ...], *, mode='display', request=None,
@@ -163,8 +161,8 @@ class Egress:
                   (saved.get('action_authority') if isinstance(saved,dict) else None)==request.get('action_authority') and
                   (saved.get('replace_message_id') if isinstance(saved,dict) else None)==request.get('replace_message_id') and
                   (saved.get('reply_to_message_id') if isinstance(saved,dict) else None)==request.get('reply_to_message_id') and
-                  bool(saved.get('qq_forward') if isinstance(saved,dict) else False)==bool(request.get('qq_forward')) and
-                  (saved.get('qq_forward_meta') if isinstance(saved,dict) else None)==request.get('qq_forward_meta') and
+                  behavior(json.loads(existing['target'])['platform'], 'send_identity', saved, default=(saved.get('platform_options', {}) if isinstance(saved, dict) else {})) ==
+                  behavior(json.loads(existing['target'])['platform'], 'send_identity', request, default=request.get('platform_options', {})) and
                   (not new_thread or (saved.get('title','')==request.get('title','')
                                       and saved.get('model')==request.get('model')
                                       and saved.get('harness')==request.get('harness'))) and
@@ -257,7 +255,8 @@ class Egress:
                     effective_disposition = 'no_reply'
             if not explicit_handled and (not session.config.get('observation') or native_observation) and reply_parts and effective_disposition != 'no_reply':
                 reply_to = session.config.get('reply_to_message_id')
-                if session.target.platform == 'qq' and not session.config.get('observation'):
+                from ..platform_registry import supports
+                if supports(session.target.platform, 'reply_anchor') and not session.config.get('observation'):
                     # Prompt binds and steers come from this turn's session.
                     # Keep reply-anchor reads and settlement on its indexed
                     # Inbox slice while the transaction owns the WAL writer.
@@ -301,7 +300,7 @@ class Egress:
                 req = {'source_turn_id':turn_id}
                 if action_authority:
                     req['action_authority'] = action_authority
-                if session.target.platform == 'slack' and 'context_decision' in turn.keys():
+                if supports(session.target.platform, 'lead_handoff') and 'context_decision' in turn.keys():
                     anchor = json.loads(turn['context_decision'] or '{}').get('native_output')
                     if anchor:
                         req['native_output'] = anchor

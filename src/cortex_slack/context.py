@@ -7,7 +7,7 @@ import sqlite3
 from cortex.contracts import ContextSection
 from cortex.prompt_receipts import record_receipt
 from .state import connect
-from cortex.slack_identity import identity
+from cortex.actor_trust import identity
 
 
 def history_key(harness,native,session_id):
@@ -197,7 +197,7 @@ async def sections(session,*,box=None,generation=None):
             'actor':item.actor,'kind':item.kind,'message_ts':item.source_context.get('message_ts'),
             **identity(item.actor, cfg.get('owner_user_id'), human=item.kind == 'user')}
         if item.kind == 'c2c':
-            from cortex.slack_identity import C2C_PROVENANCES
+            from cortex.actor_trust import C2C_PROVENANCES
             provenance = item.source_context.get('c2c_provenance')
             admitted['c2c_provenance'] = provenance if provenance in C2C_PROVENANCES else 'unverified'
             for field, key in (('c2c_source_session', 'source_session'), ('caller_service', 'caller_service')):

@@ -23,20 +23,25 @@ from cortex_slack.runtime_paths import PROJECT_DATA, RUNTIME_ROOT
 
 VERSION = '2026-10-08-profile-preferences-v1'
 DEFAULT_PATH = PROJECT_DATA / 'profile-preferences.json'
-from cortex.preferences import profiles as _core
-from cortex.preferences.profiles import (
-    CONTRACT,
-    REPRESENTATION_VERSION,
-    _blocks,
-    _channel,
-    _compose,
-    _string,
-    _target_blocks,
-    update as _compact_update,
-)
+from cortex.plugin_registry import call
+
+
+def _profiles(cfg=None):
+    profiles = call(cfg, 'profile_registry')
+    if profiles is None:
+        raise ValueError('profile preferences plugin is unavailable')
+    return profiles
+
+
+def __getattr__(name):
+    if name in {'CONTRACT', 'REPRESENTATION_VERSION', '_blocks', '_channel',
+                '_compose', '_string', '_target_blocks'}:
+        return getattr(_profiles(), name)
+    raise AttributeError(name)
+
 
 def validate(data):
-    return _core.validate(data)
+    return _profiles().validate(data)
 
 
 def load(path, cfg=None):
@@ -61,7 +66,7 @@ def resolve_preferences(profile_name, *, path=DEFAULT_PATH, cfg=None):
                [name.casefold() for name in [record['name'], *record['aliases']]]]
     if len(matches) != 1:
         raise ValueError('unknown or ambiguous profile')
-    return _compose(data, *matches[0])
+    return _profiles()._compose(data, *matches[0])
 
 
 def for_task(cfg, task):
@@ -72,13 +77,13 @@ def for_task(cfg, task):
     if task['sender'] != data['owner_user_id']:
         raise ValueError('preferences task owner mismatch')
     channel = task['channel']
-    _channel(channel)
+    _profiles()._channel(channel)
     record = data['profiles'].get(channel)
     if record is None:
         # An authenticated, admitted new channel has its own stable default profile.
         # This is not a fallback for a misspelled caller-supplied profile name.
         record = {'name': channel, 'aliases': [], 'tags': []}
-    return _compose(data, channel, record, registered=channel in data['profiles'])
+    return _profiles()._compose(data, channel, record, registered=channel in data['profiles'])
 
 
 def receipt(ledger, task, pack, state, **extra):
@@ -88,7 +93,7 @@ def receipt(ledger, task, pack, state, **extra):
         'event_id': task['event_id'], 'conversation': task['conversation'],
         'channel': task['channel'], 'profile': pack['profile'], 'tags': pack['tags'],
         'version': VERSION, 'revision': pack['revision'], 'registered': pack['registered'],
-        'representation': REPRESENTATION_VERSION,
+        'representation': _profiles().REPRESENTATION_VERSION,
         'snapshot_sha256': pack['snapshot_sha256'], 'text_sha256': pack['text_sha256'],
         'selected_sources': [{'scope': layer['scope'], 'target': layer['target'],
                               'blocks': [{'id': block['id'], 'sources': block['sources']}
@@ -133,12 +138,12 @@ def update(path, mutate, *, cfg=None, expected_revision=None):
         ]
         observation['source'] = max(sources, key=lambda s: float(s.rsplit(':', 1)[1]), default=None)
     try:
-        return _compact_update(path,checked,cfg=cfg,expected_revision=expected_revision,writer=write_json,locker=config_lock,loader=load)
+        return _profiles(cfg).update(path,checked,cfg=cfg,expected_revision=expected_revision,writer=write_json,locker=config_lock,loader=load)
     except Exception as exc:
         failed_data = observation.pop('data', None)
         if failed_data is not None:
             observation['profiles'] = [dict(channel=channel, profile=record['name'],
-                                            chars=len(_compose(failed_data, channel, record)['text']))
+                                            chars=len(_profiles()._compose(failed_data, channel, record)['text']))
                                        for channel, record in failed_data['profiles'].items()]
         report_failure(exc, cfg, observation.get('source'),
                               'write:' + str(observation.get('revision', 'unknown')) + ':'
@@ -159,7 +164,7 @@ def report_failure(exc, cfg, source, observation, stage, details=None):
             '--service', 'preference-storage', '--source', source,
             '--observation', observation, '--error', 'preference_' + stage + '_failed',
             '--observed-at', str(time.time()), '--stage', 'preferences.' + stage,
-            '--component-version', REPRESENTATION_VERSION, '--impact', 'delayed', '--details-file', '-'],
+            '--component-version', _profiles(cfg).REPRESENTATION_VERSION, '--impact', 'delayed', '--details-file', '-'],
             input=json.dumps({'stage': stage, 'exception': type(exc).__name__, 'error': str(exc),
                               'registry_path': cfg.get('profile_preferences_file'), **(details or {})}, ensure_ascii=False),
             capture_output=True, text=True, check=True, timeout=15)
@@ -179,7 +184,7 @@ def initialize(path, data, cfg):
         if (data['team_id'], data['owner_user_id']) != (cfg['team_id'], cfg['owner_user_id']):
             raise ValueError('preferences owner/team mismatch')
         for channel, record in data['profiles'].items():
-            _compose(data, channel, record)
+            _profiles()._compose(data, channel, record)
         write_json(path, data)
         return load(path, cfg)
 
@@ -299,7 +304,7 @@ def main(argv=None):
                 record = data['tags'].setdefault(args.name, {'priority': args.priority, 'blocks': []})
                 record['priority'] = args.priority
             else:
-                blocks = _target_blocks(data, args.scope, args.target)
+                blocks = _profiles()._target_blocks(data, args.scope, args.target)
                 blocks[:] = [b for b in blocks if b['id'] != args.id]
                 if args.command == 'put':
                     blocks.append({'id': args.id, 'text': text, 'sources': args.source})

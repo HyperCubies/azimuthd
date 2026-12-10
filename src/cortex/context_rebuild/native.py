@@ -31,6 +31,31 @@ def native_home(session):
     return paths.resolve_codex_home(cfg)
 
 
+def missing_codex_rollout(session):
+    """Check the configured local Codex home, never a different worker's home."""
+    from pathlib import Path
+    import re
+
+    native_id = session.native_session_id
+    if session.harness != 'codex' or not re.fullmatch(r'[0-9a-fA-F-]{36}', native_id or ''):
+        return False
+    home = native_home(session)
+    if not (home / 'sessions').is_dir() and not any(home.glob('state_*.sqlite')):
+        return False
+    retrieval = str(paths.service_tools() / 'local-retrieval')
+    if Path(retrieval).is_dir() and retrieval not in sys.path:
+        sys.path.insert(0, retrieval)
+    try:
+        from native_compaction import find_native
+        find_native('codex', home, native_id)
+    except FileNotFoundError:
+        return True
+    except (ImportError, OSError, ValueError, OverflowError):
+        # Leave an indeterminate local lookup to the actual thread/resume guard.
+        return False
+    return False
+
+
 def _read(engine, root, native_id, since, cursor, opening):
     retrieval = str(paths.service_tools() / 'local-retrieval')
     if retrieval not in sys.path:

@@ -171,7 +171,7 @@ def received_wakeup(store, session, *, with_brief=False):
 
 def prepare_thread_timer(store, source, base, target, request, context, brief_path, *, same_workspace=False, workspace=None):
     """Build the host-only snapshot after the Task API has authorized the route."""
-    from .slack_identity import classify_c2c_provenance
+    from .actor_trust import classify_c2c_provenance
     turn_id = context.get('task_id')
     service = context.get('caller_service')
     provenance = classify_c2c_provenance(
@@ -1400,13 +1400,15 @@ class WakeupSupervisor:
             )
 
     def _timer_has_user_input(self, sid, created_at):
-        return self.store.db.execute(
-            """SELECT 1 FROM inbox WHERE session_id=? AND kind='user' AND created>?
-               AND source_key NOT LIKE 'slack-peripheral:slack-schedule:%'
+        from .platform_registry import behavior
+        platform = self.store.session(sid).target.platform
+        rows = self.store.db.execute(
+            """SELECT source_key,source_context FROM inbox WHERE session_id=? AND kind='user' AND created>?
                AND coalesce(json_extract(source_context,'$.origin'),'') NOT IN ('scheduled','range')
-               LIMIT 1""",
+               """,
             (sid, float(created_at)),
-        ).fetchone() is not None
+        )
+        return any(behavior(platform, 'interactive_user_input', row['source_key'], default=True) for row in rows)
 
     async def _evaluate_periodic_row(self, row, spec, now):
         rt = json.loads(row['runtime_state'])
@@ -1448,12 +1450,7 @@ class WakeupSupervisor:
                 session = None
             if not session or session.config.get('public'):
                 reason = 'bound_target_unavailable'
-            if spec.get('cancel_on_user_turn') and self.store.db.execute(
-                """SELECT 1 FROM inbox WHERE session_id=? AND kind='user' AND created>?
-                   AND source_key NOT LIKE 'slack-peripheral:slack-schedule:%'
-                   AND coalesce(json_extract(source_context,'$.origin'),'') NOT IN ('scheduled','range')
-                   LIMIT 1""", (sid, created),
-            ).fetchone():
+            if spec.get('cancel_on_user_turn') and self._timer_has_user_input(sid, created):
                 reason = reason or 'user_turn_arrived'
             if reason:
                 cancel_wakeup(self.store, sid, wid, reason=reason)

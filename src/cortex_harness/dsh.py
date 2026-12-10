@@ -15,6 +15,7 @@ from .dsh_driver import DshDriver
 from .dsh_provider import DEFAULT_DSH_MODEL, configured_key_file, provider as provider_spec, route_provider
 from cortex_harness.stream_diff import StreamFileChanges
 from cortex_harness.turn_diff import AcpFileChanges
+from cortex.harness_registry import HarnessRegistration
 from cortex.contracts import CortexError, HarnessEvent, InterruptResult, Part, TurnResult
 from .common import task_mcp_args
 from .common import (MARKER, Consumption, classify_failure_code, environment, prepare_audio, prompt_for, resolve_agy_guidance,
@@ -564,3 +565,24 @@ class DshHarness(Consumption):
         if driver:
             await driver.close()
         await self.bridge.close()
+
+
+def _prepare_local(session):
+    from dataclasses import replace
+    settings = {**session.config, 'preferred_harness': 'dsh'}
+    if executable := (settings.get('harnesses') or {}).get('dsh', {}).get('executable'):
+        settings.setdefault('dsh_executable', executable)
+    return replace(session, config=settings)
+
+
+async def _fork_point(session, point, *, request_key, lease_values):
+    from uuid import NAMESPACE_URL, uuid5
+    from . import dsh_fork
+    marker = ({'input_id': point.input_id} if point.input_id else
+              {'turn_input_ids': point.input_ids, 'assistant_id': point.item_id,
+               'assistant_text': point.text})
+    return await dsh_fork.fork(session, marker, str(uuid5(NAMESPACE_URL, request_key)),
+                               lease_values=lease_values)
+
+
+ADAPTER = HarnessRegistration(DshHarness, prepare_local=_prepare_local, fork=_fork_point)

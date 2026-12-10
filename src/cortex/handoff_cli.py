@@ -1,4 +1,4 @@
-"""Start one private Slack work thread from a reviewed local phase brief."""
+"""Start one private Surface work thread from a reviewed local phase brief."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from .session_context_cli import command_json, inspect_session, require_private_cli
+from .platform_registry import supports, behavior
 
 _MUTATION_ERRORS = (ValueError, OSError, RuntimeError, subprocess.SubprocessError)
 
@@ -21,10 +22,13 @@ def plan_handoff(args):
     if not brief.is_file() or not brief.read_text(encoding="utf-8").strip():
         raise ValueError("--brief-file must be a readable non-empty Markdown file")
     to_channel = args.to_channel
-    if not re.fullmatch(r"[CG][A-Z0-9]+", to_channel):
-        raise ValueError("--to-channel must be a Slack channel ID")
+    target = dict(snapshot['target'])
+    target.update(channel=to_channel, thread=None)
+    if not supports(target['platform'], 'lead_handoff'):
+        raise ValueError('source Surface does not support lead handoff')
+    behavior(target['platform'], 'handoff_target_guard', target)
     return {
-        "old_session_id": args.old, "to_channel": to_channel, "brief": str(brief),
+        "old_session_id": args.old, "target": target, "to_channel": to_channel, "brief": str(brief),
         "title": args.title, "model": args.model, "harness": args.harness,
         "input_tokens": snapshot["input_tokens"], "watermark": snapshot["watermark"],
         "core_turns": snapshot["core_turns"],
@@ -45,7 +49,7 @@ def send_handoff(plan):
         f"请先读阶段简报／冻结任务书：`{plan['brief']}`\n"
         f"拟迁移 GPU 预约：{bookings}。如列有预约，确认归属迁移后再操作。"
     )
-    target = {"platform": "slack", "channel": plan["to_channel"]}
+    target = plan['target']
     selection = [arg for key in ('harness','model') if plan.get(key) for arg in ('--'+key, plan[key])]
     return command_json([
         "cortex-send", "--mode", "c2c", "--destination", "new_thread",
@@ -67,7 +71,7 @@ def apply_handoff(plan):
     new_sid = delivery.get("target_session")
     if (delivery.get("state") != "delivered" or not result["delivery_id"] or not delivery.get("target_item")
             or not isinstance(new_sid, str) or not new_sid or new_sid == sid
-            or target.get("platform") != "slack" or target.get("channel") != plan["to_channel"]
+            or not supports(target.get('platform'), 'lead_handoff') or target.get("channel") != plan["to_channel"]
             or not target.get("thread")):
         return {**result, "state": "unconfirmed", "error": (
             f"new thread not confirmed ({delivery.get('state', 'unknown')}); "
@@ -168,10 +172,10 @@ def lead_main(argv):
     from .cli import resolve_task_token
 
     parser = argparse.ArgumentParser(prog='cortex-handoff lead', description=
-        'Open a clean Slack lead thread and transparently move watches and callbacks.')
+        'Open a clean Surface lead thread and transparently move watches and callbacks.')
     parser.add_argument('--brief-file', type=Path, required=True, help='New phase goal, artifacts, constraints, and in-flight items')
     parser.add_argument('--title', default='阶段接棒')
-    parser.add_argument('--to-channel', help='Defaults to the current Slack channel')
+    parser.add_argument('--to-channel', help='Defaults to the current Surface channel')
     parser.add_argument('--request-key', default='lead-' + uuid.uuid4().hex)
     args = parser.parse_args(argv)
     token = resolve_task_token(os.environ.get('CORTEX_TASK_TOKEN', ''))

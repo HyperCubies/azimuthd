@@ -12,7 +12,7 @@ import time
 import uuid
 
 from .contracts import (InputBox, InputItem, Part, Session, Target, session_from_dict)
-from .calibration.isolation import input_actor
+from .native_actor_affinity import input_actor
 from .model_roles import pack_session, unpack_session
 from .provider_refusal import CONTENT_REFUSAL_CODES, content_safety_refusal_kind
 
@@ -79,9 +79,10 @@ def _input_kind(kind, key, actor, context):
     """Re-read recognized automated legacy inputs without altering their DB key."""
     origin = context.get('origin')
     notice = str(context.get('system_notice') or '')
-    if kind == 'user' and ((origin == 'scheduled' and key.startswith('slack-peripheral:slack-schedule:'))
-                           or (origin == 'range' and key.startswith('slack-peripheral:range:'))):
-        return 'automatic'
+    from .migration import legacy_input_kind
+    historical = legacy_input_kind(kind, key, context)
+    if historical:
+        return historical
     if kind == 'provider' and origin == 'scheduled' and context.get('provider') == 'calendar':
         return 'automatic'
     if kind == 'c2c' and ((actor == 'cortex:wakeup' and notice.startswith('wakeup_'))
@@ -371,12 +372,13 @@ class Store:
             if session is None:
                 raise KeyError(session_id)
             mode = mode or ('queue' if kind in {'observation','provider','automatic'} else 'steer' if kind != 'user' else session['default_mode'])
-            if mode == 'interrupt' and kind == 'user' and target and target.platform == 'slack' and (
+            from .platform_registry import supports
+            if mode == 'interrupt' and kind == 'user' and target and supports(target.platform, 'collaborator_interrupt_queue') and (
                     source_context or {}).get('actor_role') == 'collaborator':
                 mode = 'queue'
             if mode not in {'steer', 'interrupt','queue'}:
                 raise ValueError('invalid input mode')
-            if kind == 'user' and mode != 'queue' and target and target.platform == 'qq':
+            if kind == 'user' and mode != 'queue' and target and supports(target.platform, 'model_switch_queue'):
                 # Group model changes and message admission serialize on this DB.
                 # A turn already sent to the old model may finish but not take new text.
                 if self.db.execute("""SELECT 1 FROM turns JOIN sessions USING(session_id)
@@ -410,26 +412,32 @@ class Store:
         return self._group_busy_detail(self.db, group_id)
 
     @staticmethod
-    def _group_busy_detail(db, group_id: str) -> dict | None:
+    def _group_busy_detail(db, group_id: str, platform=None) -> dict | None:
+        if platform is None:
+            from .platform_registry import lifecycle
+            platform = next(iter(lifecycle('legacy_group_platform')), None)
         channel = str(group_id)
         for row in db.execute(
             "SELECT t.turn_id, t.session_id, coalesce(nullif(t.target,''),json_extract(s.data,'$.target')) AS target "
             f"FROM turns t JOIN sessions s USING(session_id) WHERE t.state IN {ACTIVE_TURN_STATES}"
         ):
             target = json.loads(row['target'] or '{}')
-            if target.get('platform') == 'qq' and str(target.get('channel')) == channel:
+            if target.get('platform') == platform and str(target.get('channel')) == channel:
                 return {'busy': True, 'reason': 'active_turn', 'session_id': row['session_id'], 'turn_id': row['turn_id']}
         for row in db.execute(
             "SELECT i.item_id, i.session_id, i.kind, coalesce(nullif(i.target,''),json_extract(s.data,'$.target')) AS target "
             f"FROM inbox i JOIN sessions s USING(session_id) WHERE i.state IN {LIVE_INBOX_STATES} AND i.state!='unknown'"
         ):
             target = json.loads(row['target'] or '{}')
-            if target.get('platform') == 'qq' and str(target.get('channel')) == channel:
+            if target.get('platform') == platform and str(target.get('channel')) == channel:
                 return {'busy': True, 'reason': 'pending_inbox', 'session_id': row['session_id'], 'item_id': row['item_id'], 'kind': row['kind']}
         return None
 
-    def group_activity_state(self, group_id: str) -> dict:
-        busy = self._group_busy_unlocked(str(group_id))
+    def group_activity_state(self, group_id: str, *, platform=None) -> dict:
+        if platform is None:
+            from .platform_registry import lifecycle
+            platform = next(iter(lifecycle('legacy_group_platform')), None)
+        busy = self._group_busy_detail(self.db, str(group_id), platform)
         # One indexed newest-turn lookup per session in this group. Fetch the
         # result body only for the final winner, not for each candidate.
         last_completed = self.db.execute("""
@@ -439,11 +447,11 @@ class Store:
                     WHERE recent.session_id=s.session_id AND recent.state='completed'
                     ORDER BY recent.finished DESC LIMIT 1
                 )
-                WHERE json_extract(s.data,'$.target.platform')='qq'
+                WHERE json_extract(s.data,'$.target.platform')=?
                   AND json_extract(s.data,'$.target.channel')=?
                 ORDER BY t.finished DESC LIMIT 1
             )""",
-            (str(group_id),),
+            (platform, str(group_id)),
         ).fetchone()
         return {
             'group_id': str(group_id),
@@ -461,7 +469,7 @@ class Store:
             ).fetchone()
             if old:
                 return {'admitted': True, 'session_id': session.session_id, 'item_id': old[0]}
-            busy = self._group_busy_unlocked(str(group_id))
+            busy = self._group_busy_detail(self.db, str(group_id), session.target.platform)
             if busy is not None:
                 return {'admitted': False, 'disposition': 'busy_skip', **busy}
             cfg = {**session.config, 'ephemeral': True, 'no_capacity_wait': True, 'observation': True}
@@ -474,8 +482,8 @@ class Store:
             )
             from .source_events import admit
             actual = admit(self, bound.session_id, source_key, parts,
-                source='qq.observation', event_type='observation.admitted',
-                scope=Target('qq',str(group_id)), payload={},
+                source=session.target.platform+'.observation', event_type='observation.admitted',
+                scope=Target(session.target.platform,str(group_id)), payload={},
                 target=target, actor='activity-observer', control=control, kind='observation', mode='queue')
             return {'admitted': True, 'session_id': bound.session_id, 'item_id': actual}
 
@@ -568,8 +576,9 @@ class Store:
             session = self.session(session_id)
             from .managed_actions import managed
             managed_binding = managed(session)
+            from .platform_registry import supports
             speaker_boundary = (managed_binding or session.config.get('profile_preferences_file') or
-                                (session.target.platform == 'slack' and session.config.get('owner_user_id')))
+                                (supports(session.target.platform, 'owner_speaker_boundary') and session.config.get('owner_user_id')))
             principal = None
             for row in pending:
                 if (row["actor"] or "").startswith(("cortex:event", "cortex:wakeup", "companion:")):
@@ -686,8 +695,9 @@ class Store:
         ).fetchone()
         if anchor is None:
             return None
+        from .platform_registry import supports
         humans = (config.get('profile_preferences_file') or
-                  (config.get('owner_user_id') and json.loads(anchor['target'] or '{}').get('platform') == 'slack'))
+                  (config.get('owner_user_id') and supports(json.loads(anchor['target'] or '{}').get('platform'), 'owner_speaker_boundary')))
         def boundary(row):
             return cls._admission_boundary(row, managed=managed_binding, humans=humans)
         principal = boundary(anchor)
@@ -822,7 +832,7 @@ class Store:
         cutoff = now if cutoff_ts is None else float(cutoff_ts)
         with self.tx():
             if member_actor is not None:
-                from cortex.slack_identity import may_interrupt
+                from cortex.actor_trust import may_interrupt
                 if not may_interrupt(self, self.session(session_id), member_actor, expected_turn_id,
                                      verified_starter=member_starter):
                     return {'forbidden': True}
@@ -1281,7 +1291,7 @@ class Store:
         'ingress-control:', 'legacy-owner:', 'wakeup:',
     )
     _REQUEST_INCIDENT_PREFIXES = (
-        'turn:', 'output:', 'context:', 'context-distill:', 'indicator:', 'capability:', 'compat-input:', 'ingress-media', 'admission:',
+        'turn:', 'output:', 'context:', 'context-rebuild:', 'context-distill:', 'indicator:', 'capability:', 'compat-input:', 'ingress-media', 'admission:',
     )
 
     def reconcile_incidents(self):

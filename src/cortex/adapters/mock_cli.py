@@ -9,32 +9,12 @@ from pathlib import Path
 import sys
 import time
 
-from ..contracts import CortexError, HarnessEvent, Part, Session, Target, TurnResult
-from ..egress import Delivery, Egress
-from ..onboarding import _read, config_path, runtime_paths
+from ..contracts import CortexError, Part, Session, Target
 from ..platform_registry import PlatformAdapter
-from ..prompts import PromptPlan, build_plan_sync
-from ..routes import RouteTable
-from ..store import Store, uid
 
 MOCK = PlatformAdapter('mock')
 CLI = PlatformAdapter('cli')
 CHANNEL = 'local'
-
-
-class MockHarness:
-    async def run(self, session, box, emit):
-        plan = PromptPlan.from_dict(session.config['prompt_plan'])
-        context = plan.render_context()
-        packs = plan.get('policy_packs')
-        present = bool(packs and packs.included and packs.text in context)
-        lines = [part.text for item in box.items for part in item.parts if part.text]
-        await emit(HarnessEvent('consumed', item_ids=tuple(item.item_id for item in box.items)))
-        label = ' (policy packs active)' if present else ''
-        return TurnResult((Part('text', text=f'Mock{label}: ' + '\n'.join(lines)),), 'reply', None)
-
-    async def close(self):
-        pass
 
 
 class TerminalProvider:
@@ -55,6 +35,8 @@ class TerminalProvider:
 
 
 def bind(store, table, config, override):
+    from ..harness_registry import get as harness_adapter
+
     platform = next((name for name in ('mock', 'cli') if table.route(name, CHANNEL)), None)
     if platform is None:
         raise ValueError('no enabled mock or cli local route; select one in cortexctl init')
@@ -69,8 +51,9 @@ def bind(store, table, config, override):
     else:
         harness = (override or route.get('preferred_harness') or defaults.get('preferred_harness')
                    or config.get('preferred_harness') or 'mock')
-    if harness not in ('mock', 'dsh', 'claude'):
-        raise ValueError(f'chat does not support {harness}; pass --harness mock, dsh or claude')
+    adapter = harness_adapter(harness)
+    if adapter is None or getattr(adapter, 'prepare_local', None) is None:
+        raise ValueError(f'chat does not support {harness} in local mode')
     session_id = f'{platform}:{CHANNEL}'
     try:
         previous = store.session(session_id)
@@ -94,24 +77,20 @@ def bind(store, table, config, override):
 
 
 async def turn(store, table, config, override, text, stream=None):
+    from ..egress import Delivery, Egress
+    from ..harness_registry import get as harness_adapter
+    from ..prompts import build_plan_sync
+    from ..store import uid
+
     session = bind(store, table, config, override)
     if store.active_turn(session.session_id):
         raise ValueError('a local turn is already active in this state directory')
     actor = session.config.get('owner_user_id')
     plan = build_plan_sync(session, actor=actor)
     runtime = replace(session, config={**config, **session.config, 'prompt_plan': plan.to_dict()})
-    if session.harness == 'dsh':
-        settings = runtime.config
-        settings['preferred_harness'] = 'dsh'
-        if executable := (settings.get('harnesses') or {}).get('dsh', {}).get('executable'):
-            settings.setdefault('dsh_executable', executable)
-        from cortex_harness.dsh import DshHarness
-        harness = DshHarness()
-    elif session.harness == 'claude':
-        from cortex_harness.claude import ClaudeHarness
-        harness = ClaudeHarness()
-    else:
-        harness = MockHarness()
+    adapter = harness_adapter(session.harness)
+    runtime = adapter.prepare_local(runtime)
+    harness = adapter.create()
     part = Part('text', text=text)
     store.ingest(session.session_id, uid(), (part,), target=session.target, actor=actor)
     box = store.take_box(session.session_id)
@@ -129,7 +108,8 @@ async def turn(store, table, config, override, text, stream=None):
         store.fail_turn(box.turn_id, exc.to_dict(), unknown=exc.uncertain)
         raise RuntimeError(str(exc)) from exc
     except (Exception, asyncio.CancelledError) as exc:
-        store.fail_turn(box.turn_id, {'code': 'local_turn_failed', 'detail': str(exc)}, unknown=session.harness != 'mock')
+        store.fail_turn(box.turn_id, {'code': 'local_turn_failed', 'detail': str(exc)},
+                        unknown=getattr(adapter, 'local_failure_uncertain', True))
         raise
     finally:
         await harness.close()
@@ -156,6 +136,11 @@ async def turn(store, table, config, override, text, stream=None):
 
 
 def chat(args):
+    from ..egress import Delivery
+    from ..onboarding import _read, config_path, runtime_paths
+    from ..routes import RouteTable
+    from ..store import Store
+
     path = config_path(args.config)
     config = _read(path)
     data, routes, _ = runtime_paths(path, config)
@@ -182,6 +167,6 @@ def register(sub):
     parser = sub.add_parser('chat', help='Run a local text turn through Cortex')
     parser.add_argument('--config', type=Path)
     parser.add_argument('--once')
-    parser.add_argument('--harness', choices=('mock', 'dsh', 'claude'))
+    parser.add_argument('--harness')
     parser.add_argument('--json', action='store_true')
     parser.set_defaults(handler=chat)

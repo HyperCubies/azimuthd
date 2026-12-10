@@ -5,6 +5,35 @@
 `interrupt(turn_id)`, then `close()` when retiring the worker. The runtime must
 keep the interrupt decision authoritative if native completion races it.
 
+### Register an external harness
+
+Install a trusted Python distribution that declares a `cortex.harnesses`
+entry point. The name is the
+harness ID used in a model role, e.g. `example_agent/default`.
+
+```toml
+[project.entry-points."cortex.harnesses"]
+example_agent = "example_agent.adapter:ADAPTER"
+```
+
+The object implements `cortex.harness_registry.HarnessAdapter`; for example,
+`ADAPTER = HarnessRegistration(ExampleOwner)`. The factory accepts
+`transcriber=None` and constructs one `HarnessRun` owner. A run receives
+the selected session (including sandbox settings and any native resume
+ID), input box, and async event sink. The owner reports actual native
+identity and consumption and returns a `TurnResult`. On interruption it
+returns the confirmed consumed IDs, or unknown when it cannot reconcile
+consumption. Report failures as `CortexError` with
+an accurate `retryable` / `uncertain` distinction. Mark an operation
+uncertain when a submitted request may have taken effect and no terminal
+evidence is available.
+
+Provide `fork(session, point, *, request_key, lease_values)` if the native
+backend supports a history fork. It must return a distinct native ID and
+must not carry over parent lease credentials. Without a fork hook, this
+operation returns `fork_native_backend_unavailable`. Provide
+`prepare_local(session)` to opt into terminal `azimuthctl chat`.
+
 Claude Code is an opt-in Linux harness (`claude`). See the
 [setup and permission modes](../../docs/claude-code-harness.md).
 

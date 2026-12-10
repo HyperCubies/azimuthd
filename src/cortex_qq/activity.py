@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import time
 from cortex.contracts import CortexError, Part
-from cortex.indicators import Indicators
+from cortex_im.indicators import Indicators
 from cortex.egress import Egress
 from cortex_harness.errors import TIMEOUT_CODES
 from cortex_qq.protocol.identities import signed_message_id

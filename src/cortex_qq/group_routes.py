@@ -87,7 +87,7 @@ def candidate(raw, root, gid, *, action, access=None, mode=None, workspace=None,
                 other_path = Path(other['workspace']).resolve()
                 if path.is_relative_to(other_path) or other_path.is_relative_to(path):
                     raise ValueError('workspace_already_bound')
-        for other in checked['slack']['channels'].values():
+        for other in checked['platforms'].get('slack', {}).get('channels', {}).values():
             other_path = Path(other['workspace']).resolve()
             if path.is_relative_to(other_path) or other_path.is_relative_to(path):
                 raise ValueError('workspace_already_bound')

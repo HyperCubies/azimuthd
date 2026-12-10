@@ -4,7 +4,7 @@ from dataclasses import asdict, replace
 import json
 
 from ..contracts import (CortexError, Target, ControlResult, CatalogQuery, ModelCommand,
-                         SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,CalibrationCommand,UpdateCommand,HelpCommand)
+                         SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,UpdateCommand,HelpCommand)
 from ..model_selection import (CLAUDE_MODEL_NAME, dialogue_choice, DSH_MODELS, SUPPORTED_HARNESSES, _match_dsh_model, baseline,
                                default_choice, default_harness_choice, dsh_catalog,
                                is_direct_claude_choice, is_direct_dsh_choice, apply_choice, read_catalog, resolve_spawn_choice,
@@ -48,9 +48,9 @@ class ControlExecutor:
         if isinstance(request, UpdateCommand):
             from ..update.im_commands import control
             return await control(self.store, session, request, self.context)
-        if isinstance(request, CalibrationCommand):
-            from ..calibration.im_flow import control
-            return await control(self.store, session, request, self.context)
+        from ..plugin_registry import control as plugin_control
+        if handler := plugin_control(session.config, type(request)):
+            return await handler(self.store, session, request, self.context)
         if isinstance(request, HelpCommand):
             from ..self_help import render, snapshot
             data = await snapshot(self.store, session, actor=self.context.actor if self.context else None,
@@ -170,13 +170,12 @@ class ControlExecutor:
             return ControlResult(True, 'session_ready', {'session_id': fresh.session_id, 'item_id': item, 'current_choice': baseline(fresh)})
         if isinstance(request, InterruptTurn):
             actor = self.context.actor if self.context else None
-            member_stop = (session.target.platform == 'slack' and self.context is not None
-                           and self.context.source_key.startswith('slack:')
-                           and (not actor or actor != session.config.get('owner_user_id')))
+            from ..platform_registry import behavior
+            member_stop = behavior(session.target.platform, 'member_stop', session, self.context, default=False)
             expected_turn_id = request.expected_turn_id
-            starter = self.context.source_context.get('verified_slack_thread_starter') if member_stop else None
+            starter = behavior(session.target.platform, 'verified_starter', self.context) if member_stop else None
             if member_stop:
-                from cortex.slack_identity import may_interrupt
+                from cortex.actor_trust import may_interrupt
                 if expected_turn_id is None:
                     active = self.store.active_turn(session.session_id)
                     expected_turn_id = active['turn_id'] if active else ''

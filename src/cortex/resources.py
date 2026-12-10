@@ -104,7 +104,8 @@ def _valid_parent_candidate(store, child_session_id: str, candidate_sid: str | N
         return None
     if parent.target.channel in NON_COORDINATOR_CHANNELS:
         return None
-    if parent.target.platform == 'slack' and not parent.target.thread:
+    from .platform_registry import behavior
+    if behavior(parent.target.platform, 'root_cannot_coordinate', parent, default=False):
         return None
     return parent
 

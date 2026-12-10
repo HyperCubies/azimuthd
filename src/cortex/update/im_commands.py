@@ -25,19 +25,11 @@ def privacy(cfg):
 
 
 def owner(cfg, actor, *, platform):
-    ids = cfg.get('owner_user_ids') or ()
-    if isinstance(ids, (str, int)):
-        ids = (ids,)
-    if actor is None:
-        return False
-    if platform == 'qq':
-        identity = str(actor)
-        return identity.isascii() and identity.isdecimal() and identity in {
-            str(v) for v in (*ids, cfg.get('qq_owner_user_id'))
-        }
-    if platform == 'slack':
-        return bool(cfg.get('owner_user_id') and str(actor) == str(cfg['owner_user_id']))
-    return False
+    from ..platform_registry import activate
+    surface = activate(platform)
+    if surface and surface.owner_matches:
+        return bool(surface.owner_matches(cfg, actor))
+    return bool(actor and cfg.get('owner_user_id') == actor)
 
 
 def edits(action, arg):

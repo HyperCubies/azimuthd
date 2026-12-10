@@ -194,7 +194,7 @@ def inspect_session(sid):
     model = model or cfg.get("model") or ((cfg.get("harnesses") or {}).get(harness) or {}).get("model")
     bookings, booking_state = booking_snapshot(sid)
     return {
-        "session_id": sid, "harness": harness, "model": model, "native_session_id": native,
+        "session_id": sid, "target": session.get('target'), "harness": harness, "model": model, "native_session_id": native,
         "input_tokens": last, "peak_input_tokens": peak, "threshold_tokens": THRESHOLD,
         "watermark": "UNKNOWN" if last is None else "HIGH_WATERMARK" if last >= THRESHOLD else "OK",
         "core_turns": turns, "native_compactions": compactions,

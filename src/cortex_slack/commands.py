@@ -82,7 +82,7 @@ async def receive(ingress,command,*,target,ts,actor,parts=(),references=(),mode=
         if (actor != session.config.get('owner_user_id') and target.thread
                 and not context.source_context.get('is_top_level') and ingress.web is not None):
             from asyncio import to_thread
-            from cortex.slack_identity import admitted_thread_starter
+            from cortex.actor_trust import admitted_thread_starter
             from .thread_root import fetch_thread_starter
             if not admitted_thread_starter(ingress.store, target):
                 starter = await to_thread(fetch_thread_starter, ingress.web, target)

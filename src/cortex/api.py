@@ -6,7 +6,6 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 import json
-import re
 import os
 from . import __version__
 from pathlib import Path
@@ -15,12 +14,52 @@ from typing import Literal
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .contracts import CortexError, Part, Target, part_media_paths
-from . import scoped_message_producer
+from . import plugin_registry, scoped_message_producer
 from .paths import setting as host_setting
-from .rendering import is_markdown_image_part, normalize_qq_forward_meta, qq_presentation_options
+from .platform_registry import activate, is_markdown_image, behavior, supports
+
+
+def validate_surface_send_options(body, target):
+    """Normalize adapter-owned legacy fields before route/session side effects."""
+    from .platform_registry import adapters, activate
+
+    surfaces = adapters(discover=True)
+    owners = {key: surface for surface in surfaces for key in surface.owned_send_options}
+    options = body.platform_options
+    if not isinstance(options, dict):
+        raise ValueError('platform_options_must_be_object')
+    extras = body.model_extra or {}
+    options = dict(options)
+    for key, value in extras.items():
+        owner = owners.get(key)
+        if owner is None:
+            continue
+        if owner.name != target.platform and value not in (None, False):
+            raise ValueError(f'{key}_requires_{owner.name}_target')
+        if owner.name == target.platform:
+            options[key] = value
+    for key, value in options.items():
+        owner = owners.get(key)
+        if owner and owner.name != target.platform and value not in (None, False):
+            raise ValueError(f'{key}_requires_{owner.name}_target')
+    for surface in surfaces:
+        if surface.part_option_keys and surface.validate_part_options:
+            keys = set().union(*(surface.part_option_keys(part) for part in body.parts))
+            if keys:
+                try:
+                    surface.validate_part_options(keys)
+                except ValueError as exc:
+                    raise ValueError(str(exc)) from exc
+    adapter = activate(target.platform)
+    if adapter:
+        for key, normalize in adapter.platform_options.items():
+            if key in options:
+                options[key] = normalize(options[key])
+    normalized = adapter.send_options(options, body, target) if adapter and adapter.send_options else options
+    return normalized or {}
 
 
 class ContextRebuildBody(BaseModel):
@@ -74,16 +113,8 @@ class TargetBody(BaseModel):
     thread: str | None = None
 
 
-class QQForwardMetaBody(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    source: str | None = None
-    summary: str | None = None
-    prompt: str | None = None
-    news: list[str] | None = None
-
-
 class SendBody(BaseModel):
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='allow')
     request_key: str = Field(min_length=1)
     parts: list[PartBody] = Field(min_length=1)
     target: TargetBody | None = None
@@ -95,8 +126,17 @@ class SendBody(BaseModel):
     harness: str | None = None
     replace_message_id: str | None = None
     reply_to_message_id: str | None = None
-    qq_forward: bool = False
-    qq_forward_meta: QQForwardMetaBody | None = None
+    platform_options: dict = Field(default_factory=dict)
+
+    @model_validator(mode='before')
+    @classmethod
+    def reject_host_provenance(cls, values):
+        if isinstance(values, dict) and 'c2c_provenance' in values:
+            raise ValueError('c2c_provenance is assigned by the host')
+        return values
+
+    def surface_option(self, name, default=None):
+        return self.platform_options.get(name, (self.model_extra or {}).get(name, default))
 
 
 class OperationBody(BaseModel):
@@ -109,18 +149,6 @@ class DeliveryRecoveryBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     replacement_delivery_id: str = Field(min_length=1)
     evidence: str = Field(min_length=1)
-
-
-class IntegrateSubmitBody(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    request_key: str = Field(min_length=1)
-    deployment_target: str = Field(min_length=1)
-    repository: str = Field(min_length=1)
-    commit: str = Field(min_length=7)
-    task_sources: list[str] = Field(default_factory=list)
-    evidence: list[str] = Field(default_factory=list)
-    note: str = ''
-    escalate: bool = False
 
 
 DOCS = '''# Cortex task API v1
@@ -218,12 +246,15 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     remain responsible for acting only within their owner authorization.
     """
     delivery.media_config = service_config or {}
+    store.plugin_config = service_config or {}
 
     async def permitted(lease, target, operation, *, session_id=None):
-        archive_only = getattr(route_table, 'qq_archive_only', None)
-        if (target.platform == 'qq' and operation in {'display', 'c2c', 'recovery'}
-                and archive_only and archive_only(target.channel)):
-            raise HTTPException(403, detail={'code': 'qq_archive_only'})
+        from .platform_registry import activate
+        surface = activate(target.platform)
+        guard = surface.target_guard if surface else None
+        blocked = guard(target, operation, route_table) if guard else None
+        if blocked:
+            raise HTTPException(blocked.get('status', 403), detail={'code': blocked['code']})
         source = store.session(lease['session_id'])
         if lease['context'].get('public'):
             source = replace(source, config={**source.config, 'public': True})
@@ -234,12 +265,12 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             # Resolve an existing durable route only; don't create a binding
             # as a side effect of an authorization check.
             rows = store.db.execute("""SELECT session_id FROM sessions
-                WHERE json_extract(data,'$.target.platform')='slack'
+                WHERE json_extract(data,'$.target.platform')=?
                   AND json_extract(data,'$.target.channel')=?
                   AND json_extract(data,'$.target.thread')=?
                   AND json_extract(data,'$.config.execution_base_session') IS NULL
                   AND coalesce(json_extract(data,'$.config.ephemeral'),0)=0
-                LIMIT 2""", (target.channel, target.thread)).fetchall()
+                LIMIT 2""", (target.platform, target.channel, target.thread)).fetchall()
             if len(rows) == 1:
                 worker = store.session(rows[0]['session_id'])
         if not session_target_allowed(service_config or {}, source, target, operation,
@@ -263,14 +294,11 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         from .maintenance import Maintenance
         from .onboarding import config_path
         from .update.scheduler import AutoUpdateScheduler
-        notify_state = (Path(service_config['state_dir']) / 'learning-feed-notify.json'
-                        if isinstance(service_config, dict) and service_config.get('state_dir') else None)
-        notify_cfg = (Path(service_config.get('config_file') or (Path(service_config['state_dir']) / 'config.json'))
-                      if notify_state is not None else None)
-        maintenance=Maintenance(store, state_dir=service_config.get('state_dir') if isinstance(service_config, dict) else None,
-                                notify_config_path=notify_cfg, notify_state_path=notify_state,
-                                update_scheduler=(AutoUpdateScheduler(config_path(service_config.get('_config_path') or notify_cfg))
-                                                  if service_config and not service_config.get('checkout') else None))
+        config = service_config or {}
+        maintenance=Maintenance(store, state_dir=config.get('state_dir'),
+                                plugin_config=config,
+                                update_scheduler=(AutoUpdateScheduler(config_path(config.get('_config_path') or config.get('config_file')))
+                                                  if config and not config.get('checkout') else None))
         maintenance_task=asyncio.create_task(maintenance.run()) if run_delivery else None
         output = OutputProcessor(store)
         formatter = asyncio.create_task(output.run()) if run_delivery else None
@@ -505,9 +533,11 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         from .update.im_commands import privacy
         session = store.session(lease(x_cortex_task)['session_id'])
         policy = dict(session.config)
-        if session.target.platform == 'slack' and route_table is not None:
-            from .context_rebuild.control import with_slack_route
-            current = with_slack_route(session, route_table.slack_context_policy(session.target.channel)).config
+        if route_table is not None:
+            from .context_rebuild.control import with_surface_route
+            current = with_surface_route(
+                session, route_table.context_policy(session.target.platform, session.target.channel),
+            ).config
             for field in ('public', 'semi_public'):
                 policy[field] = policy.get(field) or current.get(field)
         scope = privacy(policy)
@@ -522,7 +552,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         except (OSError, ValueError, TypeError):
             raise HTTPException(503, detail={'code': 'update_status_unavailable'}) from None
 
-    from .managed_actions import ManagedActions, QQActionAuthorizer, managed
+    from .managed_actions import ManagedActions, managed
 
     @app.middleware('http')
     async def managed_task_surface(request, call_next):
@@ -542,12 +572,11 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
 
     from .events.http import mount as mount_events
     mount_events(app, store, service_principal=service_principal, lease=lease, permitted=permitted, bindings=session_bindings)
-    from .platform_registry import activate
-    qq = activate('qq')
-    if qq.mount_task_controls:
-        qq.mount_task_controls(app, store, route_table, lease, permitted, activity)
-    if getattr(delivery, 'live_policy', None) is not None:
-        app.state.qq_action_authorizer = QQActionAuthorizer(delivery.live_policy)
+    from .platform_registry import adapters
+    app.state.live_policy = getattr(delivery, 'live_policy', None)
+    for surface in adapters(discover=True):
+        if surface.control_plane:
+            surface.control_plane(app, store, route_table, lease, permitted, activity)
 
     @app.get('/health')
     async def health(liveness: bool = False):
@@ -627,15 +656,16 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                 if binding := binding_for(session):
                     operations = {**operations, **member_operations(binding)}
             try:
-                controls = getattr(app.state, 'qq_managed_controls', None)
-                if controls and session.target.platform == 'qq' and body.operation in controls:
+                controls = getattr(app.state, 'surface_managed_controls', {}).get(session.target.platform, {})
+                if body.operation in controls:
                     return await controls[body.operation](x_cortex_task, body.payload)
                 actions = ManagedActions(store, getattr(delivery, 'live_policy', None), delivery)
                 if body.operation == 'media.read':
                     return await actions.read_media(context, session, body.payload, operations)
                 result = actions.invoke(context, session, body.operation, body.payload, operations)
-                if controls and session.target.platform == 'qq' and body.operation == 'catalog':
-                    result['operations'].extend(await app.state.qq_managed_catalog(x_cortex_task))
+                catalog = getattr(app.state, 'surface_managed_catalogs', {}).get(session.target.platform)
+                if catalog and body.operation == 'catalog':
+                    result['operations'].extend(await catalog(x_cortex_task))
                 return result
             except PermissionError as exc:
                 code = str(exc)
@@ -645,7 +675,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             except ValueError:
                 raise HTTPException(422, detail={'code': 'invalid_operation_payload'}) from None
         from .egress.native_quote import FORWARD_DENIED, FORWARD_OPERATIONS
-        if body.operation in FORWARD_OPERATIONS and session.target.platform != 'qq':
+        if body.operation in FORWARD_OPERATIONS and not supports(session.target.platform, 'native_forward'):
             raise HTTPException(403, detail={'code': FORWARD_DENIED})
         await permitted(context,session.target,body.operation,session_id=session.session_id)
         provider=delivery.providers.get(session.target.platform)
@@ -656,7 +686,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     async def bind_c2c(body, context, source, target, request, *, delayed=False):
         template_factory=getattr(session_bindings,'template',None)
         channel_template=(template_factory(Target(target.platform,target.channel))
-            if template_factory and target.platform in {'slack','qq'} and body.destination=='new_thread' else None)
+            if template_factory and supports(target.platform, 'threads') and body.destination=='new_thread' else None)
         if delayed and channel_template and channel_template.config.get('public'):
             raise HTTPException(403, detail={'code': 'public_wakeup_target'})
         if channel_template is not None and channel_template.config.get('public'):
@@ -664,7 +694,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         matches=([channel_template] if channel_template else
             [s for s in store.route_sessions() if not s.config.get('ephemeral') and s.target==target])
         cutover_route = (route_table.route(target.platform, target.channel)
-                         if route_table and target.platform in {'slack','qq'} else None)
+                         if route_table else None)
         if (not channel_template and session_bindings and
                 ((cutover_route or {}).get('workspace_generation') or
                  any(s.config.get('workspace_generation') for s in matches))):
@@ -674,27 +704,21 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                 request.update(target_session=binding.session_id, source_turn_id=context['task_id'])
         # Core-created threads already own their exact binding;
         # the legacy router may only know the channel session.
-        if not matches and session_bindings and target.platform in {'slack','qq'}:
+        if not matches and session_bindings and supports(target.platform, 'threads'):
             session_bindings.resolve(target)
             matches=[s for s in store.route_sessions() if not s.config.get('ephemeral') and s.target==target]
-        if (target.platform=='slack' and not matches
-                and (not scoped_service or context.get('caller_service') != scoped_service)):
-            matches=[s for s in store.route_sessions() if not s.config.get('ephemeral')
-                     and s.target==Target('slack',target.channel)
-                     and (body.destination=='new_thread' or s.config.get('session_scope','channel')=='channel')]
-        if target.platform=='qq' and body.destination=='new_thread':
-            if not matches:
-                matches=[s for s in store.route_sessions() if not s.config.get('ephemeral')
-                         and s.target==Target('qq',target.channel)]
-            matches=[s for s in matches if not s.config.get('public')]
+        matches = behavior(target.platform, 'c2c_matches', store, source, target, body, matches,
+                           bool(scoped_service and context.get('caller_service') == scoped_service),
+                           default=matches)
         if len(matches)!=1:
             raise HTTPException(409,detail={'code':'c2c_target_session_not_unique_or_public'})
         if delayed:
             base = matches[0]
             if base.config.get('public'):
                 raise HTTPException(403, detail={'code': 'public_wakeup_target'})
-            if target.platform == 'qq' and base.config.get('qq_thread_mode') != 'coordinator':
-                raise HTTPException(422, detail={'code': 'new_thread_requires_qq_coordinator'})
+            error = behavior(target.platform, 'new_thread_error', base)
+            if error:
+                raise HTTPException(422, detail={'code': error})
         if body.destination=='new_thread':
             if channel_template:
                 request['channel_binding']={'target':asdict(channel_template.target),'workspace':channel_template.workspace}
@@ -702,9 +726,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                 request['template_session']=matches[0].session_id
             from .model_selection import resolve_spawn_choice,default_choice
             choice=await resolve_spawn_choice(store,matches[0],target=target,model=body.model,harness=body.harness,catalog=catalog)
-            if (choice is None and source.target.platform == target.platform == 'qq'
-                    and target.channel == source.target.channel
-                    and source.config.get('qq_thread_mode') == 'coordinator'):
+            if choice is None and behavior(target.platform, 'spawn_role', source, target):
                 from .model_roles import as_choice, role_spec
                 roles = route_table.data['model_roles'] if route_table else source.config.get('model_roles') or {}
                 role = 'worker' if 'worker' in roles else 'default'
@@ -716,46 +738,22 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         return matches[0]
 
     async def submit(body, context):
-        from .egress.native_quote import FORWARD_KEY_PREFIX, FORWARD_PART_PREFIX
-        if (body.request_key.startswith(FORWARD_KEY_PREFIX)
+        from .egress.native_quote import native_quote_prefix
+        if (native_quote_prefix(body.request_key)
                 or body.request_key.startswith(('lead-handoff:', 'lead-handoff-guide:', 'lead-handoff-human:', 'wakeup-timer:'))
-                or any(p.source.startswith(FORWARD_PART_PREFIX) for p in body.parts)):
+                or any(native_quote_prefix(p.source) for p in body.parts)):
             raise HTTPException(422, detail={'code': 'internal_output_fields_forbidden'})
         source=store.session(context['session_id'])
         origin=Target(**context['context']['default_target']) if context['context'].get('default_target') else source.target
         target=delivery.normalize_target(Target(**body.target.model_dump()) if body.target else origin)
         await permitted(context,target,body.mode)
         try:
-            # A channel is an address/configuration scope, not a recipient
-            # model conversation. Preserve retries of already-accepted jobs.
-            # Exception: in QQ coordinator mode, same-group background subthreads,
-            # linked Slack coordinator workers, and direct spawned callbacks
-            # report back directly to their coordinator root `qq:<gid>`.
-            is_semi_public_qq_root = False
-            coordinator_child = False
-            if body.mode=='c2c' and target.platform=='qq' and not target.thread and body.destination=='existing':
-                tmpl_fn=getattr(session_bindings,'template',None)
-                probe=(tmpl_fn(Target('qq',target.channel)) if tmpl_fn else None)
-                if probe is None:
-                    probe=next((s for s in store.route_sessions() if s.target==Target('qq',target.channel)),None)
-                if probe and probe.config.get('qq_thread_mode') == 'coordinator':
-                    same_group_qq_child = (
-                        source.target.platform == 'qq'
-                        and source.target.channel == target.channel
-                        and source.session_id != f'qq:{target.channel}'
-                    )
-                    linked_slack_ch = str(probe.config.get('coordinator_slack_channel') or '').strip()
-                    linked_slack_child = (
-                        source.target.platform == 'slack'
-                        and (
-                            (linked_slack_ch and source.target.channel == linked_slack_ch)
-                            or str(source.config.get('coordinator_qq_group') or '') == target.channel
-                            or str(source.config.get('c2c_parent_session_id') or '') == f'qq:{target.channel}'
-                        )
-                    )
-                    coordinator_child = bool(same_group_qq_child or linked_slack_child)
-                is_semi_public_qq_root=bool(probe and probe.config.get('semi_public') and not coordinator_child)
-            if body.mode=='c2c' and (target.platform=='slack' or is_semi_public_qq_root) and not target.thread and body.destination=='existing':
+            root_policy = {}
+            if body.mode == 'c2c' and not target.thread and body.destination == 'existing':
+                root_policy = behavior(target.platform, 'c2c_root_policy', store,
+                                       session_bindings, source, target, default={}) or {}
+            coordinator_child = root_policy.get('child', False)
+            if root_policy.get('new_thread'):
                 prior=store.db.execute('SELECT request FROM deliveries WHERE source_session=? AND request_key=?',
                     (context['session_id'],body.request_key)).fetchone()
                 prior_request=json.loads(prior['request'] or '{}') if prior is not None else None
@@ -767,7 +765,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                 prior_request=json.loads(prior['request'] or '{}') if prior is not None else None
                 if prior is not None and isinstance(prior_request,dict) and prior_request.get('destination')!='new_thread':
                     pass
-                elif (body.mode in {'display','c2c'} and target.platform in {'slack','qq'}
+                elif (body.mode in {'display','c2c'} and supports(target.platform, 'threads')
                       and not target.thread and not body.replace_message_id and not body.reply_to_message_id):
                     body=body.model_copy(update={'destination':'new_thread'})
                 else:
@@ -777,47 +775,31 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             request={'original_parts':original,'source_turn_id':context['task_id']}
             if context.get('caller_service'):request['caller_service']=context['caller_service']
             if body.source_label.strip():request['source_label']=body.source_label.strip()
+            if body.platform_options:request['platform_options']=body.platform_options
             if (body.model is not None or body.harness is not None) and (body.destination!='new_thread' or body.mode!='c2c'):
                 raise HTTPException(422,detail={'code':'model_selection_requires_new_thread'})
             if body.replace_message_id:
                 if body.mode!='display' or body.destination!='existing':
                     raise HTTPException(422,detail={'code':'replacement_requires_existing_display'})
                 request['replace_message_id']=body.replace_message_id
-            if body.qq_forward_meta is not None and not body.qq_forward:
-                raise HTTPException(422,detail={'code':'qq_forward_meta_requires_qq_forward'})
-            if any({'forward_bundle','forward','forward_reason','forward_meta'} & qq_presentation_options(part).keys() for part in parts):
-                raise HTTPException(422,detail={'code':'qq_forward_source_options_forbidden'})
             for part in parts:
                 if part.kind in {'text','markdown'} and (part.path or part.files):
                     raise HTTPException(422,detail={'code':'text_part_media_fields_forbidden'})
                 if part.kind=='diff' and part.path:
                     raise HTTPException(422,detail={'code':'diff_part_path_forbidden'})
-            if body.qq_forward:
-                if body.mode!='display' or body.destination!='existing' or target.platform!='qq' or body.replace_message_id:
-                    raise HTTPException(422,detail={'code':'qq_forward_requires_qq_display'})
-                if any(part.kind not in {'text','markdown','image'} for part in parts):
-                    raise HTTPException(422,detail={'code':'qq_forward_unsupported_part_kind'})
-                request['qq_forward']=True
-                forward_meta=normalize_qq_forward_meta(body.qq_forward_meta)
-                if forward_meta:
-                    request['qq_forward_meta']=forward_meta
+            surface = activate(target.platform)
+            for field in surface.legacy_send_fields if surface else ():
+                if field in body.platform_options:
+                    request[field] = body.platform_options[field]
             if body.reply_to_message_id:
                 if body.mode!='display' or body.destination!='existing':
                     raise HTTPException(422,detail={'code':'reply_to_requires_existing_display'})
                 request['reply_to_message_id']=str(body.reply_to_message_id).strip()
-            elif (
-                body.mode=='display'
-                and body.destination=='existing'
-                and target.platform=='qq'
-                and target.thread
-                and not body.qq_forward
-                and not str(target.thread).strip().startswith(('c2c-','sched-'))
-                and not all(is_markdown_image_part(part) for part in parts)
-            ):
+            elif behavior(target.platform, 'implicit_reply', body, target, parts):
                 request['reply_to_message_id']=str(target.thread).strip()
                 request['implicit_reply_to']=True
             if body.destination=='new_thread':
-                if body.mode not in {'c2c','display'} or target.platform not in {'slack','qq'}:
+                if body.mode not in {'c2c','display'} or not supports(target.platform, 'threads'):
                     raise HTTPException(422,detail={'code':'new_thread_requires_slack_c2c'})
                 request={**request,'destination':'new_thread','requested_target':asdict(target),
                          'title':body.title,'original_parts':original,'source_turn_id':context['task_id']}
@@ -860,120 +842,23 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     @app.post('/cortex/v1/send', status_code=202)
     async def send(body:SendBody, request:Request, x_cortex_task:str|None=Header(None)):
         context = authenticated(request, x_cortex_task)
+        target = Target(**body.target.model_dump()) if body.target else store.session(context['session_id']).target
+        try:
+            options = validate_surface_send_options(body, target)
+        except ValueError as exc:
+            raise HTTPException(422, detail={'code': str(exc)}) from exc
+        body = body.model_copy(update={'platform_options': options})
         if scoped_service and context.get('caller_service') == scoped_service:
-            if not scoped_message_producer.allows_send(body, slack_channel=producer_scope['slack_channel'],
-                                                       qq_group=producer_scope['qq_group']):
+            if not scoped_message_producer.allows_send(body, **producer_scope):
                 raise HTTPException(403, detail={'code': producer_scope.get('denied_code', 'scoped_message_forbidden')})
             return await submit(body, context)
-        from .preferences.notify import destination, SERVICE
-        from .service_client import DEFAULT_CONFIG
-        key = re.fullmatch(r'(?:learning-feed-root:\d{4}-\d{2}-\d{2}|preference-log-root:\d{4}-\d{2}-\d{2}|pref-change:rev[1-9][0-9]*)',
-                           body.request_key)
-        target = Target(**body.target.model_dump()) if body.target else None
         from .service_auth import restricted_c2c_allowed
         scope = service_specs.get(context.get('caller_service'), {}).get('restricted_c2c')
         if scope is not None and not restricted_c2c_allowed(scope, body, target):
             raise HTTPException(403, detail={'code': 'restricted_service_c2c_forbidden'})
-        if not key and context.get('caller_service') != SERVICE:
-            return await submit(body, context)
-        root_cfg = service_auth.config
-        config_path = root_cfg.get('config_file') or (
-            Path(root_cfg['state_dir']) / 'config.json' if root_cfg.get('state_dir') else DEFAULT_CONFIG
-        )
-        feed_target, daily_log = destination(config_path)
-        old_root = body.request_key.startswith('learning-feed-root:')
-        new_root = body.request_key.startswith('preference-log-root:')
-        key = key and not ((old_root and daily_log) or (new_root and not daily_log))
-        in_feed = target and (target.platform, target.channel) == (feed_target['platform'], feed_target['channel'])
-        if (in_feed and key) or context.get('caller_service') == SERVICE:
-            if not (key and in_feed and body.mode == 'display' and
-                    bool(target.thread) == body.request_key.startswith('pref-change:') and
-                    body.destination == 'existing' and not any((
-                        body.title, body.model, body.harness, body.replace_message_id,
-                        body.reply_to_message_id, body.qq_forward, body.qq_forward_meta,
-                    )) and all(part.kind in {'text', 'markdown'} for part in body.parts)):
-                raise HTTPException(403, detail={'code': 'invalid_preference_notification'})
-            # Validate the original lease/producer before assigning one durable
-            # identity shared by live writes and later credential-based retries.
-            if context.get('caller_service') not in (None, SERVICE):
-                raise HTTPException(403, detail={'code': 'invalid_preference_notification_producer'})
-            await permitted(context, target, 'display')
-            from .service_auth import Principal
-            context = service_context(Principal(SERVICE, {'default_target': feed_target}))
+        for select_context in send_context_callbacks:
+            context = await select_context(site_api, body, context)
         return await submit(body, context)
-
-    def integration_owner(context):
-        from .events.subscriptions import current_session
-        from .slack_identity import owner_integration_turn
-        try:
-            source = current_session(store, context['session_id'])
-        except KeyError:
-            raise HTTPException(403, detail={'code': 'integration_requires_owner'}) from None
-        if (context.get('caller_service') or context['context'].get('public')
-                or source.config.get('public') or source.config.get('semi_public')
-                or source.config.get('companion')
-                or not owner_integration_turn(store, source, context['task_id'])):
-            raise HTTPException(403, detail={'code': 'integration_requires_owner'})
-        return source
-
-    def integration_context(request, token):
-        if service_credential(request.headers) is not None:
-            raise HTTPException(403, detail={'code': 'integration_requires_owner'})
-        return lease(token)
-
-    @app.post('/cortex/v1/integrate/submit', status_code=202)
-    async def integrate_submit(body:IntegrateSubmitBody, request:Request, x_cortex_task:str|None=Header(None)):
-        from . import integration as _integration
-        context = integration_context(request, x_cortex_task)
-        source = integration_owner(context)
-        origin = Target(**context['context']['default_target']) if context['context'].get('default_target') else source.target
-        canonical_origin = delivery.normalize_target(origin)
-        registry_path = Path(os.environ.get('CORTEX_INTEGRATION_REGISTRY') or _integration.DEFAULT_REGISTRY)
-        config_path = Path(os.environ.get('CORTEX_CONFIG_PATH') or _integration.DEFAULT_CONFIG)
-        try:
-            job_status = await asyncio.to_thread(
-                _integration.enqueue_submission,
-                registry_path,
-                name=body.deployment_target,
-                repository=body.repository,
-                commit=body.commit,
-                source_session=source.session_id,
-                source_turn_id=context['task_id'],
-                caller_service=context.get('caller_service'),
-                source_target=asdict(canonical_origin),
-                task_sources=body.task_sources,
-                evidence=body.evidence,
-                note=body.note,
-                request_key=body.request_key,
-                escalate=body.escalate,
-            )
-            trigger = await asyncio.to_thread(
-                _integration.trigger_queue_runner,
-                registry_path,
-                body.deployment_target,
-                config_path=config_path,
-            )
-            if not trigger.get('triggered'):
-                store.incident(
-                    'integration-runner:' + body.deployment_target,
-                    {'code': 'integration_runner_trigger_failed', 'detail': str(trigger.get('detail') or trigger)},
-                )
-                raise HTTPException(503, detail={'code': 'integration_runner_unavailable', 'runner': trigger, 'job_id': job_status['job_id']})
-            return {**job_status, 'runner': trigger}
-        except ValueError as exc:
-            raise HTTPException(409 if 'request_key' in str(exc) else 422, detail={'code': str(exc)}) from exc
-
-    @app.get('/cortex/v1/integrate/status/{job_id}')
-    async def integrate_status(job_id:str, request:Request, x_cortex_task:str|None=Header(None)):
-        from . import integration as _integration
-        context = integration_context(request, x_cortex_task)
-        source = integration_owner(context)
-        registry_path = Path(os.environ.get('CORTEX_INTEGRATION_REGISTRY') or _integration.DEFAULT_REGISTRY)
-        status_row = await asyncio.to_thread(_integration.get_job_status, registry_path, job_id,
-                                             source_session=source.session_id)
-        if status_row is None:
-            raise HTTPException(404, detail={'code': 'integration_job_not_found'})
-        return status_row
 
     @app.post('/cortex/v1/capability-failure', status_code=202)
     async def capability_failure(request:Request,x_cortex_task:str|None=Header(None)):
@@ -1014,9 +899,10 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
              'restricted_c2c' in service_specs.get(context.get('caller_service'), {}))
                 and row['source_session'] != context['session_id']):
             raise HTTPException(404, detail={'code':'delivery_not_found'})
-        from .egress.native_quote import FORWARD_KEY_PREFIX
-        if row['request_key'].startswith(FORWARD_KEY_PREFIX):
-            identify = getattr(delivery.providers.get('qq'), 'native_quote_caller', None)
+        from .egress.native_quote import native_quote_prefix
+        prefix = native_quote_prefix(row['request_key'])
+        if prefix:
+            identify = getattr(delivery.providers.get(row['target']['platform']), 'native_quote_caller', None)
             if not identify:
                 raise HTTPException(404, detail={'code': 'delivery_not_found'})
             try:
@@ -1024,7 +910,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             except HTTPException as exc:
                 raise HTTPException(404, detail={'code': 'delivery_not_found'}) from exc
             if (row['source_session'] != origin.session_id
-                    or not row['request_key'].startswith(FORWARD_KEY_PREFIX + origin.actor + ':')
+                    or not row['request_key'].startswith(prefix + origin.actor + ':')
                     or Target(**row['target']) != origin.target):
                 raise HTTPException(404, detail={'code': 'delivery_not_found'})
         source = store.session(context['session_id'])
@@ -1049,8 +935,8 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             await asyncio.sleep(.1)
             authenticated(request,x_cortex_task)
             row = store.delivery(delivery_id)
-        from .egress.native_quote import FORWARD_KEY_PREFIX
-        if wait > 0 and row['request_key'].startswith(FORWARD_KEY_PREFIX):
+        from .egress.native_quote import native_quote_prefix
+        if wait > 0 and native_quote_prefix(row['request_key']):
             row = await visible(delivery_id, authenticated(request,x_cortex_task))
         recovery_request=json.loads(row['request']) if row.get('request') else None
         if isinstance(recovery_request,dict):
@@ -1110,9 +996,11 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             # Deny before lookup, including nonexistent IDs.
             raise HTTPException(403, detail={'code': 'context_session_isolation'})
         target = await context_session(sid, token, operation)
-        if target.target.platform == 'slack' and route_table is not None:
-            from .context_rebuild.control import with_slack_route
-            target = with_slack_route(target, route_table.slack_context_policy(target.target.channel))
+        if route_table is not None:
+            from .context_rebuild.control import with_surface_route
+            target = with_surface_route(
+                target, route_table.context_policy(target.target.platform, target.target.channel),
+            )
         return target, restricted
 
     @app.get('/cortex/v1/context/status')
@@ -1124,7 +1012,6 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         result, _ = await status(store, session)
         if restricted:
             return {k: result[k] for k in ('input_tokens', 'peak_input_tokens', 'turns_since_reset',
-                     'total_turns', 'episode_turns', 'rebuild_count', 'snapshot_bytes', 'snapshot_over_target',
                      'active_watches_count', 'pending_rebuild', 'recommended_action')}
         return result
 
@@ -1135,14 +1022,14 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         from .model_selection import default_choice, resolve_source_model_choice
         ctx = lease(x_cortex_task)
         source = store.session(ctx['session_id'])
-        if (source.target.platform != 'slack' or not source.target.thread or is_context_exempt(source)
+        if (not supports(source.target.platform, 'lead_handoff') or not source.target.thread or is_context_exempt(source)
                 or any(source.config.get(k) for k in ('public', 'semi_public', 'ephemeral', 'observation'))):
             raise HTTPException(409, detail={'code': 'lead_handoff_unavailable'})
-        target = delivery.normalize_target(Target('slack', body.channel or source.target.channel))
+        target = delivery.normalize_target(Target(source.target.platform, body.channel or source.target.channel))
         await permitted(ctx, target, 'c2c')
         cross = target.channel != source.target.channel
         template = session_bindings.template(target) if cross and session_bindings else source if not cross else None
-        route = route_table.slack_context_policy(target.channel) if route_table else {}
+        route = route_table.context_policy(target.platform, target.channel) if route_table else {}
         if (template is None or template.workspace != source.workspace or route.get('disabled')
                 or any(template.config.get(k) or route.get(k)
                        for k in ('public', 'semi_public', 'ephemeral', 'observation'))):
@@ -1297,10 +1184,10 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         origin = Target(**default) if default else session.target
         target = delivery.normalize_target(Target(out.target.platform, out.target.channel) if out.target
                                            else Target(origin.platform, origin.channel))
-        if target.platform not in {'slack', 'qq'} or target.platform not in delivery.providers or not target.channel:
+        if not supports(target.platform, 'threads') or target.platform not in delivery.providers or not target.channel:
             raise ValueError('unsupported_new_thread_target')
-        from .preferences.notify import SERVICE as preference_service
-        if ctx.get('caller_service') and ctx['caller_service'] in (scoped_service, preference_service):
+        if ctx.get('caller_service') and (ctx['caller_service'] == scoped_service or
+                plugin_registry.call(auth_config, 'deny_thread_timer', ctx, default=False)):
             raise HTTPException(403, detail={'code': 'scoped_message_forbidden'})
         from .service_auth import restricted_c2c_allowed
         scope = service_specs.get(ctx.get('caller_service'), {}).get('restricted_c2c')
@@ -1374,8 +1261,9 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             try:
                 child_session = store.session(watch_sid)
             except KeyError as exc:
-                if target_session.target.platform == 'qq' and watch_sid.startswith('c2c-'):
-                    candidate_sid = f'qq:{target_session.target.channel}:s:{watch_sid}'
+                candidate_sid = behavior(target_session.target.platform, 'child_session_id',
+                                         target_session.target, watch_sid, default=watch_sid)
+                if candidate_sid != watch_sid:
                     try:
                         child_session = store.session(candidate_sid)
                         watch_sid = candidate_sid
@@ -1681,4 +1569,8 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             record_media(store,context,caller,result)
         return result
 
+    site_api = plugin_registry.HttpServices(store, delivery, auth_config, lease, service_context, permitted)
+    send_context_callbacks = plugin_registry.callbacks(auth_config, 'send_context')
+    for router_for in plugin_registry.callbacks(auth_config, 'http'):
+        app.include_router(router_for(site_api))
     return app

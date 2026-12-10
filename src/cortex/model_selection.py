@@ -137,10 +137,11 @@ def apply_choice(session, route, *, bind=False):
 def qq_group_dialogue(session):
     """Only group-facing persistent QQ conversations, not isolated work scopes."""
     target = session.target
-    if target.platform != 'qq' or any(session.config.get(key) for key in
+    from .platform_registry import supports
+    if not supports(target.platform, 'group_dialogue') or any(session.config.get(key) for key in
             ('ephemeral', 'public', 'execution_scope', 'hidden_c2c', 'scheduled_isolated', 'observation')):
         return False
-    root = 'qq:' + target.channel
+    root = target.platform + ':' + target.channel
     return session.session_id == (root + ':s:' + target.thread if target.thread else root)
 
 
@@ -330,7 +331,9 @@ _SHORT_ALIAS_SHAPES = {
     '4': re.compile(r'gemini-(?:4)-hydrogen-medium'),
     '3.8f': re.compile(r'gemini-\d+(?:\.\d+)*-neon-medium'),
 }
-SUPPORTED_HARNESSES = ('codex', 'agy', 'dsh', 'claude')
+from .harness_registry import names as harness_names
+
+SUPPORTED_HARNESSES = harness_names()
 from cortex_harness.dsh_provider import DEFAULT_DSH_MODEL
 DSH_MODELS = (DEFAULT_DSH_MODEL, 'deepseek-chat', 'deepseek-reasoner')
 
@@ -533,6 +536,7 @@ def default_harness_choice(store, session, target, harness):
         route.setdefault('model', (cfg.get('model') if session.harness == 'codex' else None) or 'default')
     elif harness == 'claude':
         route.setdefault('model', 'default')  # Claude CLI resolves its native default.
+    route.setdefault('model', 'default')
     route['backend'] = harness
     return route
 

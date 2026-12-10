@@ -8,6 +8,7 @@ from uuid import uuid4
 from cortex.routes import generation_key
 from cortex.paths import resolve_codex_executable
 from cortex.contracts import Session, Target
+from cortex.extensions import configured_bindings
 from cortex.model_selection import refresh_model
 from cortex_harness.dsh_provider import DEFAULT_DSH_MODEL
 from cortex.native_bindings import assemble_session, binding_environment
@@ -542,7 +543,7 @@ def _enrich_qq_session_config(
             }
         cfg['environment'] = cfg.get('harnesses', {}).get(base.harness, {}).get('environment', cfg.get('environment', {}))
     # Only this host context provider receives its configuration.
-    cfg['extensions'] = {name: value for name, value in root.get('extensions', {}).items()
+    cfg['extensions'] = {name: value for name, value in configured_bindings(root).items()
                          if name in {'qq.context', 'task.published-service'}}
     for field in ('group_behavior', 'workspace_tuning'):
         spec = getattr(config, field)

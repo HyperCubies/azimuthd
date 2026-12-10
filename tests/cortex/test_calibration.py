@@ -5,17 +5,17 @@ from pathlib import Path
 
 import pytest
 
-from cortex.calibration.engine import Dialogue
-from cortex.calibration.isolation import mark_native, separate
-from cortex.calibration.overlay import compile_entry, compile_profile
-from cortex.calibration.persistence import change
-from cortex.calibration.runner import build_runner
-from cortex.calibration.schema import MAX_ROUNDS, decode, examine, render_card
+from cortex_plugins.calibration.engine import Dialogue
+from cortex.native_actor_affinity import mark_native, separate
+from cortex_plugins.calibration.overlay import compile_entry, compile_profile
+from cortex_plugins.calibration.persistence import change
+from cortex_plugins.calibration.runner import build_runner
+from cortex_plugins.calibration.schema import MAX_ROUNDS, decode, examine, render_card
 from cortex.cli import main
 from cortex.contracts import Part, Session, Target, TurnResult
 from cortex.egress import Egress
 from cortex.instructions.policy_packs import render_policy_packs, resolve_policy_packs
-from cortex.preferences import profiles
+from cortex_plugins.preferences import profiles
 from cortex.prompts import build_plan_async, build_plan_sync
 from cortex.store import Store
 from cortex_slack.ingress import SlackIngress
@@ -132,13 +132,6 @@ async def test_profiles_and_live_plan_are_actor_scoped(tmp_path):
     isolated = replace(session, config={**cfg, "isolated_context": True})
     assert "[user:" not in build_plan_sync(isolated, actor="U2").get("profile_preferences").text
 
-    from cortex.learning.preference_dreaming import apply_dream_plan
-    before = profiles.load(cfg["profile_preferences_file"])["users"]
-    apply_dream_plan(cfg["profile_preferences_file"], {"operations": [
-        {"kind": "promote_upward", "scope": "global", "block_id": "shared-note", "hot_text": "Keep replies readable."}
-    ]}, cfg=cfg, learning_root=tmp_path / "learning", backup_dir=tmp_path / "backups")
-    assert profiles.load(cfg["profile_preferences_file"])["users"] == before
-
     mark_native(store, "mock", "old", "U1")
     store.consumed(box.turn_id, [box.items[0].item_id])
     delivery = Egress(store).finish(box.turn_id, TurnResult((Part("text", text="shared result"),), "reply", "old"))
@@ -154,7 +147,7 @@ async def test_profiles_and_live_plan_are_actor_scoped(tmp_path):
 
 @pytest.mark.parametrize("already_running", [False, True])
 def test_neutral_inputs_share_box_and_steer_prefix(tmp_path, already_running):
-    from cortex.calibration.isolation import turn_actor
+    from cortex.native_actor_affinity import turn_actor
 
     target = Target("slack", "C1", "1.0")
     store = Store(":memory:")

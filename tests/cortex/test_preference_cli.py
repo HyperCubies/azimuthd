@@ -1,13 +1,15 @@
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
 from cortex import cli
-from cortex.dreaming.local_runner import LocalDreamingRunner
+from cortex_plugins.dreaming.local_runner import LocalDreamingRunner
 from cortex.memory_domain import Address, Edit, Plan, PreferenceTransaction
-from cortex.preferences import cli as preference_cli, profiles
-from cortex.preferences.cold_ledger import empty_ledger, rule_key
-from cortex.preferences.legacy_cli_store import LegacyStore
+from cortex_plugins.preferences import cli as preference_cli, profiles
+from cortex_plugins.preferences.cold_ledger import ProfileLedger, empty_ledger, rule_key
 
 
 def call(capsys, root, *args):
@@ -137,9 +139,9 @@ def test_legacy_round_trip_and_runtime_schema(tmp_path, capsys):
 
 def test_legacy_external_channel_id_and_recovery(tmp_path, capsys, monkeypatch):
     path = legacy_fixture(tmp_path, channel='adapter-room')
-    store = LegacyStore(path)
-    from cortex.preferences import legacy_cli_store
-    write_json = legacy_cli_store.write_json
+    store = ProfileLedger(path)
+    from cortex_plugins.preferences import cold_ledger
+    write_json = cold_ledger.write_json
 
     def interrupt(path_to_write, data):
         if path_to_write == path:
@@ -147,7 +149,7 @@ def test_legacy_external_channel_id_and_recovery(tmp_path, capsys, monkeypatch):
         return write_json(path_to_write, data)
 
     with monkeypatch.context() as patch:
-        patch.setattr(legacy_cli_store, 'write_json', interrupt)
+        patch.setattr(cold_ledger, 'write_json', interrupt)
         with pytest.raises(SystemExit):
             call(capsys, path, 'set', '--scope', 'channel:adapter-room', '--key', 'two', '--text', 'prepared')
     assert 'simulated power loss' in capsys.readouterr().err
@@ -161,6 +163,52 @@ def test_legacy_external_channel_id_and_recovery(tmp_path, capsys, monkeypatch):
         call(capsys, path, 'set', '--key', 'two', '--text', 'must not reach the journal')
     assert 'unsafe_config_permissions' in capsys.readouterr().err
     assert not store.pending.exists() and json.loads(path.read_text())['revision'] == 3
+
+
+def test_high_revision_profile_round_trip(tmp_path, capsys):
+    path = legacy_fixture(tmp_path)
+    hot = json.loads(path.read_text())
+    hot['revision'] = 1183
+    path.write_text(json.dumps(hot))
+    cold_path = path.with_name('profile-preferences-cold.json')
+    cold = json.loads(cold_path.read_text())
+    cold['hot_revision'] = 1183
+    cold_path.write_text(json.dumps(cold))
+    assert call(capsys, path, 'set', '--scope', 'tag:work', '--key', 'one',
+                '--text', 'changed', '--why', 'synthetic')['revision'] == 1184
+    entry, = call(capsys, path, 'show', 'changed')['entries']
+    assert entry['cold_history'][0]['value']['text'] == 'prior text'
+    assert call(capsys, path, 'rollback', '--to', '1183')['revision'] == 1185
+    entry, = call(capsys, path, 'show', 'prior text')['entries']
+    assert entry['text'] == 'prior text'
+    assert json.loads(cold_path.read_text())['hot_revision'] == 1185
+
+
+def test_high_revision_profile_installed_cli(tmp_path):
+    installed = os.environ.get('AZIMUTH_TEST_INSTALLED_PATH')
+    if not installed:
+        pytest.skip('installed wheel path was not supplied')
+    path = legacy_fixture(tmp_path)
+    hot = json.loads(path.read_text())
+    hot['revision'] = 1183
+    path.write_text(json.dumps(hot))
+    cold_path = path.with_name('profile-preferences-cold.json')
+    cold = json.loads(cold_path.read_text())
+    cold['hot_revision'] = 1183
+    cold_path.write_text(json.dumps(cold))
+    env = {**os.environ, 'PYTHONPATH': installed}
+
+    def run(*args):
+        result = subprocess.run([sys.executable, '-m', 'cortex.cli', 'pref', *args,
+                                 '--root', str(path), '--json'], cwd=tmp_path,
+                                env=env, text=True, capture_output=True, check=True)
+        return json.loads(result.stdout)
+
+    assert run('set', '--scope', 'tag:work', '--key', 'one', '--text', 'changed')['revision'] == 1184
+    assert run('show', 'changed')['entries'][0]['cold_history'][0]['value']['text'] == 'prior text'
+    assert run('rollback', '--to', '1183')['revision'] == 1185
+    assert run('show', 'prior text')['entries'][0]['text'] == 'prior text'
+    assert json.loads(cold_path.read_text())['hot_revision'] == 1185
 
 
 def test_human_text_and_argument_help(tmp_path, capsys):

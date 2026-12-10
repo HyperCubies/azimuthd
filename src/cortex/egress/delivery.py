@@ -12,27 +12,12 @@ import time
 from ..store import dumps, sqlite_busy, without_busy_wait
 
 from ..contracts import CortexError, Part, ReadbackPending, Target, part_media_paths
-from ..rendering import is_markdown_image_part
 from ..transport import media_boundary
+from ..platform_registry import activate, behavior, supports
 
 # Several backoff cycles for eventual consistency, below the 900s production
 # backlog alarm. This is not a TTL on queued work or known-safe write retries.
 UNCERTAIN_RETRY_WINDOW = 300
-
-
-def _slack_work_thread_parts(parts):
-    """Keep the persisted parts intact for Inbox, retries, and provenance."""
-    if len(parts) < 2 or not parts[1].text.startswith('[Verified Cortex inter-agent message'):
-        return parts
-    root, header, *body = parts
-    body = [replace(part, kind='markdown') if part.kind == 'text' else part for part in body]
-    source = header.text.partition('\n')[2].removeprefix('Source session: ')
-    metadata = '_Cortex 工作派单 · 来源：' + source + '_'
-    if body and body[0].kind in {'text', 'markdown'}:
-        body[0] = replace(body[0], text=metadata+'\n\n'+body[0].text)
-    else:
-        body.insert(0, Part('markdown', text=metadata))
-    return (root, *body)
 
 
 class Delivery:
@@ -78,7 +63,7 @@ class Delivery:
         if delivery.get('mode') != 'c2c':
             with self.store.tx():
                 request={**request,'thread_bound':True}
-                if request.get('slack_native_fork') or request.get('platform_bind_root'):
+                if behavior(target.platform, 'bind_display_root', request, default=bool(request.get('platform_bind_root'))):
                     from ..platform_registry import activate
                     bind_root = getattr(activate(target.platform), 'bind_root', None)
                     if not bind_root:
@@ -118,32 +103,14 @@ class Delivery:
         if (not request.get('lead_handoff') and delivery.get('mode') == 'c2c' and source_sid and source_sid != fresh.session_id
                 and not source_sid.startswith('companion:') and not fresh.config.get('c2c_parent_session_id')):
             extra_cfg['c2c_parent_session_id'] = source_sid
-        if delivery.get('mode') == 'c2c' and target.platform == 'slack' and source_sid and not source_sid.startswith('companion:'):
+        if delivery.get('mode') == 'c2c' and source_sid and not source_sid.startswith('companion:'):
             try:
                 source_sess = self.store.session(source_sid)
             except KeyError:
                 source_sess = None
             if source_sess is not None:
-                src_cfg = source_sess.config or {}
-                coord_gid = None
-                if (
-                    source_sess.target.platform == 'qq'
-                    and src_cfg.get('qq_thread_mode') == 'coordinator'
-                    and str(src_cfg.get('coordinator_slack_channel') or '').strip() == target.channel
-                ):
-                    coord_gid = source_sess.target.channel
-                elif (
-                    source_sess.target.platform == 'slack'
-                    and source_sess.target.channel == target.channel
-                    and src_cfg.get('coordinator_slack_worker')
-                    and src_cfg.get('coordinator_qq_group')
-                ):
-                    coord_gid = str(src_cfg['coordinator_qq_group']).strip() or None
-                if coord_gid:
-                    if not fresh.config.get('coordinator_qq_group'):
-                        extra_cfg['coordinator_qq_group'] = coord_gid
-                    if not fresh.config.get('coordinator_slack_worker'):
-                        extra_cfg['coordinator_slack_worker'] = True
+                extra_cfg.update(behavior(target.platform, 'spawn_config', source_sess,
+                                          fresh, target, default={}))
         if str(target.thread or '').startswith('c2c-') and not fresh.config.get('hidden_c2c'):
             extra_cfg['hidden_c2c'] = True
         raw_title = str(request.get('title') or '').strip()
@@ -220,16 +187,14 @@ class Delivery:
     async def _should_hide_c2c_push(self, delivery, target, provider, target_session):
         if delivery['mode'] != 'c2c':
             return False
-        # Owner currently treats every channel of this Slack workspace as
-        # private, independently of Slack's native public/member flags.
-        if target.platform == 'slack':
+        if supports(target.platform, 'private_c2c_push'):
             return False
         cfg = target_session.config if target_session else {}
         if (
             cfg.get('public')
             or cfg.get('semi_public')
             or cfg.get('hidden_c2c')
-            or cfg.get('qq_thread_mode') == 'coordinator'
+            or behavior(target.platform, 'hide_c2c_push', target, target_session)
             or str(target.thread or '').startswith('c2c-')
         ):
             return True
@@ -247,9 +212,16 @@ class Delivery:
         provider = self.providers.get(target.platform)
         planned=();original=();plan_committed=False;session=None;writing=False
         ordinal=None;operation='prepare'; boundary_token=None; write_guard=None
+        validated_target = None
         try:
             request=json.loads(delivery['request']) if delivery.get('request') else None
-            if (delivery['mode'] == 'c2c' and target.platform == 'slack' and
+            validate = getattr(provider, 'validate_target', None)
+            if validate and any(row['receipt'] for row in delivery['receipts']):
+                # Reconcile existing native writes before resolving a possibly
+                # missing legacy Core binding. Preserve their uncertainty.
+                await validate(target, receipts=[row['receipt'] for row in delivery['receipts']])
+                validated_target = target
+            if (delivery['mode'] == 'c2c' and supports(target.platform, 'pin_c2c_thread') and
                     not (isinstance(request, dict) and request.get('destination') == 'new_thread') and
                     not delivery['target_item']):
                 from ..lead_handoff import pin_delivery
@@ -270,7 +242,7 @@ class Delivery:
             opening=(isinstance(request,dict) and request.get('destination')=='new_thread'
                      and not request.get('thread_bound'))
             validate=getattr(provider,'validate_target',None)
-            if validate:
+            if validate and target != validated_target:
                 # Native address checks belong to the IM adapter, before any
                 # provenance/body/file write. A new thread starts with a root
                 # channel message; its confirmed receipt supplies the address.
@@ -297,7 +269,7 @@ class Delivery:
             timer_opening = opening and request.get('system_notice') == 'wakeup_timer'
             if timer_opening:
                 if (c2c_probe is None or c2c_probe.config.get('public')
-                        or (target.platform == 'qq' and c2c_probe.config.get('qq_thread_mode') != 'coordinator')):
+                        or behavior(target.platform, 'new_thread_error', c2c_probe)):
                     raise CortexError('timer_target_binding_changed', category='routing')
                 if root := request.get('same_workspace_root'):
                     if (str(Path(c2c_probe.workspace).resolve()) != root
@@ -319,45 +291,43 @@ class Delivery:
                         self.store.db.execute('INSERT OR IGNORE INTO wakeup_origins(delivery_id,brief) VALUES(?,?)',
                                               (delivery_id, content))
             hide_c2c_push = await self._should_hide_c2c_push(delivery, target, provider, c2c_probe) if delivery['mode'] == 'c2c' else False
+            surface = activate(target.platform)
             if not delivery['prepared']:
-                from .audience import Audience, project_human, visibility
-                from ..rendering import normalize_qq_forward_meta
                 session=replace(self.store.session(delivery['source_session']),target=target)
+                presentation = surface.prepare_delivery(request) if surface and surface.prepare_delivery and isinstance(request, dict) else {}
                 root_cfg=getattr(provider,'root_config',None) or {}
                 fallback_renderer=self.renderer_url or root_cfg.get('renderer_url')
                 if not fallback_renderer and root_cfg.get('onboarding_preset'):
                     from ..rendering.runtime import managed_url
                     fallback_renderer = managed_url(root_cfg)
                 fallback_state_dir=self.state_dir or root_cfg.get('state_dir')
-                if (fallback_renderer and not session.config.get('renderer_url')) or (fallback_state_dir and not session.config.get('artifact_dir')) or (isinstance(request,dict) and (request.get('qq_forward') or request.get('qq_forward_meta'))):
+                if (fallback_renderer and not session.config.get('renderer_url')) or (fallback_state_dir and not session.config.get('artifact_dir')) or presentation.get('session_config'):
                     cfg=dict(session.config)
                     if fallback_renderer and not cfg.get('renderer_url'):
                         cfg['renderer_url']=fallback_renderer
                     if fallback_state_dir and not cfg.get('artifact_dir'):
                         cfg['artifact_dir']=str(Path(fallback_state_dir)/'artifacts'/session.session_id.replace('/','_'))
-                    if isinstance(request,dict) and request.get('qq_forward'):
-                        cfg['_delivery_qq_forward']=True
                     session=replace(session,config=cfg)
+                if presentation.get('session_config'):
+                    session = replace(session, config={**session.config, **presentation['session_config']})
                 original=tuple(Part(**p) for p in delivery['parts'])
-                visible = (_slack_work_thread_parts(original)
-                           if target.platform == 'slack' and new_thread_req and delivery['mode'] == 'c2c'
-                           else original)
-                if timer_opening and target.platform == 'slack' and c2c_probe.config.get('semi_public'):
-                    # A native root is needed for the Slack thread; the work
-                    # brief belongs in the agent Inbox, not in the shared IM.
-                    visible = (original[0],)
+                visible = behavior(target.platform, 'visible_work_parts', original,
+                                   new_thread_req, delivery['mode'], timer_opening,
+                                   c2c_probe, default=original)
                 if isinstance(request, dict) and request.get('lead_forwarded_from'):
                     visible = (Part('markdown', text=f"接棒转发：[原主导帖]({request['lead_forwarded_from']})"), *visible)
                 if not hide_c2c_push:
                     audience_session = source_session if source_session.target == target else c2c_probe
                     if audience_session is None and self.session_bindings:
                         audience_session = self.session_bindings.template(target)
-                    meta = normalize_qq_forward_meta(request['qq_forward_meta']) if (
-                        isinstance(request, dict) and request.get('qq_forward_meta')) else None
-                    visible, meta = project_human(
-                        visible, meta, Audience(target, source_session.target, visibility(audience_session)))
+                    meta = presentation.get('meta')
+                    prepare_human = surface.prepare_human if surface else None
+                    if prepare_human:
+                        visible, meta = prepare_human(
+                            visible, meta, (visible, meta, target, source_session.target, audience_session))
                     if meta:
-                        session = replace(session, config={**session.config, '_delivery_qq_forward_meta': meta})
+                        options = behavior(target.platform, 'presentation_meta_config', meta, default={})
+                        session = replace(session, config={**session.config, **options})
                 forced=isinstance(request,dict) and request.get('legacy_reconstruction')=='markdown_images_full'
                 transform=getattr(provider,'prepare_parts',None)
                 planned=original if hide_c2c_push else (await transform(target,visible,session=session,force_markdown_images=forced) if transform and not (isinstance(request,dict) and request.get('replace_message_id')) else visible)
@@ -405,16 +375,17 @@ class Delivery:
                 deadline = previous.get('uncertain_deadline')
                 key = f'{delivery_id}:{i}'
                 receipt = saved['receipt']
-                fork_root = i == 0 and isinstance(request, dict) and request.get('slack_native_fork')
+                fork_root = i == 0 and behavior(target.platform, 'fork_root_readback', request, default=False)
                 if fork_root:
                     receipt = {**receipt, 'reconcile_only_after_post':True}
                 if i==0 and isinstance(request,dict) and request.get('replace_message_id'):
                     receipt={**receipt,'replace_message_id':request['replace_message_id']}
                 if (i == 0 and isinstance(request, dict) and request.get('reply_to_message_id')
                         and 'reply_to_message_id' not in receipt
-                        and not (request.get('implicit_reply_to') and is_markdown_image_part(part))):
+                        and not (request.get('implicit_reply_to') and surface and surface.is_markdown_image
+                                 and surface.is_markdown_image(part))):
                     receipt = {'reply_to_message_id': str(request['reply_to_message_id']), **receipt}
-                elif i > 0 and new_thread and delivery.get('mode') == 'display' and target.platform == 'qq' and target.thread and 'reply_to_message_id' not in receipt:
+                elif i > 0 and new_thread and delivery.get('mode') == 'display' and supports(target.platform, 'reply_anchor') and target.thread and 'reply_to_message_id' not in receipt:
                     receipt = {'reply_to_message_id': str(target.thread), **receipt}
                 checkpoint = lambda value, ordinal=i: self.store.checkpoint(delivery_id, ordinal, value)
                 # On first send no readback is necessary; on recovery check first.
@@ -526,14 +497,14 @@ class Delivery:
                     else:
                         payload=(original.get('legacy_c2c_input') if isinstance(original,dict) else None) or delivery['parts']
                     from ..source_events import admit
-                    from ..slack_identity import C2C_PROVENANCES, delivery_provenance
+                    from ..actor_trust import C2C_PROVENANCES, delivery_provenance
                     sctx = {'delivery_id': delivery_id, 'source_session': delivery['source_session']}
                     req = original if isinstance(original, dict) else {}
                     for key in ('system_notice', 'caller_service'):
                         if req.get(key):
                             sctx[key] = req[key]
                     owner = target_session.config.get('owner_user_id')
-                    if target.platform == 'slack' and owner:
+                    if supports(target.platform, 'owner_speaker_boundary') and owner:
                         sctx['owner_user_id'] = owner
                     if payload:
                         with self.store.tx():

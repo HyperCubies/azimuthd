@@ -118,9 +118,17 @@ class DependencyGraph:
             pending.extend('.'.join(bits[:n]) for n in range(1, len(bits)))
         return frozenset(paths)
 
+    @lru_cache(maxsize=8)
+    def harness_entries(self):
+        from cortex.harness_registry import source_entries
+        document = self.checkout.git('show', self.commit + ':pyproject.toml', check=False)
+        return source_entries(document.stdout.encode()) if document.returncode == 0 else {}
+
     def worker_entries(self):
+        adapters = tuple(value.partition(':')[0] for value in self.harness_entries().values())
         return ('cortex.runtime.bootstrap', 'cortex.runner', 'cortex.contracts', 'cortex.runtime.control',
                 'cortex.store', 'cortex.audio', 'cortex.resources',
+                *adapters,
                 *(name for name in self.modules if name.startswith('cortex_harness.')))
 
 
@@ -137,13 +145,15 @@ def dependencies_changed(root, state_dir, old, new, entries=(), worker=False):
     try:
         before = dependency_graph(root, state_dir, old)
         after = dependency_graph(root, state_dir, new)
-        if not worker and "cortex_slack.listener" in entries:
-            from .listener_transition import equivalent_extraction
-            transition_paths = equivalent_extraction(before, after, entries)
-            if transition_paths is not None:
-                return closure_changed(checkout, old, new, transition_paths)
+        if not worker:
+            from ..platform_registry import lifecycle
+            transitions = lifecycle('dependency_transition', before, after, entries)
+            if transitions:
+                return closure_changed(checkout, old, new, frozenset().union(*transitions))
         paths = before.closure((*before.worker_entries(), *entries) if worker else entries)
         paths |= after.closure((*after.worker_entries(), *entries) if worker else entries)
+        if worker and before.harness_entries() != after.harness_entries():
+            return True
         return closure_changed(checkout, old, new, paths)
     except (UpdateError, subprocess.SubprocessError):
         return True  # An unavailable old tree cannot prove equivalence.
@@ -443,6 +453,9 @@ class GenerationImage:
             if path.is_file() and not any(p in {'__pycache__', '.git'} for p in path.relative_to(source).parts):
                 if path.suffix not in {'.pyc', '.pyo'}:
                     files[path.relative_to(source).as_posix()] = path.read_bytes()
+        project = checkout.root / 'pyproject.toml'
+        if project.is_file():
+            files["_cortex_source_project.toml"] = project.read_bytes()
         return cls(source, generation, files)
 
     def install(self):

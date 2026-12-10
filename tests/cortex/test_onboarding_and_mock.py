@@ -112,7 +112,8 @@ def api():
             thread.join()
 
 
-def test_doctor_json_checks_exit_and_no_creation(tmp_path, capsys, api):
+def test_doctor_json_checks_exit_and_no_creation(tmp_path, capsys, api, monkeypatch):
+    monkeypatch.delenv('CORTEX_RENDER_RUNTIME_DIR', raising=False)
     server, url = api
     data = tmp_path / 'demo'
     path = data / 'config.json'

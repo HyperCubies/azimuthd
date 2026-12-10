@@ -260,10 +260,10 @@ def _scheduled_taskbook_signature(card: dict, text: str) -> str | None:
     if card.get('kind') != 'user' or card.get('is_owner'):
         return None
     actor = card.get('actor') or ''
-    is_sched = (
-        actor == 'slack-schedule-service'
-        or '来源：此前确认的计划任务书' in text
-    )
+    from ..platform_registry import adapters, behavior
+    is_sched = ('来源：此前确认的计划任务书' in text or any(
+        behavior(adapter.name, 'scheduled_actor', actor, default=False)
+        for adapter in adapters(discover=True)))
     if not is_sched or len(text) < 160:
         return None
     return _SCHEDULE_TS_RE.sub('<TS>', text.strip())
@@ -272,7 +272,7 @@ def _scheduled_taskbook_signature(card: dict, text: str) -> str | None:
 def _card_identity(card: dict) -> str:
     identity = card.get('actor') or card.get('input_source') or ''
     if card.get('input_source') == 'c2c':
-        from cortex.slack_identity import C2C_PROVENANCES
+        from cortex.actor_trust import C2C_PROVENANCES
         provenance = card.get('c2c_provenance')
         return f'{identity} c2c_provenance={provenance}' if provenance in C2C_PROVENANCES else identity
     if card.get('actor_role'):
@@ -789,11 +789,8 @@ def render(
 
 def _render_session(cards, session, *, until=None, **overrides):
     cfg = session.config.get('context_rebuild') or {}
-    if session.target.platform == 'slack' and (owner := session.config.get('owner_user_id')):
-        from cortex.slack_identity import identity
-        cards = [{**card, **identity(card.get('actor'), owner, human=True)}
-                 if card.get('kind') == 'user' and card.get('input_source') == 'user'
-                 else card for card in cards]
+    from ..platform_registry import behavior
+    cards = behavior(session.target.platform, 'render_context_cards', cards, session, default=cards)
     options = dict(
         snapshot=session.config.get('context_snapshot'),
         recent_turns=cfg.get('recent_turns', RECENT_VERBATIM_TURNS),
@@ -991,7 +988,11 @@ def _archived_binding(session):
         path = Path(original)
         matched = (
             (session.harness == 'codex' and slug.startswith('harness-codex-') and path.name.endswith(f'-{nid}.jsonl'))
-            or (session.harness == 'agy' and slug.startswith('harness-agy-brain') and path.name == nid)
+            or (session.harness == 'agy' and slug.startswith('harness-agy-brain') and (
+                path.name == nid or path.parts[-5:] == (
+                    'brain', nid, '.system_generated', 'logs', 'transcript.jsonl',
+                )
+            ))
             or (session.harness == 'dsh' and path.name.endswith('.jsonl.zstd') and path.parent.name == nid)
         )
         if matched and not path.exists():
@@ -1107,7 +1108,7 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         counts = control.active_watches(store, session.session_id)
         rows, decisions = control.episode(store, session, before_turn=turn_id)
         last_input, _, compact = control.latest_metrics(decisions)
-        if control.qq_controls(session) or automatic_watermark:
+        if control.surface_behavior(session, 'human_idle_clock', default=False) or automatic_watermark:
             human_idle = control.human_idle(store, session, rows, now, before_turn=turn_id)
             if human_idle is not None and items:
                 idle, idle_basis = human_idle, 'last_human_input_or_episode_start'
@@ -1133,8 +1134,8 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         data.update(control.aging(store, session, rows))
     watermark = (control.threshold(routed, 'busy_tokens' if counts else 'idle_tokens')
                  if automatic_watermark else None)
-    if session.target.platform == 'slack':
-        data.update(staircase_enabled=automatic_watermark, context_watermark_tokens=watermark)
+    from ..platform_registry import behavior
+    data.update(behavior(session.target.platform, 'context_status_fields', automatic_watermark, watermark, default={}))
     if session.native_session_id:
         from .native import observe
         observed = await observe(session, session.native_session_id, now, previous=previous)
@@ -1157,6 +1158,11 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         data['reason'] = 'epoch_waiting_for_watches'
         record(store, turn_id, data)
         return session, '', data
+    from .native import missing_codex_rollout
+    native_archived = bool(session.native_session_id and _archived_binding(session))
+    native_missing = native_archived or (
+        not cuts_history and await asyncio.to_thread(missing_codex_rollout, session)
+    )
     if reset_mode:
         reason = 'explicit_' + reset_mode
     elif not session.native_session_id:
@@ -1167,8 +1173,10 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         reason = 'explicit_request'
     elif earlier_failure:
         reason = 'projection_recovery'
-    elif _archived_binding(session):
+    elif native_archived:
         reason = 'native_archived'
+    elif native_missing:
+        reason = 'native_missing'
     elif not enabled:
         data['reason'] = 'automatic_disabled'
     elif watermark is not None and ((compact or 0) >= 1 or (last_input is not None and last_input >= watermark)):
@@ -1207,10 +1215,19 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
                 body, sizes = _render_session(cards, session, until=now)
         else:
             body, sizes = await projector(session, store.path, until=now)
+        if native_missing and not cuts_history and cards is not None:
+            header = next((c for c in cards if c.get('kind') == 'view_header'), {})
+            has_bound_history = any(
+                src.get('conversation_id') == session.native_session_id
+                for src in header.get('sources', ())
+            )
+            if not has_bound_history and not sizes.get('snapshot_covered_turns'):
+                raise ValueError('Missing native binding has no recoverable history')
         body, sizes = fit_agy_char_budget(session, body, sizes, cards=cards, items=items)
     except Exception as exc:
         data.update(
-            decision='continue',
+            decision='blocked' if native_missing or cuts_history or
+            getattr(exc, 'code', None) == 'context_archive_unavailable' else 'continue',
             reason='projection_failed',
             error_type=type(exc).__name__,
             incident=incident_key,
@@ -1226,7 +1243,7 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
             raise CortexError('context_epoch_not_prepared',
                               'Context reset remains pending; no model request was submitted.',
                               category='context', retryable=True) from exc
-        if reason == 'native_archived' or getattr(exc, 'code', None) == 'context_archive_unavailable':
+        if native_missing or getattr(exc, 'code', None) == 'context_archive_unavailable':
             # Native resume would create a blank session; report the unavailable
             # history without submitting the user's input to that blank binding.
             from ..contracts import CortexError
@@ -1245,6 +1262,11 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
             raise CortexError('context_epoch_checkpoint_budget',
                               'The current input and reset checkpoint do not fit together. Reset remains pending; no model request was submitted.',
                               category='context', retryable=True)
+        if native_missing:
+            from ..contracts import CortexError
+            raise CortexError('context_archive_unavailable',
+                              'Recovered history does not fit this turn. No new model turn was submitted.',
+                              category='context', retryable=True)
         return session, '', data
 
     if sizes.get('projection_mode') == 'deterministic_fallback' and not sizes.get('cold_read_failures'):
@@ -1255,7 +1277,7 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         except Exception:
             pass
 
-    if reason == 'idle_threshold' and session.native_session_id not in sizes.get('archived_native_ids', ()):
+    if reason == 'idle_threshold' and not native_missing and session.native_session_id not in sizes.get('archived_native_ids', ()):
         origin = store.db.execute(
             'SELECT context_decision FROM turns WHERE session_id=? AND native_session_id=? '
             'AND context_decision IS NOT NULL ORDER BY started ASC LIMIT 1',

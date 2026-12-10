@@ -11,7 +11,7 @@ import time
 from typing import Protocol
 
 from .files import atomic_write_json
-from .preferences.storage import config_lock
+from .profile_storage import config_lock
 
 ORIGINS = frozenset({'owner', 'collaborator', 'observer', 'scheduled', 'public_frontend'})
 PROTECTED = frozenset({'workspace', 'sandbox', 'credentials', 'owner', 'layout', 'report_target'})

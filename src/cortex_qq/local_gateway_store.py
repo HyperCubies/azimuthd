@@ -178,6 +178,7 @@ class Inbox:
 
 
 def matches(message, filters):
+    from cortex_im.triggers import reply_trigger
     modes, actors, admins = filters
     if "all" in modes:
         return True
@@ -185,4 +186,4 @@ def matches(message, filters):
     sender = message.get("sender_id", "")
     mentioned = bool(set(actors).intersection(map(str, meta.get("at_list") or [])))
     admin = sender in admins or meta.get("sender_role") in {"owner", "admin"}
-    return mentioned and ("at" in modes or ("admin_at" in modes and admin))
+    return reply_trigger(mentioned=mentioned and ("at" in modes or ("admin_at" in modes and admin)))

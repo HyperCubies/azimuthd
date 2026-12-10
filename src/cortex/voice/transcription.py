@@ -1,5 +1,6 @@
 """File speech recognition through Codex realtime or native AGY Gemini."""
 from __future__ import annotations
+from cortex.runtime.environment import LEGACY_SECRET_ENV_PREFIXES
 from cortex import paths
 
 import asyncio
@@ -531,7 +532,7 @@ class AgyVoiceTranscriber:
             proc_env = {
                 k: v
                 for k, v in base_env.items()
-                if not k.startswith(("STATION_", "QQ_AGENT_"))
+                if not k.startswith(("STATION_", *LEGACY_SECRET_ENV_PREFIXES))
             }
             proc_env["HOME"] = str(home)
 

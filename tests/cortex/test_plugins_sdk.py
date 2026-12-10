@@ -9,56 +9,10 @@ from cortex.plugins.registry import Registry
 from cortex.plugins.projection import sync, verify
 from cortex.plugins.isolation import PolicyEvaluator, is_public_or_bridge_context
 from cortex.cli import main
-from cortex.plugins.admin_cli import sync as sync_host
 
 
-def test_cli_host_projection_keeps_both_task_names(tmp_path):
-    from shutil import which
-
-    repo = Path(__file__).resolve().parents[2]
-    # The public export intentionally omits deployment-only checkout
-    # launchers. Use its installed console scripts to exercise the same links.
-    task = repo / "bin" / "cortex-task"
-    admin = repo / "bin" / "azimuthctl"
-    if not task.is_file():
-        task = Path(which("cortex-task") or "cortex-task")
-        admin = Path(which("azimuthctl") or "azimuthctl")
-    args = SimpleNamespace(
-        policy=tmp_path / "no-policy.json", routes=tmp_path / "routes.json",
-        workspace_filter=None, no_workspaces=True, bin_root=tmp_path / "bin",
-        ingress_registry=tmp_path / "no-ingress", ingress_src=None,
-        task_entry=task, admin_entry=admin,
-        index=tmp_path / "index.json", dry_run=False,
-    )
-    args.routes.write_text("{}")
-    for _ in range(2):  # a subsequent sync atomically replaces the launcher tree
-        sync_host(args, [])
-        public = args.bin_root / "public"
-        assert {p.name for p in public.iterdir()} == {"cortex-task", "azimuth-task"}
-        for name in ("cortex-task", "azimuth-task"):
-            assert (public / name).resolve() == args.task_entry.resolve()
-            help_output = subprocess.check_output([str(public / name), "--help"], text=True)
-            assert help_output.startswith(f"usage: {name} ")
 
 
-def test_filtered_card_refresh_keeps_other_scoped_launchers(tmp_path, monkeypatch):
-    from cortex.plugins import admin_cli, workspace_index
-
-    focus, other = tmp_path / "focus", tmp_path / "other"
-    all_routes = {focus: {("qq:1", "public")}, other: {("qq:2", "public")}}
-    monkeypatch.setattr(workspace_index, "workspace_routes", lambda _: all_routes)
-    monkeypatch.setattr(workspace_index, "cards", lambda *_: {})
-    monkeypatch.setattr(admin_cli, "read_policy", lambda _: {})
-    monkeypatch.setattr(admin_cli, "host_links", lambda *_, controllers, **__:
-                        {controller: tier for controller, tier in controllers})
-    executable = tmp_path / "executable"
-    executable.write_text("")
-    executable.chmod(0o700)
-    args = SimpleNamespace(policy=None, routes=None, workspace_filter=focus, no_workspaces=False,
-                           task_entry=executable, admin_entry=executable, index=None, dry_run=True)
-    result = sync_host(args, [])
-    assert result["links"] == {"qq:1": "public", "qq:2": "public"}
-    assert result["workspaces"] == [str(focus)]
 
 
 def plugin(root, **kwargs):
@@ -204,57 +158,3 @@ def test_bridge_and_cli(tmp_path, capsys):
     assert verify(
         tmp_path, Registry.scan(tmp_path / "tools").catalog([("guest", "public")])
     )
-
-
-def test_deployed_registry_projection_intersects_legacy_tiers(tmp_path):
-    from cortex.plugins.admin_cli import exchange
-    from cortex.plugins.host_registry import authorize_plugin, scan
-    from cortex.plugins.workspace_index import cards, publish
-
-    tools = tmp_path / "tools"
-    tool = tools / "fixture"
-    tool.mkdir(parents=True)
-    runner = tool / "run"
-    runner.write_text("#!/bin/sh\nexit 0\n")
-    runner.chmod(0o755)
-    (tool / "plugin.json").write_text(json.dumps({
-        "schema_version": 1, "name": "fixture", "access": "public",
-        "enabled": True, "runtime": {"kind": "oneshot"},
-        "commands": [{"bin": "cortex-fixture", "entrypoint": "run",
-                      "aliases": ["fixture"], "summary": "Fixture operations"}],
-        "operations": {
-            "read": {"command": "cortex-fixture", "subcommand": "read", "access": "public"},
-            "write": {"command": "cortex-fixture", "subcommand": "write", "access": "private"},
-        },
-    }))
-    plugins = scan(tools)
-    policy = {"controllers": {"qq:2": {"deny": ["fixture:read"], "allow": ["fixture:write"]}}}
-    private = ("qq:1", "private")
-    semi = ("qq:2", "semi_public")
-    public = ("qq:3", "public")
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    for identities, expected in [
-        ({private, semi}, {"write"}),
-        ({private, public}, {"read"}),
-        ({private, semi, public}, set()),
-    ]:
-        files = cards(plugins, identities, policy)
-        publish(workspace, files, exchange=exchange)
-        for op in ("read", "write"):
-            allowed = all(authorize_plugin(
-                plugins[0], controller_id=identity, tier=tier,
-                command="cortex-fixture", args=[op], policy=policy,
-            )[0] for identity, tier in identities)
-            assert allowed == (op in expected)
-        projected = workspace / ".cortex/plugins"
-        assert {path.name for path in projected.iterdir()} == files.keys()
-        if expected:
-            card = (projected / "fixture.md").read_text()
-            assert all(f'"{op}"' in card for op in expected)
-            assert all(f'"{op}"' not in card for op in {"read", "write"} - expected)
-            assert "fixture.md" in (projected / "INDEX.md").read_text()
-        else:
-            assert "fixture.md" not in (projected / "INDEX.md").read_text()
-        assert not authorize_plugin(plugins[0], controller_id=semi[0], tier=semi[1],
-                                    command="fixture", args=["write"], policy=policy)[0]

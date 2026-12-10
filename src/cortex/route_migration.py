@@ -1,4 +1,5 @@
 """Offline adapters for retired routing sources. No runtime reader imports these."""
+# Retire in v0.8.0 when the legacy routes.json schemas are no longer supported.
 from contextlib import closing
 from copy import deepcopy
 import json
@@ -280,3 +281,92 @@ def markdown(rows):
                 '; '.join(notes))))+' |')
         lines.append('')
     return '\n'.join(lines)
+
+
+def migrate_command(args, cfg_path, root, filename):
+    from .atomic_config import write_json
+    from .onboarding import _read
+    from .routes import edit_routes
+    from .route_migration import markdown, migrate, slack_config
+    inputs = [cfg_path, filename]
+    raw = _read(filename)
+    db = root.get('db_path') or root.get('db')
+    if db:
+        inputs.append(Path(cfg_path.parent)/db)
+    slack, directory = slack_config(root, cfg_path.parent)
+    provider = root.get('providers', {}).get('slack') or {}
+    if provider.get('config_file') or provider.get('legacy_config'):
+        inputs.append(cfg_path.parent/(provider.get('config_file') or provider['legacy_config']))
+    inputs.append(directory/'thread-model-policy.json')
+    if slack.get('workspace_routes_file'):
+        workspaces_file = cfg_path.parent / slack['workspace_routes_file']
+        inputs.append(workspaces_file)
+        if workspaces_file.is_file():
+            inputs.extend(Path(entry['workspace'])/'.slack-harness.json'
+                          for entry in _read(workspaces_file).get('channels', {}).values() if entry.get('workspace'))
+    if slack.get('workspace'):
+        inputs.append(Path(slack['workspace'])/'.slack-harness.json')
+    for key, basename in (('session_policies_file', 'session-policies.json'), ('reply_modes_file','reply-modes-v2.json')):
+        inputs.append(Path(slack[key]) if slack.get(key) else directory/basename)
+    for name, key in (('slack', 'channels'), ('qq', 'groups')):
+        for entry in (raw.get('platforms', {}).get(name) or raw.get(name, {})).get(key, {}).values():
+            if name == 'slack' and entry.get('workspace'):
+                inputs.append(Path(entry['workspace'])/'.slack-harness.json')
+            for field in ('configuration_source', 'legacy_config_path'):
+                if entry.get(field):
+                    inputs.append(cfg_path.parent/entry[field])
+    outputs = [args.output, args.audit_report] + ([args.markdown] if args.markdown else [])
+    if len({o.resolve() for o in outputs}) != len(outputs):
+        raise ValueError('migration outputs must be distinct')
+    for output in outputs:
+        if output.is_symlink() or any(p.resolve() == output.resolve()
+                or (p.is_file() and output.is_file() and p.samefile(output)) for p in inputs):
+            raise ValueError('migration output must not replace an input')
+        if output.name in {'.slack-harness.json','thread-model-policy.json','core.sqlite3'}:
+            raise ValueError('use a distinct candidate or report filename')
+    from .config_guard import check_file, require_service_user
+    for output in outputs:
+        uid = require_service_user(output.parent)
+        if output.exists():
+            check_file(output, uid)
+    if args.apply:
+        captured = {}
+        def update(current):
+            candidate, rows = migrate(current, root, cfg_path.parent)
+            captured.update(rows=rows)
+            return candidate
+        candidate = edit_routes(filename, root, update)
+        rows = captured['rows']
+    else:
+        candidate, rows = migrate(raw, root, cfg_path.parent)
+    write_json(args.output, candidate, mode=0o600)
+    write_json(args.audit_report, {'applied': args.apply, 'routes': rows}, mode=0o600)
+    if args.markdown:
+        from .config_guard import require_service_user
+        import os
+        import tempfile
+        require_service_user(args.markdown.parent)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=args.markdown.parent, delete=False) as file:
+            file.write(markdown(rows))
+        os.replace(file.name, args.markdown)
+    return {'applied':args.apply, 'candidate':str(args.output), 'audit_report':str(args.audit_report),
+            'slack':sum(r['platform']=='slack' for r in rows), 'qq':sum(r['platform']=='qq' for r in rows),
+            'model_differences':sum(r['model_changed'] for r in rows)}
+
+
+def legacy_warnings(root, data, path):
+    warnings = []
+    try:
+        slack, directory = slack_config(root, path.parent)
+        workspaces = {slack.get('workspace'), (data.get('defaults', {}).get('slack') or {}).get('workspace')}
+        workspaces |= {entry.get('workspace') for entry in data.get('slack', {}).get('channels', {}).values()}
+        retired = [directory/'thread-model-policy.json'] if slack else []
+        retired.extend(Path(w)/'.slack-harness.json' for w in workspaces if w)
+        if any(f.is_file() for f in retired) or slack.get('channel_models'):
+            warnings.append('retired Slack model sources present; run azimuthctl route migrate-legacy')
+        db = root.get('db_path') or root.get('db')
+        if db and any(choice is not None for choice in core_choices(path.parent/db).values()):
+            warnings.append('retired model_defaults rows present; run azimuthctl route migrate-legacy')
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        warnings.append(f'legacy inputs could not be inspected ({type(exc).__name__})')
+    return warnings

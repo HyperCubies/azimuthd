@@ -15,6 +15,7 @@ def read_config(path):
 
 def open_store(config):
     store=Store(config['db_path'])
+    store.plugin_config=config
     for raw in config.get('sessions',[]):
         session=session_from_dict(raw)
         try:existing=store.session(session.session_id)

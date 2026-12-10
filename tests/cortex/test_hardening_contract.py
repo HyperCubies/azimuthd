@@ -37,34 +37,6 @@ def session(store, sid, **config):
     return s
 
 
-@pytest.mark.parametrize(('role', 'kind', 'semi_public', 'allowed'), [
-    ('owner', 'user', False, True), ('owner', 'c2c', False, True),
-    ('owner', 'user', True, False), ('collaborator', 'user', False, False),
-    ('collaborator', 'c2c', False, False), ('service', 'c2c', False, False),
-])
-@pytest.mark.asyncio
-async def test_integration_uses_current_admitted_identity(store, monkeypatch, role, kind, semi_public, allowed):
-    from cortex import integration
-    s = session(store, 's', semi_public=semi_public)
-    meta = {'c2c_provenance': role} if kind == 'c2c' else {'actor_role': role}
-    store.ingest('s', 'input', (Part('text', text='request'),), kind=kind,
-                 actor=role if kind == 'user' else None, source_context=meta)
-    box = store.take_box('s')
-    calls = []
-    monkeypatch.setattr(integration, 'enqueue_submission',
-                        lambda path, **kw: calls.append(kw) or {'job_id': 'job'})
-    monkeypatch.setattr(integration, 'trigger_queue_runner', lambda *a, **kw: {'triggered': True})
-    monkeypatch.setattr(integration, 'get_job_status',
-                        lambda path, job, *, source_session: {'job_id': job} if source_session == 's' else None)
-    app = create_app(store, Delivery(store, {}), run_delivery=False)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
-        headers = {'X-Cortex-Task': store.issue_lease('s', box.turn_id)}
-        reply = await client.post('/cortex/v1/integrate/submit', headers=headers, json={
-            'request_key': 'job', 'deployment_target': 'local', 'repository': s.workspace, 'commit': 'abcdef0123456789'})
-        assert reply.status_code == (202 if allowed else 403)
-        assert bool(calls) == allowed
-        observed = await client.get('/cortex/v1/integrate/status/job', headers=headers)
-        assert observed.status_code == (200 if allowed else 403)
 
 
 def test_reconciliation_cas_keeps_evidence(store):
@@ -313,88 +285,11 @@ async def test_host_workspace_media_roots_at_admission_and_upload(store, tmp_pat
     assert transport.observed == ['workspace report'] + (['data report', 'data report'] if accepted else [])
 
 
-@pytest.mark.parametrize('history,allowed', [
-    ('clean', True), ('c2c_owner', True), ('qq_owner_ids', True), ('qq_owner', True),
-    ('legacy_host', True), ('unverified_host', True),
-    ('legacy_unbacked', False), ('unverified_late_owner', False),
-    ('invalid_host', False), ('collaborator_host', False),
-    ('collaborator', False), ('service', False), ('unverified', False),
-    ('no_anchor', False), ('current_service', False), ('current_observation', False),
-])
-@pytest.mark.asyncio
-async def test_pure_runtime_turn_inherits_only_clean_owner_lineage(store, monkeypatch, history, allowed):
-    from cortex import integration
-    from cortex.contracts import TurnResult
-
-    if history.startswith('qq_'):
-        config = {'owner_user_ids': ['42']} if history == 'qq_owner_ids' else {'qq_owner_user_id': '42'}
-        s = Session('s', Target('qq', 'group'), str(Path(store.path).parent), config=config)
-        store.put_session(s)
-        actor = '42'
-    else:
-        s = session(store, 's')
-        actor = 'owner'
-
-    def complete(key, kind='user', actor=None, context=None):
-        part = Part('text', text='fixture')
-        item = store.ingest('s', key, (part,), kind=kind, actor=actor, source_context=context)
-        box = store.take_box('s')
-        store.consumed(box.turn_id, [item])
-        Egress(store).finish(box.turn_id, TurnResult(()))
-
-    if history == 'c2c_owner':
-        complete('owner', 'c2c', context={'c2c_provenance': 'owner'})
-    elif history != 'no_anchor':
-        complete('owner', actor=actor)
-    if history in {'legacy_host', 'unverified_host', 'legacy_unbacked', 'unverified_late_owner',
-                   'invalid_host', 'collaborator_host'}:
-        origin = session(store, 'origin')
-        part = Part('text', text='fixture')
-        if history != 'unverified_late_owner':
-            store.ingest('origin', 'before-send', (part,), actor='owner')
-        did = Egress(store).send('origin', 'send', s.target, (part,), mode='c2c')
-        if history == 'unverified_late_owner':
-            store.ingest('origin', 'after-send', (part,), actor='owner')
-        ctx = {'source_session': origin.session_id}
-        if history != 'legacy_unbacked':
-            ctx['delivery_id'] = did
-        if history.startswith('unverified'):
-            ctx['c2c_provenance'] = 'unverified'
-        elif history in {'invalid_host', 'collaborator_host'}:
-            ctx['c2c_provenance'] = history.removesuffix('_host')
-        complete('old-edge', 'c2c', context=ctx)
-    if history == 'collaborator':
-        complete('collab', actor='guest', context={'actor_role': 'collaborator'})
-    if history in ('service', 'unverified'):
-        complete('other-chain', 'c2c', context={'c2c_provenance': history})
-
-    if history == 'current_service':
-        store.ingest('s', 'service', (Part('text', text='fixture'),), kind='c2c',
-                     source_context={'c2c_provenance': 'service', 'caller_service': 'companion'})
-    elif history == 'current_observation':
-        store.ingest('s', 'observation', (Part('text', text='fixture'),), kind='observation')
-    else:
-        arm_wakeup(store, 's', request_key='timer', kind='timer',
-                   spec={'message': 'continue', 'delay_seconds': 1}, now=100)
-        assert await WakeupSupervisor(store).once(now=102) == 1
-
-    current = store.take_box('s')
-    calls = []
-    monkeypatch.setattr(integration, 'enqueue_submission', lambda path, **kw: calls.append(kw) or {'job_id': 'job'})
-    monkeypatch.setattr(integration, 'trigger_queue_runner', lambda *a, **kw: {'triggered': True})
-    app = create_app(store, Delivery(store, {}), run_delivery=False)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
-        reply = await client.post('/cortex/v1/integrate/submit',
-            headers={'X-Cortex-Task': store.issue_lease('s', current.turn_id)}, json={
-                'request_key': 'job', 'deployment_target': 'local', 'repository': s.workspace,
-                'commit': 'abcdef0123456789'})
-    assert reply.status_code == (202 if allowed else 403), reply.text
-    assert bool(calls) == allowed
 
 
 def test_owner_integration_reuses_upstream_snapshot_only_within_one_check(store):
     from cortex.contracts import TurnResult
-    from cortex.slack_identity import owner_integration_turn
+    from cortex.actor_trust import owner_integration_turn
 
     origin, dest = (session(store, sid) for sid in ('origin', 'dest'))
     part = Part('text', text='fixture')

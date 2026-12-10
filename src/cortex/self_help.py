@@ -2,15 +2,13 @@
 import asyncio
 from pathlib import Path
 
-from .calibration.im_flow import calibration_allowed
+from .plugin_registry import call
 from .contracts import CortexError, TASK_HELP_TOPICS as TOPICS
 from .model_selection import (
     CLAUDE_MODEL_NAME, MODEL_NAME, SUPPORTED_HARNESSES, baseline, channel_base,
     default_choice, dialogue_choice, is_direct_claude_choice, is_direct_dsh_choice,
     model_matches, model_shorthands, read_catalog,
 )
-from .preferences import profiles
-from .preferences.remote_registry import RegistryUnavailable
 from cortex_harness.dsh_provider import DEFAULT_DSH_PROVIDER
 
 _ALIASES = {'model': 'models', 'command': 'commands', 'integration': 'integrate'}
@@ -22,65 +20,22 @@ def topic_name(value):
 
 
 def access(session, actor, *, store=None):
-    cfg, target = session.config, session.target
-    qq = target.platform == 'qq'
+    from .platform_registry import behavior
+    cfg = session.config
     shared = bool(cfg.get('public') or cfg.get('semi_public'))
-    public = bool(cfg.get('public'))
-    owners = cfg.get('qq_control_owners', ()) if qq else (cfg.get('owner_user_id'),)
-    owner = bool(actor and actor in owners)
-    # Unknown or mixed speakers get only the intersection of IM permissions.
-    switch = bool(actor and not public and (owner or (qq and not shared)))
-    stop = bool(actor and not public and (not qq and not shared or owner or qq and not shared))
-    if public and not qq and actor and not owner and store is not None and target.thread:
-        starter = store.db.execute(
-            "SELECT actor FROM inbox WHERE session_id=? AND kind='user' ORDER BY created,rowid LIMIT 1",
-            (session.session_id,),
-        ).fetchone()
-        stop = bool(starter and starter[0] == actor)
-    return {
-        'scope': 'public' if public else 'semi_public' if shared else 'private',
-        'owner': owner, 'model_list': not qq or bool(cfg.get('model_list_enabled', True)),
-        'switch': switch, 'stop': stop,
-        'calibrate': calibration_allowed(cfg, target, actor),
-    }
+    default = {'scope': 'public' if cfg.get('public') else 'semi_public' if shared else 'private',
+               'owner': bool(actor and actor == cfg.get('owner_user_id')),
+               'model_list': True, 'switch': False, 'stop': False, 'calibrate': False}
+    return behavior(session.target.platform, 'help_access', session, actor, store=store, default=default)
 
 
 def _commands(session, rights):
-    qq = session.target.platform == 'qq'
-    scope = rights['scope']
-    rows = [
-        ('!help [主题]' + (' / !h / /help' if qq else ' / !h'), '查看帮助；也支持全角 ！'),
-        ('!m' + (' / /model' if qq else ' / !model'), '查看当前模型'),
-    ]
-    if rights['model_list']:
-        rows.append(('!m list', '查询本实例的模型目录'))
-    if rights['switch']:
-        effect = ('设定群默认；在私域引用旧对话时仅切换该对话' if qq and scope != 'public'
-                  else '设定群默认' if qq else '仅改变以后新建线程的默认模型')
-        rows.extend([('!m <harness>/<模型ID>', effect + '；harness 支持 codex / agy / dsh / claude'),
-                     ('!m reset', '恢复继承的默认模型')])
-    if rights['stop']:
-        rows.extend([('!interrupt', '中断当前轮'), ('!stop', '强停当前任务')])
-        if qq:
-            rows.append(('/queue', '设置队列屏障'))
-    if rights['calibrate']:
-        rows.append(('!calibrate [start|status|reset|cancel]' + (' / /calibrate' if qq else ''),
-                     '仅调整你自己的表达偏好；不授予权限'))
-    if not qq and scope == 'private' and rights['owner']:
-        rows.extend([('!login', '查看登录状态或配置共享模型账号'),
-                     ('!goal [start <目标>|status|pause]', '在独立线程中管理持续目标')])
-    return [{'syntax': syntax, 'description': description} for syntax, description in rows]
+    from .platform_registry import behavior
+    return behavior(session.target.platform, 'help_commands', session, rights, default=[])
 
 
 def _audience(cfg, channel, actor, shared):
-    try:
-        data = profiles.load(cfg['profile_preferences_file'], cfg)
-    except (KeyError, OSError, ValueError, TypeError, RegistryUnavailable):
-        data = {}
-    profile = data.get('profiles', {}).get(channel)
-    isolated = cfg.get('isolated_context') or (profile or {}).get('isolated_context')
-    user = (data.get('users', {}).get(actor) or {}) if actor and not isolated else {}
-    overlay = user.get('audience_overlay') or {}
+    overlay, announce, available = call(cfg, 'audience', cfg, channel, actor, default=({}, False, False))
     def default_value(axis):
         rules = overlay.get(axis, ())
         return next((rule.get('value') for rule in rules
@@ -103,7 +58,7 @@ def _audience(cfg, channel, actor, shared):
     if shared:
         guidance += ' Do not reveal internal tools, paths or configuration.'
     return {'mode': mode, 'calibrated': bool(overlay), 'guidance': guidance,
-            'announce_tool_reuse': profiles.resolve_announce_tool_reuse(cfg, profile, user)}, bool(data)
+            'announce_tool_reuse': announce}, available
 
 
 def _identity(route, shared):
@@ -172,8 +127,10 @@ async def snapshot(store, session, *, actor=None, topic='overview', catalog_read
     rights = access(session, actor, store=store)
     shared = rights['scope'] != 'private'
     data = {'topic': topic, 'platform': target.platform, 'scope': rights['scope']}
-    if target.platform == 'qq':
-        data['conversation'] = 'QQ group (private scope means a restricted group, not a direct message)'
+    from .platform_registry import behavior
+    conversation = behavior(target.platform, 'help_conversation', session)
+    if conversation:
+        data['conversation'] = conversation
     audience, prefs_ready = await asyncio.to_thread(_audience, cfg, target.channel, actor, shared)
     data['presentation'] = audience
     try:
@@ -203,8 +160,8 @@ async def snapshot(store, session, *, actor=None, topic='overview', catalog_read
                                 'configured_harnesses': sorted(set(SUPPORTED_HARNESSES)
                                                                 & (set(cfg.get('harnesses', {})) | {session.harness}))}
     elif topic == 'commands':
-        data['continuation'] = ('引用已有回复以继续对应对话（须路由允许）' if target.platform == 'qq'
-                                else '在 Slack 线程中回复以继续对话')
+        data['continuation'] = behavior(target.platform, 'help_continuation', session,
+                                        default='Reply in the current conversation to continue.')
     elif topic == 'integrate':
         if shared:
             data['use'] = _BASIC

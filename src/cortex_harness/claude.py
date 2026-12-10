@@ -14,6 +14,7 @@ import sys
 import tempfile
 from uuid import UUID, uuid4
 
+from cortex.harness_registry import HarnessRegistration
 from cortex.contracts import CortexError, HarnessEvent, InterruptResult, ToolActivityEvent
 from cortex.prompts import PromptPlan
 
@@ -550,3 +551,6 @@ class ClaudeHarness(Consumption):
     async def close(self):
         if self.run_task is not None and not self.run_task.done():
             await self.interrupt(self.control_turn_id)
+
+
+ADAPTER = HarnessRegistration(ClaudeHarness, prepare_local=lambda session: session)

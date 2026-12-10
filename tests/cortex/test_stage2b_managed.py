@@ -7,12 +7,12 @@ import httpx
 import pytest
 
 from cortex.api import create_app
-from cortex.archive import Archive, ArchiveEvent
+from cortex_im.archive import Archive, ArchiveEvent
 from cortex.contracts import Part, Session, Target, TurnResult
 from cortex.egress.commentary import CommentaryProjection
 from cortex.egress.delivery import Delivery
 from cortex.egress.service import Egress
-from cortex.im_adapter import Inbound
+from cortex_im.inbound import Inbound
 from cortex.ingress.messages import MessageIntake
 from cortex.live_policy import LivePolicy, PolicyWriter
 from cortex.maintenance import Maintenance
@@ -23,6 +23,8 @@ from cortex.platform_registry import PlatformAdapter, register
 from cortex.prompts import PromptPlan, _section_block, make_task_api_block
 from cortex.runtime.control import Control, register as admit_worker, process_birth
 from cortex.store import Store
+
+
 from cortex.task_mcp import TaskTools, server
 
 

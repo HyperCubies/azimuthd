@@ -71,7 +71,9 @@ def resolve_effective_model(document, platform, channel, *, binding=None, overri
     roles = document.get('model_roles') or DEFAULT_ROLES
     defaults = document.get('defaults', {}).get(platform) or {}
     section = document.get('platforms', {}).get(platform) or document.get(platform, {})
-    key = {'slack': 'channels', 'qq': 'groups'}.get(platform, 'routes')
+    from .platform_registry import activate
+    surface = activate(platform)
+    key = surface.route_collection if surface else 'routes'
     entry = section.get(key, {}).get(str(channel), section.get('default_workspace')) or {}
     choices = ((override, 'explicit'), (entry.get('model'), f'route:{platform}:{channel}'),
                (defaults.get('model'), f'defaults:{platform}'), ('role:default', 'model_roles:default'))

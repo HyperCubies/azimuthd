@@ -9,27 +9,34 @@ from pathlib import Path
 
 
 CONTEXT_GUIDANCE = (
-    'GET /cortex/v1/context/status (your context watermarks); after delivering a completed task, '
+    'GET /cortex/v1/context/status for current watermarks, and after delivering a completed task '
     'POST /cortex/v1/context/rebuild with {request_key,mode:"task_close",completed:[...],active:[...]} '
     'to schedule a reset for the next turn. Record conclusions and still-running work; do not poll. '
-    'When preparation ends and the next phase only needs artifacts and frozen constraints, cut now: '
-    'private Slack major phase/aging → cortex-handoff lead (POST /cortex/v1/context/lead-handoff); '
-    'QQ or stay in place → reset --mode phase_cut. '
+    'When preparation ends and the next phase only needs artifacts and frozen constraints, cut now. '
+    'Use lead-handoff when the Surface supports a separate work thread, otherwise use reset --mode phase_cut. '
     'Use mode:"epoch" only for an intentional topic reset.'
 )
+SLACK_TOPIC_GUIDANCE = (
+    'Use lead-handoff for a major phase/topic change or a saturated snapshot.'
+)
+
+
 WATERMARKS = dict(task_close_tokens=80_000, task_close_delta=35_000,
                   idle_tokens=120_000, busy_tokens=160_000, hint_tokens=100_000)
-SLACK_WATERMARKS = {**WATERMARKS, 'idle_tokens': 160_000, 'busy_tokens': 200_000,
-                   'hint_tokens': 120_000, 'lead_handoff_rebuilds': 3, 'lead_handoff_turns': 25,
-                   'codex_hint_tokens': 200_000, 'codex_terminal_hint_min_tokens': 120_000}
-SLACK_TOPIC_GUIDANCE = ('Keep the same Slack thread for task_close; use lead-handoff for a major '
-                        'phase/topic change or a saturated snapshot.')
+
+
+def surface_behavior(session, action, *args, default=None):
+    from ..platform_registry import activate
+    adapter = activate(session.target.platform)
+    callback = (adapter.context_policy or adapter.context_behavior) if adapter else None
+    if callback is None:
+        return default
+    result = callback(action, session, *args)
+    return default if result is None else result
 
 
 def settings_for(session):
     explicit = session.config.get('context_rebuild') or {}
-    if session.target.platform != 'slack':
-        return explicit
     route = session.config.get('_context_rebuild_route') or {}
     defaults = route.get('settings') or {}
     if not defaults:
@@ -49,25 +56,21 @@ def settings_for(session):
     return merged
 
 
-def with_slack_route(session, policy):
+def with_surface_route(session, policy):
     from dataclasses import replace
     return replace(session, config={**session.config, '_context_rebuild_route': policy})
+
+
+def with_slack_route(session, policy):
+    """Compatibility name for callers from the Slack-era route contract."""
+    return with_surface_route(session, policy)
 
 
 def is_context_exempt(session):
     from ..paths import setting
 
-    sid, channel = str(session.session_id), str(session.target.channel)
-    groups = setting('CORTEX_CONTEXT_EXEMPT_QQ_GROUPS', ())
-    if isinstance(groups, str):
-        groups = groups.split(',')
-    if sid == 'qq:obs' or sid.startswith('qq:obs:'):
+    if surface_behavior(session, 'context_exempt', default=False):
         return True
-    for group in groups:
-        if (sid == f'qq:{group}' or sid.startswith(f'qq:{group}:')
-                or str(session.config.get('coordinator_qq_group')) == group
-                or (session.target.platform == 'qq' and channel == group)):
-            return True
     roots = setting('CORTEX_CONTEXT_EXEMPT_WORKSPACES', ())
     if isinstance(roots, str):
         roots = roots.split(',')
@@ -84,7 +87,8 @@ def managed(session):
 
 
 def qq_controls(session):
-    return session.target.platform == 'qq' and managed(session)
+    """Compatibility alias retained for existing callers and tests."""
+    return surface_behavior(session, 'qq_controls', default=False)
 
 
 def quota_exempt(session):
@@ -108,36 +112,26 @@ def quota_exempt(session):
                for name in names if name)
 
 
+def surface_hint_allowed(session):
+    return surface_behavior(session, 'hint_allowed', default=False)
+
+
 def slack_hint_allowed(session):
-    if session.target.platform != 'slack':
-        return False
-    cfg = session.config
-    route = cfg.get('_context_rebuild_route') or {}
-    return (not route.get('excluded')
-            and not route.get('disabled')
-            and not quota_exempt(session)
-            and cfg.get('context_profile') != 'minimal'
-            and route.get('context_profile') != 'minimal'
-            and not any(cfg.get(key) or route.get(key)
-                        for key in ('public', 'semi_public', 'observation', 'ephemeral'))
-            and managed(session))
+    """Compatibility alias retained for existing callers and tests."""
+    return surface_hint_allowed(session)
 
 
 def slack_controls(session):
-    return (session.harness == 'agy' and slack_hint_allowed(session)
-            and settings_for(session).get('staircase_enabled', True) is not False)
+    """Compatibility alias retained for existing callers and tests."""
+    return surface_behavior(session, 'staircase', default=False)
 
 
 def context_controls(session):
-    return qq_controls(session) or slack_controls(session) or (
-        session.harness == 'codex' and slack_hint_allowed(session))
+    return surface_behavior(session, 'controls', default=False)
 
 
 def staircase(session):
-    if session.target.platform == 'slack':
-        return slack_controls(session)
-    settings = settings_for(session)
-    return managed(session) and settings.get('staircase_enabled', qq_controls(session) and session.harness == 'agy')
+    return surface_behavior(session, 'staircase', default=False)
 
 
 def threshold(session, key):
@@ -145,7 +139,7 @@ def threshold(session, key):
     settings = settings_for(session)
     families = settings.get('watermarks_by_family') or {}
     family = policy(session)[0]
-    defaults = SLACK_WATERMARKS if session.target.platform == 'slack' else WATERMARKS
+    defaults = surface_behavior(session, 'watermarks', default=WATERMARKS)
     return int(settings.get(key, families.get(family, {}).get(key, defaults[key])))
 
 
@@ -242,14 +236,14 @@ async def status(store, session):
             model = calls[-1].get('model') or model
     count = active_watches(store, session.session_id)
     metric_session = session
-    if session.target.platform == 'slack' and model and not session.config.get('model'):
+    if surface_behavior(session, 'use_reported_model', default=False) and model and not session.config.get('model'):
         from dataclasses import replace
         metric_session = replace(session, config={**session.config, 'model': model})
     limited = threshold(metric_session, 'busy_tokens' if count else 'idle_tokens')
     low = below_task_close(metric_session, last, first)
     action = 'none'
     age = aging(store, session, rows)
-    if slack_hint_allowed(session) and (aged(metric_session, age) or
+    if surface_hint_allowed(session) and (aged(metric_session, age) or
             (session.harness == 'codex' and last is not None and last >= threshold(metric_session, 'codex_hint_tokens'))):
         action = 'lead_handoff'
     elif context_controls(session) and ((last is not None and last >= limited) or compact):
@@ -263,14 +257,8 @@ async def status(store, session):
                 pending_rebuild=bool(session.config.get('context_rebuild_request')),
                 recommended_action=action, **age,
                 superseded_by=session.config.get('superseded_by'))
-    if session.target.platform == 'slack':
-        automatic = slack_controls(session)
-        result.update(quota_exempt=quota_exempt(session),
-                      staircase_enabled=automatic,
-                      watermark_tokens=limited if automatic else None,
-                      hint_tokens=(threshold(metric_session, 'hint_tokens') if automatic else
-                                   threshold(metric_session, 'codex_hint_tokens')
-                                   if session.harness == 'codex' and slack_hint_allowed(session) else None))
+    extra = surface_behavior(session, 'status_fields', metric_session, limited, default={})
+    result.update(extra)
     return result, first
 
 
@@ -294,7 +282,8 @@ def terminal_wakeup(item):
 
 
 def add_hint(session, items, data):
-    codex = session.harness == 'codex' and slack_hint_allowed(session)
+    hint_allowed = surface_hint_allowed(session)
+    codex = session.harness == 'codex' and hint_allowed
     if not items or not (context_controls(session) or codex):
         return tuple(items)
     data = data or {}
@@ -303,18 +292,19 @@ def add_hint(session, items, data):
         from dataclasses import replace
         session = replace(session, config={**session.config, 'model': data['model']})
     terminal = any(terminal_wakeup(i) for i in items)
-    slack = session.target.platform == 'slack'
     if codex:
         high = last is not None and last >= threshold(
             session, 'codex_terminal_hint_min_tokens' if terminal else 'codex_hint_tokens')
         if not high and not aged(session, data):
             return tuple(items)
-    elif not terminal and not (slack and aged(session, data)) and (last is None or last < threshold(session, 'hint_tokens')):
+    elif not terminal and not (hint_allowed and aged(session, data)) and (last is None or last < threshold(session, 'hint_tokens')):
         return tuple(items)
     from dataclasses import replace
     size = f'{last // 1000}k' if last is not None else 'unknown'
     snap = f"{data.get('snapshot_bytes', 0) / 1000:g}k" + ('(over)' if data.get('snapshot_over_target') else '')
-    action = 'lead-handoff / phase_cut' if slack else 'phase_cut'
+    age_hint = aged(session, data) if hint_allowed else False
+    action = surface_behavior(session, 'hint_action', terminal, age_hint,
+                              default='task_close' if terminal else 'phase_cut')
     hint = (f"[ctx-hint] in={size} ep_turns={data.get('episode_turns', 0)} total_turns={data.get('total_turns', 0)} "
             f"rebuilds={data.get('rebuild_count', 0)} snap={snap} watches={data.get('active_watches_count', 0)}; "
             f"phase done → {action}.")

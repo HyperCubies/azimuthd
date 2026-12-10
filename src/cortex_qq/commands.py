@@ -428,7 +428,7 @@ def present(store, session, result, context):
 
 
 async def _self_service(ingress, event, text, catalog):
-    from cortex.calibration.im_flow import has_draft
+    from cortex.plugin_registry import call
     from cortex.ingress import Ingress
     from .bindings import build_session
 
@@ -455,7 +455,7 @@ async def _self_service(ingress, event, text, catalog):
     if not matched:
         if not text or text.startswith(('!', '！', '/')):
             return None
-        if not has_draft(ingress.store, target, sender):
+        if not call(ingress.route, 'calibration_has_draft', ingress.store, target, sender, default=False):
             return None
         parts = _parse_event_metadata(event).get('parts', ())
         if any(not isinstance(p, dict) or p.get('type') not in {'text', 'at', 'reply'} for p in parts):

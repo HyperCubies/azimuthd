@@ -12,9 +12,29 @@ installed Python module to an individual hook in trusted configuration:
 ```
 
 The module declares `CORE_VERSION = "0.4.1"` and implements the selected hook.
-The configured and imported versions must both match Core exactly. No entry
-point discovery or environment-based selection runs. These are trusted host
-modules, not code supplied by a model or by an IM user.
+It can declare `CORE_VERSIONS = ("0.4", "0.6")` during a rolling upgrade.
+Before 1.0, binding and module versions must share Core's major/minor series.
+From 1.0, they must share its major version. Explicit hooks load their configured
+module directly. These are trusted host modules.
+
+For overlapping Core generations, keep the old default binding and provide
+the new binding version under `extension_versions_by_core`.
+
+```json
+{
+  "extensions": {
+    "qq.context": {"module": "example_qq.context", "version": "0.4.1"}
+  },
+  "extension_versions_by_core": {
+    "0.6": {"qq.context": "0.6.0"}
+  }
+}
+```
+
+Core 0.6 selects the `0.6` overrides in each process and validates the resulting
+bindings normally. Existing Core 0.4 processes keep using the default versions,
+including after rollback. Overrides refer to existing binding names. Use the
+major number as the selector for Core 1.0 and later.
 
 | Hook | Configuration | Interface |
 | --- | --- | --- |

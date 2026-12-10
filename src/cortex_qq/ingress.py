@@ -10,6 +10,8 @@ from cortex.transport import invoke
 from cortex.ingress.commands import interrupt_worker
 from cortex.ingress import Ingress
 from cortex.ingress.messages import local_media
+from cortex_im.archive import ArchiveEvent
+from cortex_im.inbound import Inbound
 from cortex.egress.retry_observer import (RetryObserver, DEFAULT_RETRY_GRACE_SECONDS,
     retryable_transport, transport_error_name)
 
@@ -29,6 +31,7 @@ class QQIngress:
         self.gateway=gateway
         self.core=Ingress(store,resolve_session,prepare_media=prepare_media,prepare_immediately=prepare_immediately)
         self.core.messages.platform='qq'
+        self.inbound=Inbound.for_store(self.core, store)
         if route:self.core.messages.preparation_target=Target('qq',str(route['group_id']))
         self.bot_user_id = str(bot_user_id) if bot_user_id is not None else None
 
@@ -130,12 +133,18 @@ class QQIngress:
             else str(content or '')
         )
         route_meta = None
+        archived = False
         if self.route:
             gid=str(self.route['group_id']);binding=self.config.bindings[gid]
             if str(event.get('group_id') or event.get('chat_id'))!=gid:raise ValueError('QQ binding target mismatch')
             sender=str(event.get('sender_id') or '')
             if sender==str(self.config.bot_qq_id) or not binding.accepts_sender(sender,self.config.authorized_senders):return None
             metadata = {**metadata, 'configured_approver': sender in binding.public_approver_ids}
+            message_id = event.get('message_id') or event.get('id')
+            if message_id is not None:
+                self.inbound.archive_only(Target('qq',gid), ArchiveEvent(
+                    'qq:'+gid+':'+str(message_id), str(message_id), 'message_new', plain_text))
+                archived = True
             from .commands import receive
             controlled=await receive(self,event,interrupt=lambda session,turn:interrupt_worker(self.store,session,turn))
             if controlled is not None:return controlled
@@ -145,6 +154,9 @@ class QQIngress:
         message_id = event.get('message_id') or event.get('id')
         if not group or message_id is None:
             raise CortexError('qq_input_identity_missing', category='input')
+        if not archived:
+            self.inbound.archive_only(Target('qq',str(group)), ArchiveEvent(
+                'qq:'+str(group)+':'+str(message_id), str(message_id), 'message_new', plain_text))
         if not self.route:
             from cortex.update.im_commands import parse, host_config
             if (argument := parse(plain_text)) is not None:
@@ -163,10 +175,7 @@ class QQIngress:
             mid = str(message_id)
             sender = str(event.get('sender_id') or '')
             source_key = 'qq:' + gid + ':' + mid
-            existing_row = self.store.db.execute(
-                'SELECT item_id, session_id FROM inbox WHERE source_key=? ORDER BY created LIMIT 1',
-                (source_key,),
-            ).fetchone()
+            existing_row = self.inbound.existing(source_key)
             if existing_row is not None:
                 session = self.store.session(existing_row['session_id'])
             else:
@@ -391,13 +400,12 @@ class QQIngress:
             submit_source_context['actor_role'] = ('owner' if owner(
                 session.config, event.get('sender_id'), platform='qq') else 'collaborator')
         from cortex.contracts import AuthorInput
-        result=await self.core.submit(MessageRequest(target=submit_target,session_id=session.session_id if session else None,
-            parts=text_parts+prepared,references=refs,mode=mode),
-            context=IngressContext(source_key='qq:'+str(group)+':'+str(message_id),actor=str(event.get('sender_id') or ''),
-                source_context=submit_source_context,
-                author_input=AuthorInput(clean_body, reply_prefix) if session and
-                'managed_capabilities' in session.config else None),session=session)
-        return result.item_id
+        return await self.inbound.receive(submit_target, ArchiveEvent(
+                'qq:'+str(group)+':'+str(message_id), str(message_id), 'message_new', plain_text),
+            actor=str(event.get('sender_id') or ''), admission=submit_source_context,
+            parts=text_parts+prepared, references=refs, mode=mode, session=session, text='',
+            author_input=AuthorInput(clean_body, reply_prefix) if session and
+            'managed_capabilities' in session.config else None)
 
     async def submit(self,payload,*,origin_source=None):
         gid=str(payload['group_id'])

@@ -23,17 +23,17 @@ def _uses_scoped_history(session):
 
 
 def default_factories():
-    import importlib
-    return {name: getattr(importlib.import_module('.' + name, __name__), symbol)
-            for name, symbol in {'codex': 'CodexHarness', 'agy': 'AgyHarness', 'dsh': 'DshHarness',
-                                 'claude': 'ClaudeHarness'}.items()}
-
+    from cortex.harness_registry import get, names
+    return {name: get(name).create for name in names()}
 
 
 def __getattr__(name):
-    for cls in default_factories().values():
-        if cls.__name__==name:return cls
-    raise AttributeError(name)
+    aliases = {'CodexHarness': 'codex', 'AgyHarness': 'agy',
+               'DshHarness': 'dsh', 'ClaudeHarness': 'claude'}
+    if name not in aliases:
+        raise AttributeError(name)
+    from cortex.harness_registry import get
+    return get(aliases[name]).create
 
 
 # Retain existing request-local failover for non-AGY-primary chains. These
@@ -72,7 +72,7 @@ class FallbackHarness:
     """
     def __init__(self, session, *, factories=None, transcriber_factory=None, availability=None):
         self.session = session
-        self.factories = dict(factories or default_factories())
+        self.factories = dict(factories) if factories is not None else None
         self.transcriber_factory=transcriber_factory
         self.active = None
         self.active_backend = None
@@ -90,6 +90,13 @@ class FallbackHarness:
         self._turn_deadline = None
         self._attempt_failed = False
         self._active_native_id = None
+
+    def _factory(self, name):
+        if self.factories is not None:
+            return self.factories.get(name)
+        from cortex.harness_registry import get
+        adapter = get(name)
+        return adapter.create if adapter is not None else None
 
     def backend_session(self, session, backend, *, context='', pool_route=None):
         config = dict(session.config)
@@ -287,7 +294,7 @@ class FallbackHarness:
         original_box = box
         effects = output = False
         retries = 0
-        factory = self.factories['agy']
+        factory = self._factory('agy')
         while True:
             remaining = None if self._turn_deadline is None else self._turn_deadline - loop.time()
             if remaining is not None and remaining <= 0:
@@ -595,7 +602,8 @@ class FallbackHarness:
             probe_settled = False
             attempt_started = False
             try:
-                if backend not in self.factories:
+                factory = self._factory(backend)
+                if factory is None:
                     raise CortexError('unknown_harness', backend, category='configuration')
                 if self.cancelled:
                     raise CortexError('interrupted', category='harness')
@@ -661,7 +669,7 @@ class FallbackHarness:
                             or getattr(self.active, 'native_session_id', self._active_native_id) != chosen.native_session_id):
                         if self.active:
                             await self.active.close()
-                        self.active = self.factories[backend](**({'transcriber':transcriber} if self.transcriber_factory else {}))
+                        self.active = factory(**({'transcriber':transcriber} if self.transcriber_factory else {}))
                         self.active_backend = backend
                         self.startup_environment=current_environment
                     self._attempt_failed = False

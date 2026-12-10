@@ -2,7 +2,7 @@
 from dataclasses import dataclass, replace
 from pathlib import Path
 from cortex.contracts import Part
-from cortex.egress.presentation import (PresentationProfile,prepare_parts as prepare,renderer_for,artifact_directory)
+from cortex_im.presentation import (PresentationProfile,prepare_parts as prepare,renderer_for,artifact_directory,project_diff)
 from cortex.rendering import image_parts
 from cortex_slack.math.detection import detect,normalize,simplify_trivial_math
 from cortex_slack.math.layout import units
@@ -13,6 +13,9 @@ class Presentation(PresentationProfile):
     native_diff:bool=True
     turn_diff:bool=True
     markdown_images:bool=False
+    def __post_init__(self):
+        if self.diff_renderer is None:
+            object.__setattr__(self, 'diff_renderer', _turn_diff)
     def formulas(self,text):return detect(text)
     def normalize(self,text,formulas):return normalize(text,formulas)
     async def fallback(self,session,text):return await math_fallback(session,text)
@@ -102,8 +105,7 @@ class Presentation(PresentationProfile):
     def slack_layout(self,part):
         from cortex_slack.rendering import renderer,diffs
         if part.kind=='diff' and not part.text:
-            from cortex.egress.presentation import diff_text
-            text=diff_text(part)
+            text=project_diff(part, self.diff_renderer)
         else:
             text=part.text or ''
         if part.kind=='text' or not self.native_markdown:
@@ -124,6 +126,11 @@ class Presentation(PresentationProfile):
             )
             for idx,piece in enumerate(pieces)
         ]
+
+
+def _turn_diff(raw, source):
+    from cortex_harness.turn_diff import diff_message
+    return diff_message(raw, source)
 
 LOCAL_MATH_FALLBACK_ERRORS = frozenset({
     'formula_invalid', 'formula_too_wide', 'formula_too_tall', 'formula_limit',

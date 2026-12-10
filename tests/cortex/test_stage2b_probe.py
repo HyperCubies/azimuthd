@@ -4,9 +4,9 @@ import sqlite3
 
 import pytest
 
-from cortex.archive import Archive, ArchiveEvent
+from cortex_im.archive import Archive, ArchiveEvent
 from cortex.contracts import Target
-from cortex.dreaming.local_runner import LocalDreamingRunner
+from cortex_plugins.dreaming.local_runner import LocalDreamingRunner
 from cortex.live_policy import LivePolicy, OriginLease, PolicyWriter
 from cortex.memory_domain import Address, Edit, Plan, PreferenceTransaction
 from cortex.observer import Observer

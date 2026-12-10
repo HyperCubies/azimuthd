@@ -13,7 +13,7 @@ import pytest
 
 from cortex.contracts import Part, Session, Target, TurnResult
 from cortex.plugins.registry import Registry
-from cortex.preferences.profiles import for_channel, resolve_announce_tool_reuse
+from cortex_plugins.preferences.profiles import for_channel, resolve_announce_tool_reuse
 from cortex.store import Store
 
 

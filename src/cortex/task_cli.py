@@ -126,10 +126,10 @@ def main(argv=None):
         help_cmd.add_argument('--json', action='store_true')
 
         sub.add_parser('subthreads', help='Read same-group QQ coordinator background milestones')
-        sub.add_parser('qq-groups', help='Discover gateway groups as the private QQ owner')
-        json_args(sub.add_parser('qq-route-preview', help='Preview add-group/set-mode; show the confirmation phrase'))
-        apply_qq = sub.add_parser('qq-route-apply', help='Apply a QQ route preview after a later owner confirmation')
-        apply_qq.add_argument('preview_id')
+        from .platform_registry import adapters
+        for adapter in adapters(discover=True):
+            if adapter.onboarding:
+                adapter.onboarding('task_cli_options', sub, json_args)
         op = sub.add_parser('op', help='Call an adapter operation; read docs for its schema',
                             description='Call a task-bound adapter operation (e.g. QQ forward.search or forward.quote). '
                                         'Run cortex-task docs or cortex-task op catalog for schemas.')
@@ -186,12 +186,8 @@ def main(argv=None):
             return request(prefix + 'update')
         if cmd == 'subthreads':
             return request(prefix + 'subthreads')
-        if cmd == 'qq-groups':
-            return request(prefix + 'qq/groups')
-        if cmd == 'qq-route-preview':
-            return request(prefix + 'qq/groups/preview', method='POST', body=payload(args))
-        if cmd == 'qq-route-apply':
-            return request(prefix + 'qq/groups/apply', method='POST', body={'preview_id': args.preview_id})
+        if handler := getattr(args, 'surface_handler', None):
+            return handler(args, request)
         if cmd == 'status':
             return request(prefix + 'status/' + segment(args.delivery_id), query={'version': args.version, 'wait': args.wait})
         if cmd == 'retry':

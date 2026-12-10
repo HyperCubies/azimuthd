@@ -2,7 +2,10 @@
 import httpx
 from cortex.contracts import CortexError
 
-from cortex.egress.native_quote import FORWARD_DENIED, FORWARD_OPERATIONS, FORWARD_KEY_PREFIX, FORWARD_PART_PREFIX
+from cortex.egress.native_quote import FORWARD_DENIED, FORWARD_OPERATIONS
+
+FORWARD_KEY_PREFIX = 'qq:native-quote:'
+FORWARD_PART_PREFIX = FORWARD_KEY_PREFIX
 
 
 DOCS='''# QQ adapter operations

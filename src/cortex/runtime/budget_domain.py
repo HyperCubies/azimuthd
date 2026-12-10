@@ -291,8 +291,10 @@ def sample_legacy(cfg, *, owner=None):
             raw = (item/'stat').read_text(); fields = raw[raw.rindex(')')+2:].split()
             entries[int(item.name)] = (int(fields[1]), fields[19], (item/'cmdline').read_bytes().split(b'\0'))
         except (OSError, ValueError): pass
+    from cortex.platform_registry import lifecycle
+    execution_modules = (b'cortex.cli', *(name for names in lifecycle('execution_modules') for name in names))
     controllers = {pid for pid,(_,_,args) in entries.items()
-        if any(name in args for name in (b'qq_agent_controller.cli', b'cortex_qq.standalone.cli', b'cortex.cli')) or any(x.endswith(b'/session_worker.py') for x in args)}
+        if any(name in args for name in execution_modules) or any(x.endswith(b'/session_worker.py') for x in args)}
     def owned(pid):
         seen = set()
         while pid in entries and pid not in seen:

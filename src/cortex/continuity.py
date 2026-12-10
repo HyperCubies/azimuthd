@@ -6,6 +6,8 @@ Combines three read-only signals without LLM overhead:
   - Route C: Canonical (repo_key, relpath) footprint overlap & dirty worktrees (<= 30m)
 """
 from __future__ import annotations
+
+from .migration import legacy_record_platform
 from cortex import paths
 
 from collections import OrderedDict
@@ -137,8 +139,10 @@ def _age_label(delta_s: float) -> str:
 
 def _compact_one_line(text: str, limit: int = 96) -> str:
     raw = text or ''
-    if 'Slack context:' in raw and 'User message:' in raw:
-        raw = raw.split('User message:', 1)[1]
+    from .platform_registry import lifecycle
+    legacy_texts = lifecycle('history_text', raw)
+    if legacy_texts:
+        raw = legacy_texts[0]
     s = ' '.join(raw.split())
     if len(s) <= limit:
         return s
@@ -146,10 +150,9 @@ def _compact_one_line(text: str, limit: int = 96) -> str:
 
 
 def _channel_display(platform: str, channel_id: str, channels: dict[str, str]) -> str:
-    name = channels.get(channel_id, '')
-    if platform == 'qq':
-        return f'qq:{name}({channel_id})' if name else f'qq:{channel_id}'
-    return f'#{name}({channel_id})' if name else channel_id
+    from .platform_registry import behavior
+    return behavior(platform, 'format_channel', platform, channel_id, channels,
+                    default=f'{channels.get(channel_id)}({channel_id})' if channels.get(channel_id) else channel_id)
 
 
 def _extract_user_texts(box) -> list[str]:
@@ -198,7 +201,7 @@ def _extract_mentioned_targets(texts: list[str], workspace: str) -> tuple[set[st
     joined = '\n'.join(texts)
     for m in re.finditer(r'(?:/[\w.-]+){2,}|[\w.-]+/[\w./-]+|\b[\w.-]+\.[A-Za-z0-9]{1,8}\b', joined):
         raw = m.group(0).strip('.,:;()[]{}<>"\'`')
-        if raw.startswith(('http://', 'https://', 'slack://')):
+        if '://' in raw:
             continue
         cand = Path(raw) if raw.startswith('/') else (Path(workspace) / raw)
         if cand.exists():
@@ -323,7 +326,7 @@ def _route_a_pulse(
                         conclusion_ts = float(res_row['fin_ts'] or 0.0)
 
             target = sdata.get('target') or {}
-            plat = str(target.get('platform') or 'slack')
+            plat = legacy_record_platform(target)
             chan = str(target.get('channel') or '')
             ws = str(sdata.get('workspace') or '')
             _, ws_top = canonical_repo_root(ws) if ws else ('', Path('/'))
@@ -395,7 +398,7 @@ def _route_b_entity_recall(
             if not ev or not ev.get('clean_text'):
                 continue
             seen_conv.add(cid)
-            plat = str(r['platform'] or 'slack')
+            plat = legacy_record_platform(r)
             chan = str(r['channel_id'] or r['profile'] or '')
             out.append({
                 'conversation_id': cid,
@@ -614,7 +617,7 @@ def _route_c_overlap(
                     except OSError:
                         continue
                 target = sdata.get('target') or {}
-                ch_lbl = _channel_display(str(target.get('platform') or 'slack'), str(target.get('channel') or ''), channels)
+                ch_lbl = _channel_display(legacy_record_platform(target), str(target.get('channel') or ''), channels)
                 st_lbl = '运行中' if row['is_running'] else _age_label(now - float(row['last_ts']))
                 edit_hit = sorted(rel for (rk, rel) in (edits & watched_files))
                 read_hit = sorted(rel for (rk, rel) in (reads & watched_files) if (rk, rel) not in edits)
@@ -659,10 +662,9 @@ def for_turn(
         cfg = getattr(session, 'config', {}) or {}
         if cfg.get('public') or cfg.get('ephemeral') or box is None:
             return ''
-        if session.target.platform == 'slack':
-            from cortex.slack_identity import collaborator_input
-            if any(collaborator_input(session, item) for item in box.items):
-                return ''
+        from .platform_registry import behavior
+        if behavior(session.target.platform, 'continuity_skip', session, box, default=False):
+            return ''
         user_texts = _extract_user_texts(box)
         if not user_texts:
             return ''

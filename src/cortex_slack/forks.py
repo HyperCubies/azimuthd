@@ -5,7 +5,6 @@ import json
 import re
 import time
 from urllib.parse import parse_qs, urlsplit
-from uuid import NAMESPACE_URL, uuid5
 
 from cortex.contracts import CortexError, Part, Target
 from cortex.egress import Egress
@@ -116,7 +115,7 @@ class Forks:
         if source.workspace != base.workspace:
             raise CortexError('fork_source_workspace_changed', category='routing')
         backend = point.choice['backend']
-        from cortex.calibration.isolation import mark_native, native_actor
+        from cortex.native_actor_affinity import mark_native, native_actor
         personal_actor = native_actor(self.store, backend, point.native_id)
         if personal_actor and personal_actor != row['actor']:
             raise CortexError('fork_source_not_available', category='routing')
@@ -125,27 +124,11 @@ class Forks:
         leases = tuple(r[0] for r in self.store.db.execute(
             'SELECT token FROM leases WHERE session_id=?', (point.session_id,)))
         self.store.db.execute("UPDATE slack_native_forks SET state='materializing' WHERE event_id=?", (event,))
-        if backend == 'codex':
-            from cortex_harness import codex_fork
-            marker = (codex_fork.MessagePoint(input_id=point.input_id) if point.input_id else
-                      codex_fork.MessagePoint(turn_id=point.native_turn_id, turn_input_ids=point.input_ids,
-                                              assistant_id=point.native_item_id, assistant_text=point.text))
-            child = await codex_fork.fork(selected, marker, revoked_values=leases)
-        elif backend == 'dsh':
-            from cortex_harness import dsh_fork
-            marker = ({'input_id': point.input_id} if point.input_id else
-                      {'turn_input_ids': point.input_ids, 'assistant_id': point.native_item_id,
-                       'assistant_text': point.text})
-            child = await dsh_fork.fork(selected, marker, str(uuid5(NAMESPACE_URL, 'slack-native-fork:' + event)),
-                                        lease_values=leases)
-        elif backend == 'agy':
-            from cortex_harness import agy_fork
-            marker = ({'input_id': point.input_id} if point.input_id else
-                      {'turn_input_ids': point.input_ids, 'assistant_text': point.text,
-                       'step_index': int(point.native_item_id) if point.native_item_id.isdecimal() else None})
-            child = await agy_fork.fork(selected, marker, lease_values=leases)
-        else:
-            raise CortexError('fork_native_backend_unavailable', category='harness')
+        from cortex.harness_registry import ForkPoint, fork_native
+        marker = ForkPoint(point.input_id, point.native_turn_id, point.input_ids,
+                           point.native_item_id, point.text)
+        child = await fork_native(selected, marker, request_key='slack-native-fork:' + event,
+                                  lease_values=leases)
         with self.store.tx():
             mark_native(self.store, backend, child, personal_actor)
             delivery = Egress(self.store).send(point.session_id, 'slack-native-fork:' + event,

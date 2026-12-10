@@ -3,6 +3,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 import os
 
+# Retain secret filtering for historical host environment variable names.
+LEGACY_SECRET_ENV_PREFIXES = ('QQ_AGENT_',)
+
 
 def current_host_environment() -> dict[str, str]:
     """Return a detached snapshot of the Controller's host environment."""

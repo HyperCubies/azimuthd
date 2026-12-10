@@ -2,7 +2,7 @@
 
 Inspection is read-only. Explicit application changes only the inspected input;
 it neither constructs Store (which migrates) nor replays native work. The
-scheduled-silence mode also reconciles the confirmed QQ run after an old guard
+scheduled-silence mode also reconciles the confirmed provider run after an old guard
 mistook an allowed provider silence for an unanswered owner message.
 """
 import argparse
@@ -138,16 +138,20 @@ def reconcile_scheduled_silence(database, turn_id, *, apply=False, native_reader
     native identity and original input/final are checked before a short CAS repair.
     """
     from cortex.contracts import InputItem, Part
+    from cortex.platform_registry import behavior
+
+    def platform_for(db, item):
+        row = db.execute('SELECT data FROM sessions WHERE session_id=?', (item['session_id'],)).fetchone()
+        return json.loads(row['data'])['target']['platform']
 
     def snapshot(db):
         turn, item = read_target(db, turn_id)
         context = json.loads(item['source_context'] or '{}')
-        if item['kind'] != 'provider' or context.get('allow_silent') is not True:
+        scheduled = (item['kind'] == 'provider' or
+                     item['kind'] == 'automatic' and context.get('origin') == 'scheduled')
+        if not scheduled or context.get('allow_silent') is not True:
             raise ValueError('input does not carry the provider silent capability')
-        row = db.execute('''SELECT r.*,b.execution_model FROM qq_scheduled_runs r
-            JOIN qq_scheduled_taskbooks b ON b.origin_source=r.origin_source AND b.plan_id=r.plan_id
-            AND b.version=r.taskbook_version WHERE r.execution_task_id=? AND r.run_id=?
-            AND r.origin_source=?''', (item['item_id'], context.get('scheduled_run_id'), context.get('origin_source'))).fetchone()
+        row = behavior(platform_for(db, item), 'scheduled_silence_snapshot', db, item, context)
         if row is None or row['execution_model'] != 'ordinary_silent':
             raise ValueError('confirmed taskbook/run does not permit silence')
         deliveries = db.execute('SELECT delivery_id,request_key,state FROM deliveries WHERE source_session=?',
@@ -189,11 +193,7 @@ def reconcile_scheduled_silence(database, turn_id, *, apply=False, native_reader
 
     return _reconcile_guarded_silence(
         database, turn_id, apply=apply, snapshot_fn=snapshot, verify_fn=verify,
-        extra_apply=lambda db, snap: db.execute(
-            """UPDATE qq_scheduled_runs SET state='silent',outcome='silent',error_json=NULL
-               WHERE origin_source=? AND run_id=?""",
-            (snap[2]['origin_source'], snap[2]['run_id']),
-        ),
+        extra_apply=lambda db, snap: behavior(platform_for(db, snap[1]), 'scheduled_silence_apply', db, snap[2]),
     )
 
 

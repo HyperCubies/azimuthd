@@ -1,5 +1,11 @@
 # Parallel development, central integration and deployment
 
+`bin/azimuthd-surface-verify --output /path/to/evidence` runs the public and
+affected IM/Surface regression tests, builds wheel/sdist, audits both and runs
+the non-IM Surface end-to-end test against the installed wheel. `--stage`
+selects `manifest`, `tests` or `package` for incremental verification. Supply
+`--shared-tools` only when checking deployment-specific external integrations.
+
 Development locations are trusted peers. Git is the source/version record; the
 production runtime directory is not a development source of truth. Each change
 uses a topic branch or separate worktree, preserving other threads' pending work.

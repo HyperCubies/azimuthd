@@ -6,71 +6,8 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 import httpx
-from ..contracts import CortexError,Part
+from ..contracts import CortexError, Part
 from ..markdown_math import normalize_markdown_math
-
-
-def qq_presentation_options(part: Part) -> dict:
-    """Parse QQ presentation metadata attached to Part.source."""
-    if not part.source.startswith('qq:presentation:'):
-        return {}
-    try:
-        parsed = json.loads(part.source.removeprefix('qq:presentation:'))
-    except ValueError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def normalize_qq_forward_meta(raw) -> dict | None:
-    """Validate and normalize optional QQ merged-forward preview metadata."""
-    if raw is None:
-        return None
-    if hasattr(raw, 'model_dump'):
-        raw = raw.model_dump(mode='json', exclude_none=True)
-    if not isinstance(raw, dict):
-        raise ValueError('qq_forward_meta must be a JSON object')
-    allowed = {'source', 'summary', 'prompt', 'news'}
-    extra = set(raw) - allowed
-    if extra:
-        raise ValueError('qq_forward_meta unsupported fields: ' + ', '.join(sorted(extra)))
-    result: dict = {}
-    for field in ('source', 'summary', 'prompt'):
-        val = raw.get(field)
-        if val is None:
-            continue
-        if not isinstance(val, str):
-            raise ValueError(f'qq_forward_meta.{field} must be a string')
-        cleaned = val.strip()
-        if cleaned:
-            result[field] = cleaned
-    if raw.get('news') is not None:
-        news_raw = raw['news']
-        if not isinstance(news_raw, list):
-            raise ValueError('qq_forward_meta.news must be a list of strings')
-        lines: list[str] = []
-        for item in news_raw:
-            if isinstance(item, str):
-                text = item.strip()
-            elif isinstance(item, dict) and isinstance(item.get('text'), str):
-                text = item['text'].strip()
-            else:
-                raise ValueError('qq_forward_meta.news items must be strings')
-            if text:
-                lines.append(text)
-        if lines:
-            result['news'] = lines
-    return result or None
-
-
-def is_markdown_image_part(part: Part) -> bool:
-    """Return whether part represents a Markdown-rendered card rather than a photo/source image."""
-    if part.kind != 'image':
-        return False
-    if part.source in {'cortex:md_img', 'qq:md_img'}:
-        return True
-    if qq_presentation_options(part).get('md_img'):
-        return True
-    return bool(part.path) and '.qq-image-delivery' in Path(part.path).parts
 
 async def render_markdown(
     url: str,

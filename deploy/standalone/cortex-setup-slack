@@ -14,7 +14,7 @@ for candidate_src in (
         sys.path.insert(0, str(candidate_src))
 
 from slack_sdk import WebClient
-from cortex.preferences import profiles
+from cortex_plugins.preferences import profiles
 from cortex.paths import config_dir, resolve_cortex_config_path, resolve_state_dir
 
 os.umask(0o077)

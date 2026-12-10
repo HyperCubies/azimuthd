@@ -90,7 +90,12 @@ def prompt_selection(config, isolated_profile, inherited_ids, inherited_locale, 
     if isolated_profile or config.get("public") or audience in ('public', 'isolated'):
         if "policy_packs" not in config:
             return [], "en"
-        selected = [key for key in resolve_policy_packs(config) if key in _PUBLIC_PACKS]
+        try:
+            selected = [key for key in resolve_policy_packs(config) if key in _PUBLIC_PACKS]
+        except ValueError:
+            # Malformed configuration cannot opt a public/isolated turn into
+            # any guidance. Read-only config diagnostics still validate it.
+            return [], "en"
         return selected, str(config.get("policy_pack_locale") or "en") if selected else "en"
     locale = config.get("policy_pack_locale")
     if "policy_packs" in config:

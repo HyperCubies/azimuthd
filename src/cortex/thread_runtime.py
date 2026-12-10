@@ -8,7 +8,8 @@ import json
 
 def announce(store, session, *, runtime=None, suffix=''):
     target = session.target
-    if target.platform != 'slack' or not target.thread or session.config.get('native_fork_event'):
+    from .platform_registry import behavior
+    if not behavior(target.platform, 'thread_announcement', session, default=False):
         return None
     runtime = runtime or {}
     backend = runtime.get('harness') or session.harness

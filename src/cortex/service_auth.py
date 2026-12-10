@@ -1,4 +1,5 @@
 """Long-lived local service principals, distinct from worker task leases."""
+from .platform_registry import supports, behavior
 from dataclasses import dataclass
 import hmac
 import re
@@ -16,7 +17,7 @@ def target_authorizer(config):
         # Status on the producer's own receipts short-circuits before the
         # cross-source authorization hook. All other status reads are denied.
         allowed = service_table(config).get(MODEL_CATALOG_SERVICE, {}).get('default_target', {})
-        return (operation == 'c2c' and target.platform == 'slack'
+        return (operation == 'c2c' and supports(target.platform, 'private_c2c_push')
                 and target.platform == allowed.get('platform') and target.channel == allowed.get('channel'))
     return authorize
 
@@ -95,26 +96,13 @@ def binding_lookup_allowed(config, source, session_id):
 
 
 def coordinator_slack_target(source, target):
-    """The semi-public QQ coordinator's explicit Slack work channel."""
-    config = source.config
-    channel = str(config.get('coordinator_slack_channel') or '').strip()
-    return bool(
-        config.get('semi_public') and not config.get('public')
-        and source.target.platform == 'qq' and source.target.thread is None
-        and config.get('qq_thread_mode') == 'coordinator'
-        and channel and target.platform == 'slack' and target.channel == channel
-    )
+    from .platform_registry import behavior
+    return behavior(source.target.platform, 'coordinator_target', source, target, default=False)
 
 
 def coordinator_slack_worker(source, worker):
-    return bool(
-        worker and worker.target.thread
-        and coordinator_slack_target(source, worker.target)
-        and not worker.config.get('ephemeral')
-        and not worker.config.get('native_fork_actor')
-        and worker.config.get('coordinator_slack_worker') is True
-        and str(worker.config.get('coordinator_qq_group') or '').strip() == source.target.channel
-    )
+    from .platform_registry import behavior
+    return behavior(source.target.platform, 'coordinator_worker', source, worker, default=False)
 
 
 def session_target_allowed(config, source, target, operation, session_id=None, *, target_session=None):
@@ -149,7 +137,7 @@ def restricted_c2c_allowed(scope, body, target):
     """A service may post text-only C2C to an explicitly configured Slack channel."""
     prefix = scope.get('request_key_prefix') if isinstance(scope, dict) else None
     return bool(
-        prefix and target and target.platform == 'slack' and target.channel
+        prefix and target and supports(target.platform, 'private_c2c_push') and target.channel
         and target.channel in scope.get('channels', ())
         and body.mode == 'c2c'
         and body.request_key.startswith(prefix) and len(body.request_key) > len(prefix)
@@ -157,7 +145,7 @@ def restricted_c2c_allowed(scope, body, target):
              or (body.destination == 'existing' and target.thread
                  and re.fullmatch(r'[0-9]+\.[0-9]{6}', target.thread) and not body.title))
         and body.model is None and body.harness is None
-        and not any((body.source_label, body.replace_message_id, body.reply_to_message_id,
-                     body.qq_forward, body.qq_forward_meta))
+        and not any((body.source_label, body.replace_message_id, body.reply_to_message_id))
+        and not behavior(target.platform, 'active_legacy_send_options', body, default=False)
         and all(p.kind in {'text', 'markdown'} and not (p.path or p.files) for p in body.parts)
     )

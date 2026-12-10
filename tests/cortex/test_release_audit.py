@@ -33,6 +33,7 @@ def test_flags_lazy_imports_and_private_deployment_text(tmp_path):
         ('privacy', 'deploy/unit.example', 1),
         ('privacy', '.github/workflows/ci.yml', 1),
         ('privacy', 'Dockerfile', 1),
+        ('dependency_dag', 'src/cortex/module.py', 2),
     ]
 
 
@@ -81,8 +82,77 @@ def test_core_imports_without_adapters():
     assert audit['import_smoke'](audit['ROOT']) == []
 
 
+def test_architecture_gate_rejects_reverse_edges_and_surface_branches(tmp_path):
+    core = tmp_path/'src/cortex'
+    core.mkdir(parents=True)
+    (core/'dispatch.py').write_text(
+        "def send(target):\n    if target.platform == 'slack':\n        return True\n")
+    image = tmp_path/'src/cortex_im'
+    image.mkdir(parents=True)
+    (image/'inbound.py').write_text('from cortex_qq import ingress\n')
+    router = tmp_path/'src/cortex_router'
+    router.mkdir(parents=True)
+    (router/'daemon.py').write_text('import cortex_slack\n')
+    members = {
+        'src/cortex/dispatch.py',
+        'src/cortex_im/inbound.py',
+        'src/cortex_router/daemon.py',
+    }
+
+    issues = audit['architecture_findings'](tmp_path, members)
+
+    assert {(issue['kind'], issue['file']) for issue in issues} == {
+        ('core_surface_branch', 'src/cortex/dispatch.py'),
+        ('dependency_dag', 'src/cortex_im/inbound.py'),
+        ('dependency_dag', 'src/cortex_router/daemon.py'),
+    }
+
+
+def test_architecture_gate_limits_platform_migrations_to_expiring_allowlist(tmp_path):
+    path = tmp_path/'src/cortex/route_migration.py'
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '# Retire in v0.8.0 when the legacy routes.json schemas are no longer supported.\n'
+        "def migrate(platform):\n    if platform == 'slack':\n        return True\n")
+
+    assert audit['architecture_findings'](tmp_path, {'src/cortex/route_migration.py'}) == []
+
+    path.write_text("def migrate(platform):\n    if platform == 'slack':\n        return True\n")
+    assert audit['architecture_findings'](tmp_path, {'src/cortex/route_migration.py'}) == [
+        {'kind': 'migration_retirement_missing', 'file': 'src/cortex/route_migration.py', 'line': 1},
+    ]
+
+
 def test_repository_tree_has_zero_release_audit_findings():
     assert audit['audit'](audit['ROOT']) == []
+
+
+def test_architecture_gate_checks_unlisted_modules_and_dynamic_imports(tmp_path):
+    path = tmp_path / 'src/cortex/unlisted.py'
+    path.parent.mkdir(parents=True)
+    path.write_text("import importlib\nvalue = importlib.import_module('cortex_im.audience')\n"
+                    "def selected(platform):\n    return platform == 'qq'\n")
+    findings = audit['architecture_findings'](tmp_path, set())
+    assert {(item['kind'], item['line']) for item in findings} == {
+        ('dependency_dag', 2), ('core_surface_branch', 4)}
+
+
+@pytest.mark.parametrize('source', [
+    "result = platform == 'slack'\n",
+    "def selected(platform):\n    return platform == 'qq'\n",
+    "names = [name for name in ('qq', 'slack')]\n",
+    "match platform:\n    case 'qq':\n        pass\n",
+    "if 'cortex_slack.listener' in entries:\n    pass\n",
+    "units = [unit for unit in ('cortex-qq-public.service',)]\n",
+    "selected = b'cortex_qq.standalone.cli' in command\n",
+])
+def test_architecture_gate_covers_expression_and_pattern_branches(tmp_path, source):
+    path = tmp_path / 'src/cortex/selector.py'
+    path.parent.mkdir(parents=True)
+    path.write_text(source)
+    assert {item['kind'] for item in audit['architecture_findings'](tmp_path, set())} == {'core_surface_branch'}
+
+
 def test_optional_site_patterns_loaded_from_export_root(tmp_path):
     scripts = tmp_path / 'scripts'
     scripts.mkdir()

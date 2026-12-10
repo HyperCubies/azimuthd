@@ -5,16 +5,18 @@ import asyncio
 from dataclasses import asdict, replace
 import json
 import logging
+import re
 from pathlib import Path
 import sys
 import uuid
 
+from cortex.harness_registry import HarnessRegistration
 from cortex.contracts import CortexError, HarnessEvent, InterruptResult, Part, TurnResult
 from .app_server import AppServerError, AsyncJsonlAppServer, AppServerResponseError
 from .capacity import NativeTurnError, Policy, continuation
 from .common import task_mcp_args
 from .common import NO_REPLY, NO_REPLY_MARKERS, Consumption, environment, item_text, prepare_audio, render_user_context, settle, steer_notice_for
-from .custom_provider import codex_launch_command, codex_route_provider, upstream_model_id
+from .custom_provider import codex_launch_command, codex_route_provider, start_codex_stream_guard, upstream_model_id
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,7 @@ class CodexHarness(Consumption):
         super().__init__()
         self.server_factory, self.transcriber = server_factory, transcriber
         self.server = None
+        self.stream_guard = None
         self.thread_id = self.turn_id = self.cortex_turn_id = None
         self.run_task = None
         self.client_inputs = {}
@@ -76,21 +79,23 @@ class CodexHarness(Consumption):
                 env['CODEX_HOME'],
                 public=bool(cfg.get('public') or cfg.get('codex_permission_profile')),
             )
-        command = codex_launch_command(cfg, env)
-        task_http = cfg.get('native_http_context')
-        if cfg.get('codex_task_mcp') and task_http and task_http.get('database') and task_http.get('session_id'):
-            mcp_args = task_mcp_args(task_http)
-            command.extend([
-                '-c', 'mcp_servers.cortex_task.command=' + json.dumps(sys.executable),
-                '-c', 'mcp_servers.cortex_task.args=' + json.dumps(mcp_args),
-                # Headless turns use approvalPolicy=never, where Codex refuses any
-                # MCP call that asks for approval. cortex_task is the controller's
-                # own, task-scoped surface (the HTTP API still enforces authority),
-                # so it must not be gated on an approval nobody can answer.
-                '-c', 'mcp_servers.cortex_task.default_tools_approval_mode=' + json.dumps('approve'),
-            ])
-        self.server = self.server_factory(command, cwd=session.workspace, env=env)
+        async def report_pre_header_timeout():
+            await self.progress('↻ 上游响应超时，等待自动重试…', phase='provider_retry')
+
+        self.stream_guard, guard_url = await start_codex_stream_guard(
+            cfg, env, on_pre_header_timeout=report_pre_header_timeout)
         try:
+            command = codex_launch_command(cfg, env, guard_url=guard_url)
+            task_http = cfg.get('native_http_context')
+            if cfg.get('codex_task_mcp') and task_http and task_http.get('database') and task_http.get('session_id'):
+                mcp_args = task_mcp_args(task_http)
+                command.extend([
+                    '-c', 'mcp_servers.cortex_task.command=' + json.dumps(sys.executable),
+                    '-c', 'mcp_servers.cortex_task.args=' + json.dumps(mcp_args),
+                    # cortex_task is task-scoped and enforces its own authority.
+                    '-c', 'mcp_servers.cortex_task.default_tools_approval_mode=' + json.dumps('approve'),
+                ])
+            self.server = self.server_factory(command, cwd=session.workspace, env=env)
             await self.server.start()
             await self.server.initialize()
             common = {'cwd': session.workspace, 'approvalPolicy': cfg.get('approval_policy', 'never'),
@@ -110,8 +115,15 @@ class CodexHarness(Consumption):
                 except AppServerResponseError as exc:
                     if cfg.get('native_fork_event') or not rollout_unavailable(exc):
                         raise
+                    from cortex.context_rebuild.control import is_context_exempt
+                    if not is_context_exempt(session):
+                        raise CortexError(
+                            'context_archive_unavailable',
+                            'The previous Codex history could not be resumed. No new model turn was submitted.',
+                            category='context', retryable=True,
+                        ) from exc
                     # A deleted rollout must not poison every later turn with
-                    # the same dead thread id; the started event rebinds this.
+                    # the same dead thread id on explicitly exempt routes.
                     self.resume_recovered = {
                         'native_session_id': session.native_session_id,
                         'detail': str(exc)[:400],
@@ -293,6 +305,12 @@ class CodexHarness(Consumption):
                         # Completed assistant items carry full text; started tools establish side-effect risk.
                         if method == 'item/completed' or item.get('type') != 'agentMessage':
                             await self._item(item, finals,phase='running' if method=='item/started' else 'completed')
+                    elif method == 'error' and params.get('willRetry') is True:
+                        error = params.get('error') or {}
+                        message = str(error.get('message') or '') if isinstance(error, dict) else ''
+                        count = re.search(r'\b(\d+)\s*/\s*(\d+)\b', message)
+                        label = f' ({count.group(1)}/{count.group(2)})' if count else ''
+                        await self.progress(f'↻ 上游连接异常，正在自动重试{label}…', phase='provider_retry')
                     elif method == 'thread/compacted':
                         self.prompt_context_compacted = True
                     elif method in {'item/agentMessage/delta', 'item/reasoning/summaryTextDelta'}:
@@ -561,7 +579,23 @@ class CodexHarness(Consumption):
 
     async def close(self):
         server, self.server = self.server, None
-        if isinstance(server, AsyncJsonlAppServer):
-            await server.close(close_process_group=True)
-        elif server is not None:
-            await server.close()
+        try:
+            if isinstance(server, AsyncJsonlAppServer):
+                await server.close(close_process_group=True)
+            elif server is not None:
+                await server.close()
+        finally:
+            guard, self.stream_guard = self.stream_guard, None
+            if guard is not None:
+                await guard.close()
+
+
+async def _fork_point(session, point, *, request_key, lease_values):
+    from . import codex_fork
+    marker = (codex_fork.MessagePoint(input_id=point.input_id) if point.input_id else
+              codex_fork.MessagePoint(turn_id=point.turn_id, turn_input_ids=point.input_ids,
+                                      assistant_id=point.item_id, assistant_text=point.text))
+    return await codex_fork.fork(session, marker, revoked_values=lease_values)
+
+
+ADAPTER = HarnessRegistration(CodexHarness, fork=_fork_point)

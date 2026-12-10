@@ -37,7 +37,11 @@ async def archive_backfill(host,runtime,archive):
 
 def install_registry(app,host):
     from fastapi import HTTPException,Request
-    from cortex.preferences import profiles
+    from cortex.plugin_registry import call
+    conf = getattr(host, 'config', None)
+    profiles = call(conf if isinstance(conf, dict) else None, 'profile_registry')
+    if profiles is None:
+        return
     from cortex_qq.configuration import registry_config_for
     def configuration():
         for domain in host.domains.values():
