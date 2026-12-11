@@ -15,7 +15,7 @@ from cortex.harness_registry import ForkPoint, fork_native, get
 from cortex_harness.errors import classify_harness_error
 from test_claude_harness import NATIVE, calls, fake as claude_executable  # pytest fixture
 
-NAMES = ('codex', 'claude', 'dsh', 'agy')
+NAMES = ('codex', 'claude', 'dsh', 'agy', 'opencode')
 
 
 class CodexServer:
@@ -208,6 +208,15 @@ def backend(request, tmp_path, claude_executable):
                 devices.append(AgyCore(mode, *a, **kw))
                 return devices[-1]
             run = cls(core_factory=driver)
+        elif name == 'opencode':
+            from opencode_wire import OpenCodeWire
+            run = cls()
+            device = OpenCodeWire(run, mode)
+            devices.append(device)
+            run._start, run.close = device.start, device.close
+            options.update(model='probe', provider='mock')
+            if mode == 'invalid':
+                options['sandbox'] = 'invalid-mode'
         else:
             run = cls()
             options.update(claude_executable=str(claude_executable))
@@ -257,7 +266,7 @@ async def test_start_stream_sandbox_and_resume(backend, claude_executable):
             assert devices[0].options['sandbox_mode'] == 'workspace-write'
             assert devices[0].options['expected_conversation_id'] == 'native' and devices[0].options['strict_resume']
             assert '--sandbox' in devices[0].command
-        else:
+        elif name == 'claude':
             args = calls(claude_executable)[-1]['args']
             assert args[args.index('--permission-mode') + 1] == 'acceptEdits'
             assert args[-2:] == ['--resume', NATIVE]
@@ -298,8 +307,11 @@ async def test_interrupt_timeout_settle_native(backend, mode, tmp_path):
                 await asyncio.wait_for(task, 5)
             assert error.value.code == ('turn_timeout' if mode == 'timeout' else 'interrupted')
         if name == 'claude':
-            pid = int((tmp_path / 'waiting').read_text())
-            assert not Path(f'/proc/{pid}').exists()
+            marker = tmp_path / 'waiting'
+            # A full-turn timeout can expire while the child is starting.
+            if marker.exists():
+                pid = int(marker.read_text())
+                assert not Path(f'/proc/{pid}').exists()
             assert run.proc is None or run.proc.returncode is not None
         elif name == 'agy':
             assert devices[0].closed or not any(not f.done() for f in devices[0].turn_futures)
@@ -334,7 +346,7 @@ async def test_native_fork_contract(backend, monkeypatch, tmp_path):
     name, launch = backend
     _, session, _, _ = launch(resume='parent')
     point = ForkPoint(None, 'native-turn', ('input',), '17', 'answer')
-    if name == 'claude':
+    if name in ('claude', 'opencode'):
         with pytest.raises(CortexError, match='fork_native_backend_unavailable'):
             await fork_native(session, point, request_key='fork:1')
         return

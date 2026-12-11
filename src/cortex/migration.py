@@ -9,7 +9,7 @@ from __future__ import annotations
 
 def legacy_record_platform(record):
     """Pre-Surface history records without a platform were Slack records."""
-    return str(record.get('platform') or 'slack')
+    return str(dict(record).get('platform') or 'slack')
 
 
 from cortex.egress import Egress

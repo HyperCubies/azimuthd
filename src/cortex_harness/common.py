@@ -133,7 +133,7 @@ def native_key(backend, cfg):
         return f'dsh:{provider_name}:{upstream_model_id(model, provider_name)}'
     if backend == 'agy' and cfg.get('agy_account_id') not in (None, '', 'primary'):
         return 'agy@acct:' + cfg['agy_account_id']
-    provider_name = cfg.get('provider') if backend in {'agy', 'codex'} else None
+    provider_name = cfg.get('provider') if backend in {'agy', 'codex', 'opencode'} else None
     return backend + (':' + provider_name if provider_name else '')
 
 

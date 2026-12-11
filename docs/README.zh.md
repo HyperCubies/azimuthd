@@ -16,6 +16,7 @@
 
 - [部署安全与资源上限配置（英文）](operational-security.md)
 - [Claude Code 执行后端](claude-code-harness.zh.md)
+- [OpenCode 执行后端（英文）](opencode-harness.md)、独立托管 Profile 与 `!m oc/<model>` 选型。
 
 Slack、QQ 连通后可发 **!help** 即时查看当前实例用法，无需运行模型。
 详见[快速开始](quickstart.zh.md)、[QQ 接入](qq-adapter.zh.md)及[个人表达校准](audience-calibration.md)。

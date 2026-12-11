@@ -119,13 +119,6 @@ async def _retire_old_idle_workers(config: dict, target_commit: str) -> dict:
     db_path = config.get("db_path") or config["db"]
     store = Store(db_path)
     try:
-        before = {
-            r[0]
-            for r in store.db.execute(
-                "SELECT session_id FROM runtime_owners WHERE state='idle' AND generation!=?",
-                (target_commit,),
-            ).fetchall()
-        }
         pool = WorkerPool(
             config["checkout"],
             state_dir,
@@ -133,16 +126,10 @@ async def _retire_old_idle_workers(config: dict, target_commit: str) -> dict:
             store=store,
             idle_seconds=config.get("worker_idle_seconds", 600),
         )
-        await pool.retire_idle()
-        await pool.detach()
-        after = {
-            r[0]
-            for r in store.db.execute(
-                "SELECT session_id FROM runtime_owners WHERE state='idle' AND generation!=?",
-                (target_commit,),
-            ).fetchall()
-        }
-        retired = sorted(before - after)
+        try:
+            retired = sorted(await pool.retire_idle(generation=target_commit))
+        finally:
+            await pool.detach()
         return {"retired_sessions": retired, "count": len(retired)}
     finally:
         store.close()
@@ -400,21 +387,28 @@ from cortex.service_client import DEFAULT_CONFIG
 
 def main(argv=None):
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw[:1] == ['opencode']:
+        from .opencode_cli import main as opencode_main
+        raise SystemExit(opencode_main(raw[1:]))
     if raw[:1] == ["task"]:
         from cortex.task_cli import main as task_main
         raise SystemExit(task_main(raw[1:]))
     if raw[:1] == ["context"]:
         from .context_rebuild.__main__ import main as context_main
         return context_main(raw[1:])
+    if raw[:1] == ['service'] and raw[1:2] and raw[1] in {'render', 'install', 'uninstall', 'status', '--help', '-h'}:
+        from .web_service import service_main
+        return service_main(raw[1:])
     from . import __version__
     parser = argparse.ArgumentParser(prog="azimuthctl" if Path(sys.argv[0]).name == "azimuthctl" else "cortexctl")
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("context", help="Inspect or rebuild session context")
+    sub.add_parser('opencode', help='Managed OpenCode Profile status, models and native login')
 
     for name in ("service", "workers", "ingress"):
-        cmd = sub.add_parser(name)
+        cmd = sub.add_parser(name, help='Manage user services or run the Core service' if name == 'service' else None)
         cmd.add_argument("--config", required=True, type=Path)
         if name == "ingress":
             cmd.add_argument("--platform", choices=surface_names(), required=True)
@@ -592,6 +586,8 @@ def main(argv=None):
         except (OSError, ValueError, TypeError):
             pass
     onboarding.register(sub, plugin_config)
+    from .web_service import register as register_web
+    register_web(sub)
     for module in (policy_packs, plugins_cli, events_cli, mock_cli, render_cli, update_cli, route_cli):
         module.register(sub)
     for register in callbacks(plugin_config, 'cli'):

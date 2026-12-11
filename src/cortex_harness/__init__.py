@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 import json
 import logging
 import shlex
+from contextlib import AsyncExitStack
 
 from cortex.paths import setting as deployment_setting
 from pathlib import Path
@@ -57,6 +58,7 @@ def build_agy_route_chain(primary_model, alternate_model, accounts, preferred_ac
 
 def _upstream_activity(event):
     return (event.kind in {'commentary', 'tool_activity', 'subturn_final'}
+            or (event.kind == 'progress' and event.data.get('phase') == 'assistant' and bool(event.text))
             or (event.kind in {'lifecycle', 'turn_lifecycle'}
                 and (getattr(event, 'phase', None) or event.data.get('phase')) == 'thinking')
             or (event.kind == 'custom' and bool(event.data.get('delta')
@@ -86,6 +88,7 @@ class FallbackHarness:
         self.preparing = False
         self._retry_wake = asyncio.Event()
         self.before_attempt = None
+        self.native_guard = None
         self._turn_timeout = 1800.0
         self._turn_deadline = None
         self._attempt_failed = False
@@ -413,6 +416,9 @@ class FallbackHarness:
 
         configured = ([] if is_carbon_model(backend_model(primary))
                       else session.config.get('fallback_harnesses', default_fallbacks(primary)))
+        configured = ['opencode' if name == 'oc' else name for name in configured]
+        configured = [name for name in configured
+                      if name != 'opencode' or provider_route(name) != 'google-ai-plan']
         explicit = session.config.get('model_fallbacks')
         if (session.config.get('public') or session.config.get('internal_reuse_gate')) and session.config.get('fallback_harnesses') == []:
             explicit = None
@@ -453,6 +459,11 @@ class FallbackHarness:
                 routes[label] = (backend, model, None)
         declared = {}
         for index, spec in enumerate(explicit or ()):
+            fallback_provider = spec.get('provider')
+            if fallback_provider is None and spec['harness'] == 'opencode':
+                fallback_provider = provider_route('opencode')
+            if fallback_provider == 'google-ai-plan':
+                continue
             label = 'model-fallback:' + str(index)
             steps = [(None, None, None)]
             if spec['harness'] == 'agy' and session.config.get('preferred_agy_account') not in (None, 'primary'):
@@ -675,6 +686,8 @@ class FallbackHarness:
                     self._attempt_failed = False
                 async def emit_attempt(event):
                     nonlocal probe_settled
+                    if guard is not None and event.kind == 'started' and event.native_session_id:
+                        await guard.bind(event.native_session_id)
                     if availability is not None and selected_at is not None and not probe_settled and _upstream_activity(event):
                         availability.release_probe(backend, selected_at=selected_at, domain=domain,
                                                    auth_domain=auth_domain)
@@ -684,7 +697,16 @@ class FallbackHarness:
                     await emit(event)
 
                 attempt_started = True
-                result = await self.run_with_transient_retry(chosen, box, emit_attempt, transcriber)
+                async with AsyncExitStack() as stack:
+                    guard = (await stack.enter_async_context(self.native_guard(chosen, box.turn_id))
+                             if self.native_guard else None)
+                    self.active.native_guard_bind = guard.bind if guard else None
+                    self.active.native_creation_guard = guard.creating if guard else None
+                    try:
+                        result = await self.run_with_transient_retry(chosen, box, emit_attempt, transcriber)
+                    finally:
+                        self.active.native_guard_bind = None
+                        self.active.native_creation_guard = None
                 self._active_native_id = result.native_session_id or chosen.native_session_id
                 if availability is not None and not probe_settled:
                     availability.release_probe(backend, selected_at=selected_at, domain=domain,

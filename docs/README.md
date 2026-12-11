@@ -20,6 +20,7 @@ Managed IM supports DSH, OpenAI Codex, AGY and Claude Code. See [custom endpoint
 
 - [Operational security and configurable resource limits](operational-security.md)
 - [Claude Code harness](claude-code-harness.md)
+- [OpenCode harness](opencode-harness.md), managed Profile and `!m oc/<model>` selection.
 
 In Slack or QQ, send **!help**. It reads the current instance without invoking
 a model. See [Quickstart](quickstart.md#discover-features-from-chat) for model

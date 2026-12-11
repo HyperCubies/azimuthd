@@ -6,6 +6,7 @@ from urllib.parse import parse_qs,urlsplit
 import httpx
 from cortex.files.authority import FileError,PlatformRejected
 from cortex.files.transport import display_name,failure_diagnostics
+from cortex.transport import PREWRITE_ERRORS
 
 class SlackWeb:
     """Small Web API transport using the host's already shared httpx runtime."""
@@ -167,7 +168,7 @@ class SlackFiles:
                 if peer:
                     network["peer"] = list(peer)
                 break
-            except (httpx.ConnectError, httpx.ConnectTimeout):
+            except PREWRITE_ERRORS:
                 checkpoint(dict(receipt))
                 if attempt == 2:
                     raise
@@ -177,6 +178,8 @@ class SlackFiles:
         target = receipt["target"]
         await self.call("files_completeUploadExternal", files=[{"id": receipt["file_id"], "title": receipt["name"]}],
                         channel_id=target["channel"], thread_ts=target.get("thread_ts"), initial_comment=comment or None)
+        receipt["platform_accepted"] = True
+        checkpoint(dict(receipt))
         for attempt in range(12):
             receipt.update(operation="files.info", readback_attempt=attempt + 1)
             confirmed = await self.inspect(receipt)

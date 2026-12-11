@@ -58,9 +58,9 @@ def audience(cfg, channel, actor):
 
 
 from cortex.plugin_registry import Plugin
-from . import cli, context
+from . import cli, context, surface
 
 PLUGIN = Plugin(
-    cli=cli.register, initialize=initialize, doctor=doctor, context=context.provide,
+    cli=cli.register, initialize=initialize, doctor=doctor, context=context.provide, http=surface.router,
     hooks={'announce_tool_reuse': profiles.resolve_announce_tool_reuse, 'audience': audience, 'profile_registry': lambda: profiles},
 )

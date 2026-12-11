@@ -34,6 +34,8 @@ from cortex_harness.turn_diff import AcpFileChanges
 from cortex.harness_registry import HarnessRegistration
 from cortex.contracts import CortexError, HarnessEvent, InterruptResult, Part, TurnResult
 from .common import task_mcp_args
+from .tool_replay import ToolReplay
+from .agy_background import native_tool_rows, tool_replay_update
 from .common import (MARKER, NO_REPLY_MARKERS, SYSTEM_INPUT_KINDS, Consumption, environment, prepare_audio,
                      prompt_for, native_task_api, resolve_agy_guidance, settle, static_system_prompt, steer_notice_for)
 
@@ -295,6 +297,7 @@ class AgyHarness(Consumption):
 
     def __init__(self, *, core_factory=AgyAcpSession, transcriber=None):
         super().__init__()
+        self._tool_replay = ToolReplay('agy')
         self.core_factory, self.transcriber = core_factory, transcriber
         self.core = None
         self.session = None
@@ -408,6 +411,8 @@ class AgyHarness(Consumption):
                     allow_sandboxed_commands=cur_private)
                 if not allowed:
                     self.permission_denials.append(str(tool.get('name') or tool.get('kind') or 'tool'))
+                    if tool.get('toolCallId'):
+                        self.side_effects = self._tool_replay.observe(tool, denied=True)
                 return allowed
             extra_kwargs['on_permission'] = permission
 
@@ -511,6 +516,8 @@ class AgyHarness(Consumption):
         self.readable_media={str(Path(part.path).resolve()) for item in items for part in item.parts
             if part.kind in {'image','file','audio'} and part.path}
         self.reset(items, emit)
+        self._tool_replay = ToolReplay('agy')
+        tool_ids_by_step = {}
         if self.turn_id != box.turn_id:
             self._file_changes = AcpFileChanges(session.workspace) if self._turn_diff_enabled() else None
         self.turn_id, self.terminal = box.turn_id, False
@@ -524,6 +531,7 @@ class AgyHarness(Consumption):
         self._active_database = None
         self.initial_ids = tuple(item.item_id for item in items)
         submitted = False
+        database = boundary = None
         chunks, segments, completed = [], [], {}
         post_steer_segments = []
         post_steer_boundary_seen = False
@@ -673,15 +681,14 @@ class AgyHarness(Consumption):
                                         file_changes.observe({'toolCallId': 'native-' + str(index),
                                                               'status': 'completed', '_file_text_literal': True,
                                                               'content': [change]})
-                                for index, name, status in snapshot.tools:
-                                    self.side_effects = True
+                                for index, name, status, metadata in snapshot.tools:
                                     tool_boundary += 1
-                                    tool_status = ('completed' if status == 3 else
-                                                   'failed' if status in (6, 7, 12) else 'in_progress')
+                                    evidence = tool_replay_update(index, status, metadata, tool_ids_by_step.get(index))
+                                    self.side_effects = self._tool_replay.observe(evidence)
                                     await self.progress('', phase='tool', update={
                                         'toolCallId': 'native-' + str(index),
                                         'kind': 'execute' if name == 'run_command' else 'other',
-                                        'tool_name': name, 'title': name, 'status': tool_status},
+                                        'tool_name': name, 'title': name, 'status': evidence['status']},
                                         native_background=True, native_settled=bool(snapshot.settled))
                                 if native_background.notification_index > last_bg_notif_index:
                                     last_bg_notif_index = native_background.notification_index
@@ -865,7 +872,9 @@ class AgyHarness(Consumption):
                             if update.get('done'):
                                 flush_segment()
                         elif tag in {'tool_call', 'tool_call_update'}:
-                            self.side_effects = True
+                            if update.get('stepIndex') is not None and update.get('toolCallId'):
+                                tool_ids_by_step[update['stepIndex']] = update['toolCallId']
+                            self.side_effects = self._tool_replay.observe(update)
                             if not self.cancel_requested:
                                 await self.confirm(self._current_subturn_ids())
                             if file_changes is not None:
@@ -1351,6 +1360,17 @@ class AgyHarness(Consumption):
         except BaseException as exc:
             if not submitted:
                 self.submitted = False
+            # ACP can report only the status/ID, or omit native tool events.
+            # Reconcile the bounded native tool journal before allowing replay
+            # on a provider refusal, without reading or exporting chat history.
+            from .errors import classify_harness_error
+            if submitted and database is not None and classify_harness_error(exc).cooldown_eligible:
+                try:
+                    for index, status, metadata in native_tool_rows(database, boundary):
+                        evidence = tool_replay_update(index, status, metadata, tool_ids_by_step.get(index))
+                        self.side_effects = self._tool_replay.observe(evidence)
+                except (sqlite3.Error, OSError, ValueError):
+                    pass  # Keep the ACP evidence if the journal is unavailable.
             self._uncertain_steer_ids = self._snapshot_uncertain_steer_ids(submitted=submitted)
             # ACP end_turn can precede native task_notification continuations.
             # Only drive_prompt's completed observation establishes terminal;
@@ -1359,7 +1379,6 @@ class AgyHarness(Consumption):
                 # An explicit native terminal error proves this attempt failed;
                 # earlier tool effects remain in the native history, not unknown
                 # completion and not permission to replay the original request.
-                from .errors import classify_harness_error
                 code = classify_harness_error(exc).code
                 raise CortexError(code, exc.detail, category='harness', uncertain=False) from exc
             if (isinstance(exc, CortexError)

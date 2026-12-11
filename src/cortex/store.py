@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -162,7 +162,7 @@ LIVE_INBOX_STATES = "('preparing','queued','staged','processing','unknown')"
 
 
 class Store:
-    schema_version = 11
+    schema_version = 13
 
     def __init__(self, path, *, timeout=15):
         self.path = str(path)
@@ -198,6 +198,24 @@ class Store:
     def _migrate_schema(self):
         if not self._has_schema_version(3):
             self._migrate_wire_plans()
+        turn_columns = {r[1] for r in self.db.execute('PRAGMA table_info(turns)')}
+        for name, kind in (
+            ('owner_mode', "TEXT NOT NULL DEFAULT 'core_driven'"),
+            ('owner_surface', 'TEXT'), ('origin_marker', 'TEXT'),
+            ('lease_expires', 'REAL'), ('native_turn_key', 'TEXT'),
+            ('surface_instance_id', 'TEXT'),
+        ):
+            if name not in turn_columns:
+                self.db.execute(f'ALTER TABLE turns ADD COLUMN {name} {kind}')
+        self.db.execute("CREATE INDEX IF NOT EXISTS turns_attached_reconcile ON turns(session_id,native_turn_key) WHERE owner_mode='attached'")
+        self.db.execute('''CREATE TABLE IF NOT EXISTS native_leases(
+            harness TEXT NOT NULL, native_session_id TEXT NOT NULL, owner_kind TEXT NOT NULL,
+            session_id TEXT NOT NULL, surface TEXT, surface_instance_id TEXT, lease_token TEXT,
+            offline_policy TEXT NOT NULL DEFAULT 'queue', acquired REAL NOT NULL,
+            heartbeat REAL NOT NULL, expires REAL NOT NULL, metadata TEXT,
+            PRIMARY KEY(harness,native_session_id))''')
+        self.db.execute('CREATE INDEX IF NOT EXISTS native_leases_session ON native_leases(session_id)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS native_leases_surface_expires ON native_leases(surface,expires)')
         # A queued input that a running turn provably did not consume stays visible
         # and re-stageable, and records which turn declined it so reconciliation can
         # start its unblocked clock at that turn's finish instead of its creation.
@@ -214,6 +232,13 @@ class Store:
             projection TEXT NOT NULL, delivery_id TEXT, created REAL NOT NULL,
             PRIMARY KEY(session_id,notice_id))""")
         self.db.execute("CREATE INDEX IF NOT EXISTS deliveries_delivered_updated ON deliveries(updated DESC) WHERE state='delivered'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS deliveries_unreleased_updated ON deliveries(state,updated) "
+                        "WHERE state='delivered' AND released=0")
+        self.db.execute("CREATE INDEX IF NOT EXISTS sessions_compactable_input ON sessions(session_id) "
+                        "WHERE json_extract(data,'$.config.input_parts_retention') IS NOT 'source'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS inbox_pending_projection ON inbox(turn_id) "
+                        "WHERE state IN ('completed','interrupted','failed') "
+                        "AND json_type(source_context,'$.history_pending') IS NOT NULL")
         self.db.execute("CREATE INDEX IF NOT EXISTS inbox_waiting_created ON inbox(created) WHERE state IN ('preparing','queued','staged')")
         self.db.execute("CREATE INDEX IF NOT EXISTS incidents_unresolved ON incidents(resolved,code) WHERE resolved IS NULL")
         self.db.execute("CREATE INDEX IF NOT EXISTS incidents_turn_code ON incidents(lower(code)) WHERE incident_key LIKE 'turn:%'")
@@ -564,16 +589,100 @@ class Store:
                          Target(**json.loads(row['target'])) if row['target'] else None, row['actor'],
                          json.loads(row['control']) if row['control'] else None, row['source_key'], context)
 
+    @contextmanager
+    def reserve_core_native(self, session):
+        """Arbitrate Surface admission before starting a Worker for a known native id."""
+        if not session.native_session_id:
+            yield True
+            return
+        reservation = uid()
+        acquired = False
+        with self.tx():
+            now = time.time()
+            row = self.db.execute('SELECT * FROM native_leases WHERE harness=? AND native_session_id=?',
+                                  (session.harness, session.native_session_id)).fetchone()
+            busy = False
+            if row:
+                if row['owner_kind'] == 'surface_attach':
+                    busy = row['expires'] > now
+                else:
+                    active = self.db.execute("SELECT 1 FROM turns WHERE session_id=? AND state='running'",
+                                             (row['session_id'],)).fetchone()
+                    busy = bool(active or (row['lease_token'] and row['expires'] > now))
+            if not busy:
+                metadata = json.loads(row['metadata'] or '{}') if row else {}
+                if row and row['owner_kind'] == 'surface_attach' and row['surface_instance_id']:
+                    retired = list(metadata.get('retired_instances') or [])
+                    if row['surface_instance_id'] not in retired:
+                        retired.append(row['surface_instance_id'])
+                    metadata['retired_instances'] = retired
+                self.db.execute('''INSERT INTO native_leases
+                    (harness,native_session_id,owner_kind,session_id,lease_token,acquired,heartbeat,expires,metadata)
+                    VALUES(?,?,'core_worker',?,?,?,?,?,?)
+                    ON CONFLICT(harness,native_session_id) DO UPDATE SET owner_kind=excluded.owner_kind,
+                    session_id=excluded.session_id,surface=NULL,surface_instance_id=NULL,
+                    lease_token=excluded.lease_token,acquired=excluded.acquired,heartbeat=excluded.heartbeat,
+                    expires=excluded.expires,metadata=excluded.metadata''',
+                    (session.harness, session.native_session_id, session.session_id, reservation,
+                     now, now, now+60, dumps(metadata)))
+                acquired = True
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self.db.execute("UPDATE native_leases SET lease_token=NULL,expires=0 WHERE owner_kind='core_worker' AND lease_token=?", (reservation,))
+
+    @asynccontextmanager
+    async def reserve_core_native_while_waiting(self, session):
+        with self.reserve_core_native(session) as acquired:
+            renewal = None
+            if acquired and session.native_session_id:
+                row = self.db.execute('SELECT lease_token FROM native_leases WHERE harness=? AND native_session_id=?',
+                                      (session.harness, session.native_session_id)).fetchone()
+                token = row['lease_token']
+
+                async def renew():
+                    while True:
+                        await asyncio.sleep(20)
+                        now = time.time()
+                        self.db.execute("UPDATE native_leases SET heartbeat=?,expires=? WHERE owner_kind='core_worker' AND lease_token=?",
+                                        (now, now + 60, token))
+
+                renewal = asyncio.create_task(renew())
+            try:
+                yield acquired
+            finally:
+                if renewal:
+                    renewal.cancel()
+                    await asyncio.gather(renewal, return_exceptions=True)
+
     def take_box(self, session_id):
         with self.tx():
             from .update.gate import admission_paused
             if (self.db.execute(f'SELECT 1 FROM turns WHERE session_id=? AND state IN {ACTIVE_TURN_STATES}',
                                 (session_id,)).fetchone() or admission_paused(self.path)):
                 return None
+            session = self.session(session_id)
+            if session.config.get('execution_owner') == 'surface':
+                return None
+            if session.native_session_id and self.db.execute(
+                    "SELECT 1 FROM native_leases WHERE harness=? AND native_session_id=? "
+                    "AND owner_kind='surface_attach' AND expires>?",
+                    (session.harness, session.native_session_id, time.time())).fetchone():
+                return None
+            if session.native_session_id and self.db.execute(
+                    "SELECT 1 FROM native_leases l JOIN turns t ON t.session_id=l.session_id "
+                    "WHERE l.harness=? AND l.native_session_id=? AND l.owner_kind='core_worker' "
+                    "AND t.state='running' LIMIT 1", (session.harness, session.native_session_id)).fetchone():
+                return None
+            if session.native_session_id and self.db.execute(
+                    "SELECT 1 FROM native_leases WHERE harness=? AND native_session_id=? AND owner_kind='core_worker' "
+                    "AND session_id!=? AND lease_token IS NOT NULL AND expires>?",
+                    (session.harness, session.native_session_id, session_id, time.time())).fetchone():
+                return None
             pending = self.db.execute("SELECT * FROM inbox WHERE session_id=? AND state IN ('queued','preparing') AND turn_id IS NULL "
                                    'ORDER BY created,rowid', (session_id,)).fetchall()
             rows = []
-            session = self.session(session_id)
             from .managed_actions import managed
             managed_binding = managed(session)
             from .platform_registry import supports
@@ -596,6 +705,24 @@ class Store:
             destination = next((r['target'] for r in reversed(rows) if r['target']), dumps(asdict(session.target)))
             self.db.execute('INSERT INTO turns(turn_id,session_id,box_id,state,native_session_id,started,target) VALUES(?,?,?,?,?,?,?)',
                             (turn_id, session_id, box_id, 'running', session.native_session_id, time.time(), destination))
+            if session.native_session_id:
+                now = time.time()
+                previous = self.db.execute('SELECT * FROM native_leases WHERE harness=? AND native_session_id=?',
+                                           (session.harness, session.native_session_id)).fetchone()
+                metadata = json.loads(previous['metadata'] or '{}') if previous else {}
+                if previous and previous['owner_kind'] == 'surface_attach' and previous['surface_instance_id']:
+                    retired = list(metadata.get('retired_instances') or [])
+                    if previous['surface_instance_id'] not in retired:
+                        retired.append(previous['surface_instance_id'])
+                    metadata['retired_instances'] = retired
+                self.db.execute('''INSERT INTO native_leases
+                    (harness,native_session_id,owner_kind,session_id,acquired,heartbeat,expires,metadata)
+                    VALUES(?,?,'core_worker',?,?,?,?,?)
+                    ON CONFLICT(harness,native_session_id) DO UPDATE SET
+                      owner_kind=excluded.owner_kind,session_id=excluded.session_id,surface=NULL,
+                      surface_instance_id=NULL,lease_token=NULL,acquired=excluded.acquired,
+                      heartbeat=excluded.heartbeat,expires=excluded.expires,metadata=excluded.metadata''',
+                    (session.harness, session.native_session_id, session_id, now, now, 1e100, dumps(metadata)))
             # Bound inputs are staged for this turn's native prompt, never queued:
             # only a probe that watched the native can prove them consumed. The
             # 'turn_input' disposition keeps their deterministic-failure boundary

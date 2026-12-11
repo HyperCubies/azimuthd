@@ -291,6 +291,13 @@ async def catalogs(session, *, store=None):
     if isinstance(model, str) and CLAUDE_MODEL_NAME.fullmatch(model):
         # A compatible endpoint can share a model name with another harness.
         choices['claude/' + model] = {'backend': 'claude', 'model': model}
+    if not any(cfg.get(k) for k in ('public', 'semi_public', 'isolated_context')) and (
+            'opencode' in (cfg.get('harnesses') or {}) or cfg.get('opencode_profile_dir') or session.harness == 'opencode'):
+        from cortex_harness.opencode import catalog as opencode_catalog
+        try:
+            choices.update(await opencode_catalog(session))
+        except Exception as exc:
+            notes.append('OpenCode catalog unavailable: ' + type(exc).__name__)
     return choices, notes
 
 
@@ -300,7 +307,10 @@ async def read_catalog(session, injected, *, store=None):
         result = injected(session)
     else:
         result = catalogs(session, store=store)
-    return await result if inspect.isawaitable(result) else result
+    choices, notes = await result if inspect.isawaitable(result) else result
+    if any(session.config.get(k) for k in ('public', 'semi_public', 'isolated_context')):
+        choices = {name: route for name, route in choices.items() if not isinstance(route, dict) or route.get('backend') != 'opencode'}
+    return choices, notes
 
 
 
@@ -503,6 +513,7 @@ def is_direct_claude_choice(value):
 
 
 def default_harness_choice(store, session, target, harness):
+    harness = 'opencode' if harness.lower() == 'oc' else harness.lower()
     if harness not in SUPPORTED_HARNESSES:
         raise ValueError('invalid_harness')
     current = default_choice(store, session, target or session.target)
@@ -536,6 +547,8 @@ def default_harness_choice(store, session, target, harness):
         route.setdefault('model', (cfg.get('model') if session.harness == 'codex' else None) or 'default')
     elif harness == 'claude':
         route.setdefault('model', 'default')  # Claude CLI resolves its native default.
+    if harness == 'opencode' and not route.get('model'):
+        raise ValueError('model_unavailable')
     route.setdefault('model', 'default')
     route['backend'] = harness
     return route
@@ -548,7 +561,7 @@ def _configured_choices(store, session, target):
     for dsh_model in DSH_MODELS:
         known[dsh_model] = {'backend': 'dsh', 'model': dsh_model}
     for b_name, b_cfg in (cfg.get('harnesses') or {}).items():
-        if b_name in SUPPORTED_HARNESSES and isinstance(b_cfg, dict) and isinstance(b_cfg.get('model'), str):
+        if b_name in SUPPORTED_HARNESSES and b_name != 'opencode' and isinstance(b_cfg, dict) and isinstance(b_cfg.get('model'), str):
             entry = {k: v for k, v in b_cfg.items()
                      if k in ('model', 'effort', 'executable', 'provider', 'context_window', 'max_tokens')}
             entry['backend'] = b_name
@@ -559,7 +572,7 @@ def _configured_choices(store, session, target):
         current = default_choice(store, session, target or session.target)
     except Exception:
         current = None
-    if isinstance(current, dict) and current.get('backend') in SUPPORTED_HARNESSES and isinstance(current.get('model'), str):
+    if isinstance(current, dict) and current.get('backend') in SUPPORTED_HARNESSES and current.get('backend') != 'opencode' and isinstance(current.get('model'), str):
         entry = dict(current)
         if entry['backend'] == 'agy':
             entry.setdefault('executable', executable)
@@ -569,7 +582,29 @@ def _configured_choices(store, session, target):
 
 async def resolve_spawn_choice(store, session, *, target=None, model=None, harness=None, catalog=None):
     harness = harness.strip().lower() if isinstance(harness, str) and harness.strip() else None
+    harness = 'opencode' if harness == 'oc' else harness
     model = model.strip() if isinstance(model, str) and model.strip() else None
+    oc = re.match(r'^(?:oc|opencode)(?:[/:](.*))?$', model or '', re.I)
+    if oc or (harness == 'opencode' and not (model or '').startswith('role:')):
+        if harness and harness != 'opencode':
+            raise ValueError('model_backend_mismatch')
+        if any(session.config.get(k) for k in ('public', 'semi_public', 'isolated_context')):
+            raise ValueError('model_unavailable')
+        token = oc[1] if oc else model
+        if not token:
+            configured = default_harness_choice(store, session, target, 'opencode')
+            token = configured['model']
+            if configured.get('provider'):
+                token = configured['provider'] + '/' + token
+            choices, _ = await read_catalog(session, catalog, store=store)
+            choice = opencode_choice(token, choices)
+            if configured.get('effort'):
+                if configured['effort'] not in choice.get('opencode_variants', ()):
+                    raise ValueError('unsupported_effort')
+                choice['effort'] = configured['effort']
+            return choice
+        choices, _ = await read_catalog(session, catalog, store=store)
+        return opencode_choice(token, choices)
     if model and model.startswith('role:'):
         from .model_roles import DEFAULT_ROLES, normalize_spec, resolve_spec
         table = _routes(store)
@@ -577,6 +612,17 @@ async def resolve_spawn_choice(store, session, *, target=None, model=None, harne
         spec, role = resolve_spec(normalize_spec(model), roles)
         if harness and harness != spec['harness']:
             raise ValueError('model_backend_mismatch')
+        if spec['harness'] == 'opencode':
+            token = spec['model']
+            if spec.get('provider'):
+                token = spec['provider'] + '/' + token
+            selected = await resolve_spawn_choice(store, session, target=target, model=token,
+                                                  harness='opencode', catalog=catalog)
+            if spec.get('effort'):
+                if spec['effort'] not in selected.get('opencode_variants', ()):
+                    raise ValueError('unsupported_effort')
+                selected['effort'] = spec['effort']
+            return {**as_choice(spec, 'explicit', role), **selected}
         return as_choice(spec, 'explicit', role)
     if model:
         for sep in ('/', ':'):
@@ -682,6 +728,8 @@ def _forms(model):
         forms.insert(0, stem + (EFFORT_ABBREVS[effort] if effort else '') + billing)
         if effort == 'medium':
             forms.insert(0, stem + billing)
+    if name == 'gemini-flash-lite-latest':
+        forms.extend(('fl-latest', 'fll'))
     forms.extend(key for key, shape in _SHORT_ALIAS_SHAPES.items() if shape.fullmatch(name))
     return list(dict.fromkeys(forms))
 
@@ -693,6 +741,11 @@ def model_matches(requested, choices):
     Only canonical IDs present in the supplied live catalog can be returned.
     """
     token = requested.lower()
+    oc = re.match(r'^(?:oc|opencode)[/:](.+)$', token)
+    if oc:
+        return _opencode_matches(oc[1], choices)[0]
+    if isinstance(choices, dict):
+        choices = {name: route for name, route in choices.items() if not isinstance(route, dict) or route.get('backend') != 'opencode'}
     exact = [name for name in choices if name.lower() == token]
     if exact:
         return exact
@@ -715,10 +768,56 @@ def model_matches(requested, choices):
 
 
 def _route_forms(name, route):
+    if isinstance(route, dict) and route.get('backend') == 'opencode':
+        prefix = name[:-len(route['model'])]
+        return [prefix + alias for alias in _forms(route['model'])]
     provider = route.get('provider') if isinstance(route, dict) else None
     if provider and name.startswith(provider + '/'):
         return [provider + '/' + alias for alias in _forms(name.split('/', 1)[1])]
     return _forms(name)
+
+
+def _opencode_matches(token, choices):
+    pool = {name: route for name, route in choices.items() if route.get('backend') == 'opencode'}
+    qualifier = None
+    if '/' in token:
+        first, rest = token.split('/', 1)
+        if any(str(route.get('provider', '')).lower() == first.lower() for route in pool.values()):
+            qualifier, token = first, rest
+            pool = {name: route for name, route in pool.items() if str(route.get('provider', '')).lower() == qualifier.lower()}
+    by_model = {}
+    for name, route in pool.items():
+        by_model.setdefault(route['model'], []).append(name)
+    matches = model_matches(token, list(by_model))
+    effort = None
+    if not matches:
+        for value, short in EFFORT_ABBREVS.items():
+            for suffix in ('-' + value, short):
+                if token.lower().endswith(suffix) and len(token) > len(suffix):
+                    candidates = model_matches(token[:-len(suffix)], list(by_model))
+                    if candidates:
+                        matches, effort = candidates, value
+                        break
+            if matches:
+                break
+    return [name for model in matches for name in by_model[model]], effort
+
+
+def opencode_selector(route):
+    # A persisted route may outlive the catalog that established uniqueness.
+    return route.get('selector') or '/'.join(filter(None, ('oc', route.get('provider'), route.get('model'))))
+
+
+def opencode_choice(token, choices):
+    matches, effort = _opencode_matches(token, choices)
+    if len(matches) != 1:
+        raise ValueError('model_ambiguous' if matches else 'model_unavailable')
+    route = dict(choices[matches[0]])
+    if effort:
+        if effort not in route.get('opencode_variants', ()):
+            raise ValueError('unsupported_effort')
+        route['effort'] = effort
+    return route
 
 
 def model_shorthands(choices):

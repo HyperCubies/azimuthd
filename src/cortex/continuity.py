@@ -253,6 +253,16 @@ def _route_a_pulse(
         has_turns = 'turns' in tables
         turn_cols = {r[1] for r in db.execute('PRAGMA table_info(turns)')} if has_turns else set()
         has_turn_result = 'result' in turn_cols
+        # Surface sessions can contain inputs from both the owner and collaborators.
+        # Only associate an attached turn with the owner when that turn contains
+        # an owner input, otherwise its reply would be attributed to the owner.
+        turn_owner_filter = ''
+        turn_owner_params = ()
+        if 'owner_mode' in turn_cols:
+            turn_owner_filter = f""" AND (owner_mode != 'attached' OR EXISTS (
+                SELECT 1 FROM inbox ti WHERE ti.turn_id = turns.turn_id
+                AND ti.kind = 'user' AND ti.actor IN ({placeholders})))"""
+            turn_owner_params = tuple(sorted(owners))
 
         rows = db.execute(
             f"""SELECT i.session_id,
@@ -308,18 +318,18 @@ def _route_a_pulse(
             is_running = False
             if has_turns:
                 run_row = db.execute(
-                    "SELECT 1 FROM turns WHERE session_id = ? AND state IN ('running', 'presenting') LIMIT 1",
-                    (sid,),
+                    "SELECT 1 FROM turns WHERE session_id = ? AND state IN ('running', 'presenting')"
+                    + turn_owner_filter + " LIMIT 1",
+                    (sid, *turn_owner_params),
                 ).fetchone()
                 is_running = bool(run_row)
                 if has_turn_result:
                     res_row = db.execute(
                         """SELECT result, coalesce(finished, started) AS fin_ts
                            FROM turns
-                           WHERE session_id = ? AND state = 'completed' AND result IS NOT NULL
-                           ORDER BY coalesce(finished, started) DESC
-                           LIMIT 1""",
-                        (sid,),
+                           WHERE session_id = ? AND state = 'completed' AND result IS NOT NULL"""
+                        + turn_owner_filter + " ORDER BY coalesce(finished, started) DESC LIMIT 1",
+                        (sid, *turn_owner_params),
                     ).fetchone()
                     if res_row:
                         conclusion = _extract_turn_conclusion(res_row['result'])

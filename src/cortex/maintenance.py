@@ -237,8 +237,7 @@ class Maintenance:
             return [row[0] for row in db.execute(
                 'SELECT d.delivery_id' + _RELEASABLE + ' LIMIT ?', (cutoff, self.batch))]
 
-    def _prepare_cycle(self, mark, cutoff, candidate_ids=None):
-        # Generated-file cleanup stays serialized with the delivery loop.
+    def _prepare_cycle(self, mark, cutoff, candidate_ids=None, *, sweep_assets=True):
         self.clean_launches()
         from .events.settlement import prune as prune_events
         prune_events(self.store, batch=self.batch)
@@ -246,27 +245,31 @@ class Maintenance:
         before_changes=self.store.db.total_changes
         select = 'SELECT d.delivery_id,d.request' + _RELEASABLE
         if candidate_ids is None:
-            rows=self.store.db.execute(select + ' LIMIT ?', (cutoff,self.batch)).fetchall()
-        else:
-            rows=[]
-            for delivery_id in candidate_ids:
-                row=self.store.db.execute(select + ' AND d.delivery_id=?', (cutoff,delivery_id)).fetchone()
-                if row is not None:
-                    rows.append(row)
+            candidate_ids = [row[0] for row in self.store.db.execute(
+                'SELECT d.delivery_id' + _RELEASABLE + ' LIMIT ?', (cutoff, self.batch))]
         from .platform_registry import adapters
         legacy_fields = tuple(field for adapter in adapters(discover=True) for field in adapter.legacy_send_fields)
-        for row in rows:
-            request=json.loads(row['request']) if row['request'] else None
-            identity=({key:request[key] for key in ('source_turn_id','destination','requested_target','title','source_label','reply_to_message_id','prepended_root','platform_options', *legacy_fields,
+        count = 0
+        for delivery_id in candidate_ids:
+            # Recheck under the same write lock as the wire/request update:
+            # foreground retry can change the row after candidate discovery.
+            with self.store.tx():
+                row = self.store.db.execute(select + ' AND d.delivery_id=?', (cutoff, delivery_id)).fetchone()
+                if row is None:
+                    continue
+                request=json.loads(row['request']) if row['request'] else None
+                identity=({key:request[key] for key in ('source_turn_id','destination','requested_target','title','source_label','reply_to_message_id','prepended_root','platform_options', *legacy_fields,
                                     'native_quote_spec','native_quote_report','source_message_ids',
                                     'c2c_provenance','caller_service','system_notice') if key in request}
-                      if isinstance(request,dict) else None)
-            release_transport(self.store,row['delivery_id'],sweep_assets=False)
-            self.store.db.execute("UPDATE deliveries SET request=?,released=1 WHERE delivery_id=? AND state='delivered'",
-                                  (json.dumps(identity) if identity else None,row['delivery_id']))
-        release_transport(self.store)
+                          if isinstance(request,dict) else None)
+                release_transport(self.store,delivery_id,sweep_assets=False)
+                self.store.db.execute("UPDATE deliveries SET request=?,released=1 WHERE delivery_id=? AND state='delivered'",
+                                      (json.dumps(identity) if identity else None,delivery_id))
+                count += 1
+        if sweep_assets:
+            release_transport(self.store)
         mark('outbox')
-        return len(rows), self.store.db.total_changes > before_changes
+        return count, self.store.db.total_changes > before_changes
 
     def once(self):
         clock = self._timings()
@@ -361,13 +364,25 @@ class Maintenance:
             with self.store.tx():
                 self.store.resolved('maintenance',{'functional_check':'maintenance_cycle','result':'passed'})
 
-    def _disk_cycle(self, path, cutoff, changed, clock):
+    def _disk_cycle(self, path, cutoff, candidates, clock):
         from .store import Store
         # SQLite connections are thread-affine. The API's Store never leaves
         # its own thread; this cycle owns its connection through close().
         with closing(Store(path)) as store:
-            Maintenance(store, grace_seconds=self.grace, ephemeral_retention=self.ephemeral_grace,
-                        batch_size=self.batch, state_dir=self.state_dir)._compact_cycle(cutoff, changed, clock)
+            cycle = Maintenance(store, grace_seconds=self.grace, ephemeral_retention=self.ephemeral_grace,
+                                batch_size=self.batch, state_dir=self.state_dir)
+            _, changed = cycle._prepare_cycle(clock[2], cutoff, candidates, sweep_assets=False)
+            cycle._compact_cycle(cutoff, changed, clock)
+            cycle._resolve_cycle()
+
+    def _record_failure(self, exc):
+        error = {'code': type(exc).__name__, 'detail': str(exc)}
+        if self.store.path in ('', ':memory:'):
+            self.store.incident('maintenance', error)
+        else:
+            from .store import Store
+            with closing(Store(self.store.path)) as store:
+                store.incident('maintenance', error)
 
     async def run(self):
         first_cycle = True
@@ -375,16 +390,24 @@ class Maintenance:
             try:
                 if self.store.path in ('', ':memory:'):
                     self.once()  # A separate connection cannot see this ledger.
+                    self._resolve_cycle()
                 else:
                     clock = self._timings()
                     cutoff=time.time()-self.grace
                     candidates=await asyncio.to_thread(self._scan_outbox, self.store.path, cutoff)
                     clock[2]('outbox_candidate_scan')
-                    _, changed = self._prepare_cycle(clock[2], cutoff, candidates)
-                    await asyncio.to_thread(self._disk_cycle, self.store.path, cutoff, changed, clock)
-                self._resolve_cycle()
+                    await asyncio.to_thread(self._disk_cycle, self.store.path, cutoff, candidates, clock)
+                    # Keep generated-file deletion serialized with delivery's
+                    # publication of new references. SQL compaction above is independent.
+                    release_transport(self.store)
             except Exception as exc:
-                self.store.incident('maintenance',{'code':type(exc).__name__,'detail':str(exc)})
+                try:
+                    if self.store.path in ('', ':memory:'):
+                        self._record_failure(exc)
+                    else:
+                        await asyncio.to_thread(self._record_failure, exc)
+                except sqlite3.OperationalError:
+                    log.exception('Could not record maintenance failure: %s', exc)
             if self.plugin_ticks:
                 if first_cycle:
                     try:

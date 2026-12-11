@@ -71,6 +71,8 @@ async def serve(config):
     configure_logging('service')
     from cortex.egress.activity_auth import provision
     provision(config)
+    from cortex.egress.surface_auth import provision as provision_surface
+    provision_surface(config)
     store=open_store(config); providers=providers_from_config(config)
     from .egress.activity import ActivityHub
     activity=ActivityHub(live_turns=lambda:[tuple(r) for r in store.db.execute("SELECT session_id,turn_id FROM turns WHERE state='running'")])

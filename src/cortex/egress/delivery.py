@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import json
 from pathlib import Path
@@ -12,12 +12,20 @@ import time
 from ..store import dumps, sqlite_busy, without_busy_wait
 
 from ..contracts import CortexError, Part, ReadbackPending, Target, part_media_paths
-from ..transport import media_boundary
+from ..transport import PREWRITE_ERROR_CODES, media_boundary
 from ..platform_registry import activate, behavior, supports
+from .ledger_retry import LedgerWrites, retry_sqlite_write
 
 # Several backoff cycles for eventual consistency, below the 900s production
 # backlog alarm. This is not a TTL on queued work or known-safe write retries.
 UNCERTAIN_RETRY_WINDOW = 300
+
+
+def _has_native_receipt(receipt):
+    return (any(receipt.get(k) for k in (
+        'message_id', 'original_message_id', 'share_ts', 'platform_accepted', 'confirmed'))
+        or any(isinstance(r, dict) and (r.get('ts') or r.get('message_id') or r.get('original_message_id'))
+               for key in ('messages', 'image_pages') for r in (receipt.get(key) or ())))
 
 
 class Delivery:
@@ -37,6 +45,22 @@ class Delivery:
         self.bound_actions = dict(bound_actions or {})
         self.wake = asyncio.Event()
         self.stop = asyncio.Event()
+        self._pending_checkpoints = LedgerWrites(store)
+
+    def _checkpoint(self, delivery_id, ordinal, receipt, *, delivered=False):
+        try:
+            # Keep the existing wait for preparation checkpoints. Once a native
+            # ack is in hand, the async write budget must not block the event loop.
+            with without_busy_wait(self.store.db) if _has_native_receipt(receipt) else nullcontext():
+                self.store.checkpoint(delivery_id, ordinal, receipt, delivered=delivered)
+        except Exception as exc:
+            if sqlite_busy(exc):
+                # No provider may continue to its next native write until this
+                # receipt is durable. Keep it across Outbox ticks if BUSY outlasts
+                # the normal local write budget.
+                self._pending_checkpoints.stage((delivery_id, ordinal),
+                    self.store.checkpoint, delivery_id, ordinal, receipt, delivered=delivered)
+            raise
 
     def media_authority(self, session, admitted_scope=None):
         from ..files.authority import media_authority
@@ -203,6 +227,7 @@ class Delivery:
 
     async def once(self):
         from ..lead_handoff import LeadRouteBusy
+        self._pending_checkpoints.flush()
         with without_busy_wait(self.store.db):
             delivery = self.store.claim_delivery()
         if delivery is None:
@@ -212,6 +237,7 @@ class Delivery:
         provider = self.providers.get(target.platform)
         planned=();original=();plan_committed=False;session=None;writing=False
         ordinal=None;operation='prepare'; boundary_token=None; write_guard=None
+        acknowledged = False
         validated_target = None
         try:
             request=json.loads(delivery['request']) if delivery.get('request') else None
@@ -387,10 +413,18 @@ class Delivery:
                     receipt = {'reply_to_message_id': str(request['reply_to_message_id']), **receipt}
                 elif i > 0 and new_thread and delivery.get('mode') == 'display' and supports(target.platform, 'reply_anchor') and target.thread and 'reply_to_message_id' not in receipt:
                     receipt = {'reply_to_message_id': str(target.thread), **receipt}
-                checkpoint = lambda value, ordinal=i: self.store.checkpoint(delivery_id, ordinal, value)
+                acknowledged = bool(receipt.get('messages') or _has_native_receipt(receipt))
+
+                def checkpoint(value, ordinal=i):
+                    nonlocal acknowledged
+                    self._checkpoint(delivery_id, ordinal, value)
+                    acknowledged |= bool(value.get('messages') or _has_native_receipt(value))
+
+                known_unwritten = (previous.get('definite_prewrite_failure') is True
+                                   and not previous.get('readback_only') and not acknowledged)
                 # On first send no readback is necessary; on recovery check first.
                 confirmed = None
-                if saved['receipt'] or delivery['attempts'] > 1:
+                if not known_unwritten and (saved['receipt'] or delivery['attempts'] > 1):
                     operation='inspect'
                     if deadline is None:
                         confirmed = await provider.inspect(target, part, key, receipt)
@@ -405,7 +439,8 @@ class Delivery:
                         raise ReadbackPending(previous['readback_only'])
                     if deadline is not None and deadline <= time.time():
                         raise CortexError('delivery_reconciliation_expired', category='delivery', uncertain=True)
-                    if fork_root and receipt.get('stage') == 'message' and not receipt.get('fork_post_rejected'):
+                    if (fork_root and receipt.get('stage') == 'message'
+                            and not (known_unwritten or receipt.get('fork_post_rejected'))):
                         raise ReadbackPending('fork_root_awaiting_readback')
                     if part.kind != 'diff':
                         for media_path in part_media_paths(part):
@@ -419,8 +454,9 @@ class Delivery:
                         guard = {'ordinal': ordinal, 'uncertain': True,
                                  'readback_only': 'native_write_outcome_unknown',
                                  'uncertain_deadline': time.time() + UNCERTAIN_RETRY_WINDOW}
+                        recovery = {k: v for k, v in previous.items() if k != 'definite_prewrite_failure'}
                         self.store.db.execute('UPDATE deliveries SET error=? WHERE delivery_id=?',
-                                              (dumps({**previous, **guard}), delivery_id))
+                                              (dumps({**recovery, **guard}), delivery_id))
                         write_guard = guard
                     if authority:
                         from ..live_policy import OriginLease
@@ -472,7 +508,7 @@ class Delivery:
                     confirmed = receipt if receipt.get('confirmed') is True else await provider.inspect(target, part, key, receipt)
                 if not confirmed:
                     raise ReadbackPending('delivery_not_confirmed', 'Platform result has not been confirmed')
-                self.store.checkpoint(delivery_id, i, confirmed, delivered=True)
+                self._checkpoint(delivery_id, i, confirmed, delivered=True)
                 write_guard = None
                 writing = False
                 if (delivery.get('error') or {}).get('ordinal') == i:
@@ -546,6 +582,8 @@ class Delivery:
                 from ..maintenance import discard_uncommitted
                 discard_uncommitted(original,planned,session.config.get('artifact_dir'))
             if sqlite_busy(exc):
+                if self._pending_checkpoints.pending:
+                    await retry_sqlite_write(self.store, self._pending_checkpoints.flush)
                 raise
             if isinstance(exc, CortexError):
                 error = exc.to_dict()
@@ -575,6 +613,13 @@ class Delivery:
             readback_only = previous.get('readback_only') or (exc.code if isinstance(exc, ReadbackPending) else None)
             definite_rejection = (operation == 'send' and isinstance(exc, CortexError)
                                   and not exc.uncertain)
+            connection_failure = definite_rejection and error['code'] in PREWRITE_ERROR_CODES
+            if connection_failure:
+                # A failed connection says nothing about earlier requests in
+                # this part. Never apply this exception to an acknowledged write.
+                definite_rejection = not acknowledged
+                if definite_rejection and not readback_only and previous.get('uncertain_deadline') is None:
+                    error['definite_prewrite_failure'] = True
             if write_guard and not definite_rejection:
                 # A failed inspection describes that read, not whether the
                 # preceding write happened. Retain the write's deadline.
@@ -599,7 +644,7 @@ class Delivery:
             limits = self.max_attempts
             limit = limits.get(target.platform, limits.get('default', 20)) if isinstance(limits, dict) else limits
             exhausted = (retryable and not uncertain and delivery['attempts'] >= limit
-                         and error.get('code') != 'task_policy_unavailable')
+                         and error.get('code') not in {'task_policy_unavailable', 'surface_offline', 'surface_pending'})
             if exhausted:
                 error.update(code='delivery_retry_exhausted', retryable=False, max_attempts=limit,
                              last_failure_code=error['code'])

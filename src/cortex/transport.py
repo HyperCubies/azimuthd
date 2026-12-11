@@ -5,12 +5,16 @@ from contextvars import ContextVar
 import inspect as python_inspect
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import httpx
 from .contracts import CortexError
 
 # Per delivery attempt, never a global policy change for other adapters/tasks.
 media_boundary = ContextVar('media_boundary', default=None)
+
+PREWRITE_ERRORS = (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout)
+PREWRITE_ERROR_CODES = frozenset(kind.__name__ for kind in PREWRITE_ERRORS)
 
 async def invoke(function, *args, **kwargs):
     if python_inspect.iscoroutinefunction(function):
@@ -24,7 +28,7 @@ def error(exc, *, writing=False):
     if isinstance(exc,FileError):
         return CortexError(exc.code,category='delivery',retryable=exc.status>=500,
             uncertain=writing and not isinstance(exc,PlatformRejected) and exc.status>=500)
-    if isinstance(exc, CortexError):
+    if isinstance(exc, (CortexError, sqlite3.OperationalError)):
         return exc
     if isinstance(exc, (FileNotFoundError, IsADirectoryError)):
         return CortexError('source_missing', str(exc), category='source')
@@ -34,6 +38,8 @@ def error(exc, *, writing=False):
         return CortexError('platform_http_' + str(code), category='delivery', retryable=retry,
                            uncertain=writing and code >= 500,
                            retry_after=float(exc.response.headers.get('retry-after', 1)))
+    if isinstance(exc, PREWRITE_ERRORS):
+        return CortexError(type(exc).__name__, str(exc), category='delivery', retryable=True)
     if isinstance(exc, (httpx.RequestError, TimeoutError, OSError)):
         return CortexError(type(exc).__name__, str(exc), category='delivery', retryable=True, uncertain=writing)
     # QQClient's canonical sender already distinguishes definite refusal and

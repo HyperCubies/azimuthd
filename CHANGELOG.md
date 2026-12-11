@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.0
+
+- Added authenticated local HTTP/SSE Surface attachment with native-session writer locks, instance fencing, durable inbox reconciliation, and queued delivery while a Surface is offline.
+- Integrated DSH Web sessions with fresh first-step policy context, collaboration tools, persistent display delivery, and automatic or manual attachment.
+- Added Linux user-service rendering and installation, foreground `up --with-web`, live-process `web-url` discovery, and reverse-proxy examples that omit authentication queries from logs.
+- Exposed outgoing C2C provenance in private-session status, context hints, and accepted delivery receipts. Included Provider Stream Guard and the private-session OpenCode harness.
+
 ## v0.6.0
 
 - Reduced the Core to shared runtime and extension contracts. Preferences, calibration, and the compact Dreaming engine now load as official plugins, while host-specific operations live in the site extension.

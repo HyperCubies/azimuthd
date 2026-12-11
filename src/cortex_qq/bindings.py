@@ -13,6 +13,7 @@ from cortex.model_selection import refresh_model
 from cortex_harness.dsh_provider import DEFAULT_DSH_MODEL
 from cortex.native_bindings import assemble_session, binding_environment
 from cortex_harness.availability import default_agy_model, default_fallbacks, reconcile_fallback_harnesses
+from cortex_harness.opencode_profile import sync_binding_config
 from cortex_qq.configs.qq import (
     DEFAULT_QQ_CONTEXT_WINDOW_K,
     DEFAULT_QQ_PROGRESS_BOX_INTERVAL_SECONDS,
@@ -332,6 +333,7 @@ def _build_persistent_qq_base(
         else:
             cfg.pop(key, None)
     is_semi_public = str(route.get('access') or raw_binding.get('access') or '') == 'semi_public' or bool(cfg.get('semi_public'))
+    sync_binding_config(cfg, {} if is_semi_public else defaults)
     cfg['developer_instructions'] = native_text(
         cfg['developer_instructions'],
         commentary_projection=commentary_projection,
@@ -530,6 +532,7 @@ def _enrich_qq_session_config(
             cfg['environment'] = agy_env
         if config.agy.thinking_summary:
             cfg['thinking_summary'] = config.agy.thinking_summary.model_dump(mode='json')
+    sync_binding_config(cfg, root)
     if not cfg.get('native_mcp_servers'):
         from .native_policy import configured_mcp_servers
         cfg['native_mcp_servers'] = list(
@@ -797,7 +800,7 @@ class QQBindings:
             if not norm_tid:
                 if cfg_obj is not None:
                     return build_session(self.core, route, cfg_obj, self.root)
-                return build_persistent_qq_session(self.core, route, self.routes.defaults)
+                return build_persistent_qq_session(self.core, route, {**self.routes.defaults, **self.root})
             norm_target = Target('qq', target.channel, norm_tid)
             for existing in (() if route.get('workspace_generation') else self.core.route_sessions()):
                 if existing.target == norm_target and not existing.session_id.startswith(f'qq:{target.channel}:s:'):
@@ -805,7 +808,7 @@ class QQBindings:
             return build_subthread_session(self.core, route, cfg_obj, self.root, norm_tid)
         if cfg_obj is not None:
             return build_session(self.core, route, cfg_obj, self.root)
-        return build_persistent_qq_session(self.core, route, self.routes.defaults)
+        return build_persistent_qq_session(self.core, route, {**self.routes.defaults, **self.root})
 
     def template(self, target: Target) -> Session | None:
         if target.platform != 'qq':

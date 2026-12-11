@@ -180,6 +180,14 @@ def observe(path, config, routes, plan, *, supervised=None, since=None):
             url = config.get('renderer_url') if component['external'] else managed_url(config)
             ready = bool(url and healthy(url, local=not component['external'])) and (
                 supervised is None or component['external'] or pid is not None)
+        elif name == 'dsh-web':
+            from .web_service import web_url
+            from types import SimpleNamespace
+            try:
+                web_url(SimpleNamespace(config=path, profile=None, json=False))
+                ready = pid is not None if supervised is not None else True
+            except ValueError:
+                ready = False
         else:
             state = _snapshot(data, name, pid) if supervised is None or pid is not None else {}
             ready = bool(state.get('fresh') and (
@@ -256,6 +264,11 @@ def up(args):
     cfg = {**cfg, 'state_dir': str(data), 'data_dir': str(data)}
     routes = validate_routes_payload(_read(route_path), root=cfg)
     plan = compile_plan(cfg, routes)
+    from .web_service import PATCH, web_command, web_config
+    web = web_config(cfg)
+    with_web = getattr(args, 'with_web', False)
+    if with_web:
+        plan['components'].append(asdict(Component('dsh-web', ('core',), optional=True)))
     if args.plan:
         return {'startup_plan': plan}
     if not cfg.get('onboarding_preset'):
@@ -285,6 +298,9 @@ def up(args):
         signal.signal(signal.SIGTERM, terminate)
         try:
             print(UP_MODE, file=sys.stderr, flush=True)
+            patch = data / 'dsh-web-daemon.patch.yml'
+            if with_web:
+                patch.write_text(PATCH, encoding='utf-8')
             write_json(data / 'startup-run.json', {'started_at': since, 'pid': os.getpid()})
             while True:
                 report = observe(path, cfg, routes, plan, supervised=children, since=since)
@@ -305,7 +321,13 @@ def up(args):
                         continue
                     fd = os.open(logs / f'{name}.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
                     with os.fdopen(fd, 'ab') as log:
-                        children[name] = subprocess.Popen(_command(name, path), start_new_session=True,
+                        command = web_command(cfg, patch) if name == 'dsh-web' else _command(name, path)
+                        env = os.environ.copy()
+                        if name == 'dsh-web':
+                            env['CORTEX_DATA_DIR'] = str(data)
+                            if web.get('dsh_home'):
+                                env['DSH_HOME'] = web['dsh_home']
+                        children[name] = subprocess.Popen(command, start_new_session=True, env=env,
                                                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
                 for row in report['components']:
                     name = row['component']

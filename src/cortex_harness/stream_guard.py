@@ -94,8 +94,10 @@ class StreamGuard:
         self.client = None
 
     async def start(self):
+        timeout = float(self.options.get('pre_header_timeout_s', 180))
         self.client = aiohttp.ClientSession(trust_env=not self.direct,
-            timeout=aiohttp.ClientTimeout(total=None, connect=None, sock_read=None), auto_decompress=False)
+            timeout=aiohttp.ClientTimeout(total=None, connect=None, sock_connect=min(timeout, 30),
+                                          sock_read=None), auto_decompress=False)
         app = web.Application(client_max_size=0)
         app.router.add_route('*', '/{tail:.*}', self._handle)
         self.runner = web.AppRunner(app, access_log=None)
@@ -133,9 +135,8 @@ class StreamGuard:
         upload_wait = asyncio.create_task(uploaded.wait())
         started = time.monotonic()
         try:
-            await asyncio.wait((task, upload_wait), return_when=asyncio.FIRST_COMPLETED)
-            started = time.monotonic()
             async with asyncio.timeout(timeout):
+                await asyncio.wait((task, upload_wait), return_when=asyncio.FIRST_COMPLETED)
                 upstream = await task
         except (TimeoutError, aiohttp.ClientError) as exc:
             log.warning('stream guard reason=pre_header host=%s elapsed=%.2fs event=none error=%s',
@@ -191,7 +192,8 @@ class StreamGuard:
                     log.warning('stream guard reason=%s request_id=%s elapsed=%.2fs event=%s',
                         reason, request_id, time.monotonic() - started, state.last_shape)
                     if sent_headers:
-                        request.transport.close()
+                        if request.transport is not None:
+                            request.transport.close()
                         return response
                     raise web.HTTPGatewayTimeout()
                 if not chunk:
@@ -228,7 +230,8 @@ class StreamGuard:
                     await response.write(frame)
             if held and not state.semantic:
                 if sent_headers:
-                    request.transport.close()
+                    if request.transport is not None:
+                        request.transport.close()
                     return response
                 raise web.HTTPGatewayTimeout()
             if not sent_headers:

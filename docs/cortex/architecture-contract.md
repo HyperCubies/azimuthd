@@ -47,3 +47,20 @@ semi-public media, an operator can also set the Core host's
 A workspace's `data-workspace` alias may name only the directory with that
 workspace's name under the configured root. Both the alias and that directory's
 direct path work; symlinks below either permitted root are not followed.
+
+An already shared media directory can also be registered in the host setting
+`semi_public_media_roots`, keyed by `platform:channel`. Each entry names the
+exact source `workspace` and an `aliases` map from workspace-relative symlink
+names to their exact absolute directory targets:
+
+```json
+{"semi_public_media_roots":{"qq:123":{"workspace":"/work/group",
+  "aliases":{"reference/pictures":"/srv/shared/pictures"}}}}
+```
+
+This is an outbound read grant for that semi-public binding only. It applies
+to the registered alias and its direct target spelling while the configured
+link is present. Neither the request nor a renamed or replaced link can grant
+another directory; descendant symlinks are not followed. Both `finish`
+operations validate all attachments before writing any Outbox parts or
+claiming the final request key, and transport rechecks authority when opening.

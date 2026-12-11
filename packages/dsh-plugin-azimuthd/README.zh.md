@@ -31,6 +31,25 @@ API 地址优先级为插件配置、`CORTEX_API_URL`、本机默认地址。远
 
 非完全访问模式遵守 DSH 单次调用审批。不要在不受信任的 profile 中启用此宿主管理插件；Azimuthd 公开／桥接环境不注册。可选 critic 只对当前轮的空答复提醒一次，不判断答案真假；卸载后不再监听。源码测试和隔离实装命令见英文说明。
 
+## 原生会话融合
+
+在 Core 配置本地 Surface 后，可在 DSH profile 中启用：
+
+```yaml
+- id: azimuthd
+  config:
+    attachSurface: true
+    attachMode: auto
+    surfaceName: dsh-web
+    injectContext: true
+```
+
+`attachSurface` 默认 `false`，`attachMode` 默认 `auto`，`injectContext` 默认 `true`。设为 `manual` 后可用 `cortex_attach` 按会话挂载，`cortex_detach` 在当前原生轮次持久结束后释放写锁。`surfaceTokenFile` 可指定权限为 `0600` 的 Surface 凭据文件。Surface API 必须位于本机回环地址。Owner 操作还需要 Core 信任该 Surface 上报的 owner 主体。
+
+融合会话在首步提示词组装时获取 Core 的当前上下文，同时保留 DSH 原有 persona 和文档。模型可凭本轮权限使用 `cortex_send`、`cortex_history`、`cortex_preferences` 和 `cortex_watch`。Core 历史包括已接纳输入、已结算回复和已确认展示，本地独有历史仍可通过 DSH 查看。同一条提醒在 `cortex_watch` 与 DSH `dsh-tool-schedule` 中选一个。Core 断连时本地对话继续，协作工具需恢复本轮权限后使用。
+
+Web 就绪后，插件在 `CORTEX_DATA_DIR` 下以 `0600` 写入 `dsh-web-<profile>.runtime.json`，退出时清理自己的记录。Web 认证 URL 和浏览器 Cookie 属于 owner 个人凭据，请勿分享或写入消息与日志。将 Web 配置为 `printUrl: false`，避免服务日志记录认证 URL。公开、半公开和桥接环境不挂载插件。
+
 ## 可选 npm 自动更新
 
 在 `cordis.patch.yml` 已有 `azimuthd` 插件的 `config` 下加

@@ -74,7 +74,8 @@ async def read_forward(provider, target, row, fid):
     return await call(provider, target, 'get_forward_msg', payload, missing_ok=True)
 
 
-async def _find_forward_match(provider, target, own, record, *, check_row, seen_ids_out=None):
+async def _find_forward_match(provider, target, own, record, *, check_row, seen_ids_out=None,
+                              observation=None, history_only=False):
     async def matches_meta(row):
         if not row or str(row.get('group_id')) != target.channel:
             return False
@@ -89,14 +90,18 @@ async def _find_forward_match(provider, target, own, record, *, check_row, seen_
         return await check_row(row)
 
     mid = record.get('message_id') or record.get('original_message_id')
-    if mid:
+    if mid and not history_only:
         row = await call(provider, target, 'get_msg', {'message_id': int(mid)}, missing_ok=True)
+        if observation is not None:
+            observation['echo'] = row
         if await matches_meta(row):
             return {**record, 'message_id': str(row['message_id']), 'confirmed': True}
     excluded = {str(x) for x in (record.get('before_forward_ids') or ())}
     history = await call(provider, target, 'get_group_msg_history',
                          {'group_id': int(target.channel), 'count': 100})
     rows = (history or {}).get('messages', [])
+    if observation is not None:
+        observation['history'] = rows
     if seen_ids_out is not None:
         seen_ids_out.extend(str(r['message_id']) for r in rows if r.get('message_id') is not None)
     for row in rows:
@@ -106,6 +111,37 @@ async def _find_forward_match(provider, target, own, record, *, check_row, seen_
         if await matches_meta(row):
             return {**record, 'message_id': str(row['message_id']), 'confirmed': True}
     return None
+
+
+def _group_cursor(row, target):
+    if not isinstance(row, dict) or str(row.get('group_id')) != target.channel:
+        return None
+    mid = signed_message_id(row.get('message_id'))
+    try:
+        seq = int(str(row.get('message_seq')))
+    except (TypeError, ValueError):
+        return None
+    return (seq, mid) if mid and seq > 0 else None
+
+
+def _zero_seq_forward_absent(observation, record, target, own):
+    # A local echo alone is not proof. Require the same group, bot, message ID
+    # and an uninterrupted history tail anchored at the pre-POST head.
+    anchor = record.get('forward_history_anchor')
+    row = observation.get('echo')
+    mid = record.get('message_id')
+    if not (anchor and row and mid and record.get('forward_post_started')
+            and signed_message_id(row.get('message_id')) == mid
+            and str(row.get('group_id')) == target.channel
+            and str(row.get('user_id') or (row.get('sender') or {}).get('user_id')) == own
+            and str(row.get('message_seq')) == '0' and _forward_id_from_row(row)):
+        return False
+    rows = observation.get('history', [])
+    if any(signed_message_id(r.get('message_id')) == mid for r in rows):
+        return False
+    cursors = sorted(cursor for r in rows if (cursor := _group_cursor(r, target)) and cursor[0] >= anchor[0])
+    return bool(cursors and cursors[0] == tuple(anchor)
+                and all(b[0] == a[0] + 1 for a, b in zip(cursors, cursors[1:])))
 
 
 def _apply_forward_meta(wire_payload: dict, forward_meta: dict | None) -> dict:
@@ -130,11 +166,18 @@ def _apply_forward_meta(wire_payload: dict, forward_meta: dict | None) -> dict:
 
 async def _send_forward_bundle(provider, target, build_nodes, record, checkpoint, *,
                                inspect_fn, not_observed_code, timeout=30,
-                               skip_initial_inspect=False, forward_meta=None):
+                               skip_initial_inspect=False, forward_meta=None, fold_text=False):
     seen_ids = []
     got_history = False
+    observation = {}
+    if record.get('folded_from_message_id'):
+        found = await _inspect_folded_images(provider, target, record)
+        if found:
+            return found
+        raise ReadbackPending('qq_folded_forward_not_observed')
     if not skip_initial_inspect:
-        found = await inspect_fn(record, seen_ids_out=seen_ids)
+        found = await inspect_fn(record, seen_ids_out=seen_ids,
+                                 **({'observation': observation} if fold_text else {}))
         if found:
             return found
         got_history = True
@@ -143,6 +186,7 @@ async def _send_forward_bundle(provider, target, build_nodes, record, checkpoint
                              {'group_id': int(target.channel), 'count': 100}, missing_ok=True)
         if isinstance(history, dict):
             got_history = True
+            observation['history'] = history.get('messages', [])
             seen_ids.extend(
                 str(r['message_id'])
                 for r in history.get('messages', [])
@@ -150,9 +194,30 @@ async def _send_forward_bundle(provider, target, build_nodes, record, checkpoint
             )
     if got_history and 'before_forward_ids' not in record and not record.get('message_id') and not record.get('original_message_id'):
         record = {**record, 'before_forward_ids': seen_ids}
+        if fold_text:
+            anchor = max((c for row in observation.get('history', []) if (c := _group_cursor(row, target))),
+                         default=None)
+            if anchor is not None:
+                record['forward_history_anchor'] = list(anchor)
     if record.get('forward_post_started') or record.get('message_id'):
+        if fold_text:
+            return await _recover_folded_text(provider, target, build_nodes, record, checkpoint,
+                                              inspect_fn, observation, not_observed_code, forward_meta)
         raise ReadbackPending(not_observed_code)
     nodes = await build_nodes() if callable(build_nodes) else build_nodes
+    record = await _post_forward(provider, target, nodes, record, checkpoint, timeout, forward_meta)
+    observation.clear()
+    found = await _read_after_post(inspect_fn, record, **({'observation': observation} if fold_text else {}))
+    if found:
+        return found
+    if fold_text:
+        return await _recover_folded_text(provider, target, nodes, record, checkpoint,
+                                          inspect_fn, observation, not_observed_code, forward_meta)
+    raise ReadbackPending(not_observed_code)
+
+
+async def _post_forward(provider, target, nodes, record, checkpoint, timeout, forward_meta, *,
+                        rejected_record=None):
     wire_payload = _apply_forward_meta({'group_id': int(target.channel), 'messages': nodes}, forward_meta)
     checkpoint({**record, 'forward_post_started': True})
     try:
@@ -162,7 +227,7 @@ async def _send_forward_bundle(provider, target, build_nodes, record, checkpoint
         if failure.retryable and failure.uncertain:
             raise ReadbackPending(failure.code, failure.detail, retry_after=failure.retry_after) from exc
         if not failure.uncertain:
-            checkpoint(record)
+            checkpoint(record if rejected_record is None else rejected_record)
         raise
     record = {**record, 'forward_post_started': True}
     mid = signed_message_id(posted.get('message_id')) if isinstance(posted, dict) else ''
@@ -170,16 +235,67 @@ async def _send_forward_bundle(provider, target, build_nodes, record, checkpoint
         raise ReadbackPending('qq_forward_message_id_missing')
     record = {**record, 'message_id': mid}
     checkpoint(record)
+    return record
+
+
+async def _read_after_post(inspect_fn, record, **kwargs):
     try:
-        found = await inspect_fn(record)
+        return await inspect_fn(record, **kwargs)
     except Exception as exc:
         failure = error(exc)
         if failure.retryable:
             raise ReadbackPending(failure.code, failure.detail, retry_after=failure.retry_after) from exc
         raise
+
+
+async def _recover_folded_text(provider, target, build_nodes, record, checkpoint, inspect_fn,
+                               observation, not_observed_code, forward_meta):
+    own = str((await _resolve_login(provider, target))['user_id'])
+    if not _zero_seq_forward_absent(observation, record, target, own):
+        raise ReadbackPending(not_observed_code)
+
+    from cortex.rendering import render_markdown
+
+    renderer = getattr(provider, 'root_config', {}).get('renderer_url')
+    if not renderer:
+        raise CortexError('qq_folded_forward_renderer_unavailable', category='presentation')
+    nodes = await build_nodes() if callable(build_nodes) else build_nodes
+    images = []
+    try:
+        for node in nodes:
+            data = node['data']
+            text = next((item['data']['text'] for item in data['content'] if item['type'] == 'text'), None)
+            if text is None:
+                images.append(node)
+                continue
+            pages = await render_markdown(renderer, text, '')
+            if not pages:
+                raise ValueError('renderer returned no pages')
+            for page in pages:
+                content = [{'type': 'image', 'data': {'file': 'base64://' + base64.b64encode(page).decode('ascii')}}]
+                images.append({'type': 'node', 'data': {**data, 'content': content}})
+    except Exception as exc:
+        raise CortexError('qq_folded_forward_render_failed', category='presentation') from exc
+
+    # Rendering can take time; do not send if the original has appeared or
+    # the anchored history no longer covers this send.
+    observation = {}
+    found = await _read_after_post(inspect_fn, record, observation=observation)
     if found:
         return found
-    raise ReadbackPending(not_observed_code)
+    if not _zero_seq_forward_absent(observation, record, target, own):
+        raise ReadbackPending(not_observed_code)
+
+    fallback = {k: v for k, v in record.items() if k not in ('message_id', 'forward_post_started')}
+    fallback.update(folded_from_message_id=record['message_id'], folded_image_count=len(images), sent_at=time.time())
+    # Commit the representation and write intent together, before the POST.
+    # If the response is lost, inspect must not replay or guess by image count.
+    posted = await _post_forward(provider, target, images, fallback, checkpoint, 90, forward_meta,
+                                 rejected_record=record)
+    found = await _read_after_post(lambda rec: _inspect_folded_images(provider, target, rec), posted)
+    if found:
+        return found
+    raise ReadbackPending('qq_folded_forward_not_observed')
 
 
 def segments(payload, reply):
@@ -215,7 +331,9 @@ def normalized(parts):
     return result
 
 
-async def inspect(provider, target, payload, reply, record, *, seen_ids_out=None):
+async def inspect(provider, target, payload, reply, record, *, seen_ids_out=None, observation=None):
+    if record.get('folded_from_message_id'):
+        return await _inspect_folded_images(provider, target, record)
     if record.get('image_pages') is not None:
         return await inspect_images(provider, target, record)
     nodes_expected = payload_nodes(payload)
@@ -249,27 +367,28 @@ async def inspect(provider, target, payload, reply, record, *, seen_ids_out=None
             return node_matches(nodes[0], payload_text(payload))
         return False
 
-    return await _find_forward_match(provider, target, own, record, check_row=matches, seen_ids_out=seen_ids_out)
+    return await _find_forward_match(provider, target, own, record, check_row=matches,
+                                     seen_ids_out=seen_ids_out, observation=observation)
 
 
 async def send(provider, target, payload, reply, record, checkpoint, *, forward_meta=None, allow_image_fallback=True):
+    if not allow_image_fallback:
+        return await _send_forward_bundle(
+            provider, target, lambda: _build_text_nodes(provider, target, payload), record, checkpoint,
+            inspect_fn=lambda rec, **kw: inspect(provider, target, payload, reply, rec, **kw),
+            not_observed_code='qq_forward_not_observed', forward_meta=forward_meta, fold_text=True,
+        )
     found = await inspect(provider, target, payload, reply, record)
     if found:
         return found
     legacy_fallback = record.get('message_id') and not record.get('forward_post_started')
-    if allow_image_fallback and (record.get('image_pages') is not None or legacy_fallback):
+    if record.get('image_pages') is not None or legacy_fallback:
         renderer = getattr(provider, 'root_config', {}).get('renderer_url')
         if renderer:
             return await send_images(provider, target, payload, reply, record, checkpoint, renderer)
     if record.get('forward_post_started') or record.get('message_id'):
         raise ReadbackPending('qq_forward_not_observed')
-    login = await _resolve_login(provider, target, verify_sender=True)
-    nodes = [
-        {'type': 'node', 'data': {
-            'user_id': str(login['user_id']), 'nickname': login['nickname'],
-            'content': segments(seg_text, None)}}
-        for seg_text in payload_nodes(payload)
-    ]
+    nodes = await _build_text_nodes(provider, target, payload)
     try:
         return await _send_forward_bundle(
             provider,
@@ -282,11 +401,21 @@ async def send(provider, target, payload, reply, record, checkpoint, *, forward_
             forward_meta=forward_meta,
         )
     except CortexError as exc:
-        if allow_image_fallback and exc.code == 'qq_forward_not_observed':
+        if exc.code == 'qq_forward_not_observed':
             renderer = getattr(provider, 'root_config', {}).get('renderer_url')
             if renderer:
                 return await send_images(provider, target, payload, reply, record, checkpoint, renderer)
         raise
+
+
+async def _build_text_nodes(provider, target, payload):
+    login = await _resolve_login(provider, target, verify_sender=True)
+    return [
+        {'type': 'node', 'data': {
+            'user_id': str(login['user_id']), 'nickname': login['nickname'],
+            'content': segments(seg_text, None)}}
+        for seg_text in payload_nodes(payload)
+    ]
 
 
 def _text_node_matches(node, own, seg_text):
@@ -307,7 +436,25 @@ def _image_node_matches(node, own):
     return len(non_reply) == 1 and non_reply[0].get('type') == 'image'
 
 
-async def inspect_forward_bundle(provider, target, nodes_spec, record, *, seen_ids_out=None):
+async def _inspect_folded_images(provider, target, record):
+    mid = record.get('message_id')
+    if not mid:
+        return None
+    own = str((await _resolve_login(provider, target))['user_id'])
+
+    async def matches(row):
+        if signed_message_id(row.get('message_id')) != mid or not (fid := _forward_id_from_row(row)):
+            return False
+        nodes = ((await read_forward(provider, target, row, fid)) or {}).get('messages', [])
+        return len(nodes) == record['folded_image_count'] and all(_image_node_matches(node, own) for node in nodes)
+
+    found = await _find_forward_match(provider, target, own, record, check_row=matches, history_only=True)
+    return {**found, 'status': 'confirmed'} if found else None
+
+
+async def inspect_forward_bundle(provider, target, nodes_spec, record, *, seen_ids_out=None, observation=None):
+    if record.get('folded_from_message_id'):
+        return await _inspect_folded_images(provider, target, record)
     if not nodes_spec or (not record.get('message_id') and not record.get('original_message_id') and not record.get('sent_at')):
         return None
     own = str((await _resolve_login(provider, target))['user_id'])
@@ -332,7 +479,8 @@ async def inspect_forward_bundle(provider, target, nodes_spec, record, *, seen_i
                 return False
         return True
 
-    found = await _find_forward_match(provider, target, own, record, check_row=matches, seen_ids_out=seen_ids_out)
+    found = await _find_forward_match(provider, target, own, record, check_row=matches,
+                                     seen_ids_out=seen_ids_out, observation=observation)
     return {**found, 'status': 'confirmed'} if found else None
 
 
@@ -392,6 +540,7 @@ async def send_forward_bundle(
         timeout=90 if has_images else 30,
         skip_initial_inspect=not attempted,
         forward_meta=forward_meta,
+        fold_text=any(spec.get('kind') == 'text' for spec in nodes_spec),
     )
 
 

@@ -11,6 +11,11 @@ EMPTY = dict(native_compaction_count=None, turn_compaction_delta=None,
              turn_peak_input_tokens=None, turn_last_input_tokens=None, source_kind=None)
 
 
+def supports_history_projection(session):
+    """Native histories understood by the shipped retrieval projector."""
+    return session.harness in ('codex', 'agy', 'dsh')
+
+
 def prior_cursor(previous, native_id, engine, root):
     if not previous:
         return None

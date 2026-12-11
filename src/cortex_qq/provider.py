@@ -576,8 +576,9 @@ class QQProvider(ProviderTransform):
 
     async def send(self,target,part,key,receipt,checkpoint):
         self._assert_writable_target(target)
-        result=await self.decorate(part,await self._send(target,part,key,receipt,checkpoint))
-        checkpoint(result);return result
+        result = await self._send(target, part, key, receipt, checkpoint)
+        checkpoint(result)
+        return await self.decorate(part, result)
 
     def _assert_writable_target(self, target):
         archive_only = getattr(self.route_table, 'qq_archive_only', None)
@@ -797,7 +798,10 @@ class QQProvider(ProviderTransform):
                 result = await self.files.upload(path, receipt, '', checkpoint)
                 return {**result, 'confirmed': True}
         except Exception as exc:
-            raise error(exc, writing=True) from exc
+            failure = error(exc, writing=True)
+            if failure is exc:
+                raise
+            raise failure from exc
 
     async def close(self):
         close = getattr(self.qq, 'close', None)

@@ -22,11 +22,12 @@ SELECTORS={'cortex_slack.transport_service:slack':'cortex_slack.ingress:run',
 def patches(value,moves,path=()):
     result=[]
     if isinstance(value,dict):
-        # Session records need their presenter even when they are ephemeral and
-        # will never be refreshed by a persistent route (old QQ public requests).
+        # Live ephemeral sessions still need a presenter, but the deliberately
+        # compacted history-only stub must not regain execution configuration.
         platform=(value.get('target') or {}).get('platform') if isinstance(value.get('target'),dict) else None
         cfg=value.get('config')
-        if platform in ('slack','qq') and isinstance(cfg,dict) and 'control_presenter' not in cfg and 'inbound_control_handler' not in cfg:
+        if (platform in ('slack','qq') and isinstance(cfg,dict) and not cfg.get('compacted')
+                and 'control_presenter' not in cfg and 'inbound_control_handler' not in cfg):
             result.append((path+('config','control_presenter'),ABSENT,'cortex_'+platform+'.commands:present'))
         for key,item in value.items():
             location=path+(key,)
@@ -103,6 +104,17 @@ class Migration:
     def summary(self):return {'documents':len(self.documents),'sessions':len(self.sessions)}
 
 
+def _session_candidates(database, moves):
+    # Every deployment runs migration discovery, even after all selectors have
+    # converged. Scan outside of the writer and finish this snapshot before
+    # attempting any row updates. Keep only IDs, not a second copy of the ledger.
+    with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=20)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='sessions'").fetchone():
+            return []
+        return [sid for sid,raw in db.execute('SELECT session_id,data FROM sessions')
+                if patches(json.loads(raw),moves)]
+
+
 def migrate(config,*,config_path=None):
     moves=json.loads(files('cortex.runtime').joinpath('selector_moves.json').read_text())
     migration=Migration()
@@ -118,12 +130,21 @@ def migrate(config,*,config_path=None):
         database=Path(config.get('db_path') or Path(config['state_dir'])/'core.sqlite3')
         if database.is_file():
             migration.database=database
-            with closing(sqlite3.connect(database,timeout=20)) as db,db:
-                db.execute('BEGIN IMMEDIATE')
-                if db.execute("SELECT 1 FROM sqlite_master WHERE name='sessions'").fetchone():
-                    for sid,raw in db.execute('SELECT session_id,data FROM sessions').fetchall():
-                        value=json.loads(raw);changes=patches(value,moves)
-                        if changes:
-                            apply(value,changes);db.execute('UPDATE sessions SET data=? WHERE session_id=?',(json.dumps(value,ensure_ascii=False),sid));migration.sessions.append((sid,changes))
+            candidates=_session_candidates(database,moves)
+            if candidates:
+                changed=[]
+                with closing(sqlite3.connect(database,timeout=20)) as db,db:
+                    db.execute('BEGIN IMMEDIATE')
+                    for sid in candidates:
+                        # A running host may have updated or compacted this row
+                        # after discovery. Recompute from the current value.
+                        row=db.execute('SELECT data FROM sessions WHERE session_id=?',(sid,)).fetchone()
+                        if not row:continue
+                        value=json.loads(row[0]);changes=patches(value,moves)
+                        if not changes:continue
+                        apply(value,changes)
+                        db.execute('UPDATE sessions SET data=? WHERE session_id=?',(json.dumps(value,ensure_ascii=False),sid))
+                        changed.append((sid,changes))
+                migration.sessions=changed
         return migration
     except BaseException:migration.rollback();raise

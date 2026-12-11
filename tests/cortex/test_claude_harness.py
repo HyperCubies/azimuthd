@@ -44,6 +44,8 @@ if args[:2] == ['auth', 'status']:
     print(json.dumps({'loggedIn': True}))
     sys.exit()
 native = '3eb2a8a8-655e-4e66-8c8c-b4fd85cc2577'
+if '--session-id' in args:
+    native = args[args.index('--session-id') + 1]
 user = json.loads(sys.stdin.readline())
 text = user['message']['content'][0]['text']
 
@@ -125,6 +127,26 @@ def box(session, text):
 
 def calls(fake):
     return [json.loads(line) for line in (fake.parent / 'invocations.jsonl').read_text().splitlines()]
+
+
+async def test_new_native_identity_is_guarded_before_claude_starts(fake):
+    harness = ClaudeHarness()
+    session = binding(fake)
+    guarded = []
+
+    async def bind(native):
+        assert not (fake.parent / 'invocations.jsonl').exists()
+        guarded.append(native)
+
+    async def emit(event):
+        pass
+
+    harness.native_guard_bind = bind
+    result = await harness.run(session, box(session, 'read the file'), emit)
+    assert guarded == [result.native_session_id]
+    args = calls(fake)[0]['args']
+    assert args[args.index('--session-id') + 1] == guarded[0]
+    await harness.close()
 
 
 async def test_stream_tools_native_id_and_resume(fake):

@@ -52,6 +52,28 @@ def blob(data, number):
     return next((v for n, w, v in fields(data) if n == number and w == 2), b'')
 
 
+def tool_replay_update(index, status, metadata, call_id=None):
+    # Native StepMetadata.tool_call: invocation ID, name, JSON arguments.
+    # This stays inside the harness; never attach the arguments to progress.
+    tool = blob(metadata or b'', 4)
+    return {
+        'toolCallId': call_id or blob(tool, 1).decode('utf-8') or f'step-{index}',
+        'name': blob(tool, 2).decode('utf-8'),
+        'rawInput': blob(tool, 3).decode('utf-8') or None,
+        'status': ('completed' if status == 3 else
+                   'failed' if status in (6, 7, 12) else 'in_progress'),
+    }
+
+
+def native_tool_rows(database, boundary):
+    path = Path(database)
+    if not path.is_file():
+        return []
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
+        return db.execute('SELECT idx,status,metadata FROM steps WHERE step_type=132 AND idx>? ORDER BY idx',
+                          (boundary if boundary is not None else -1,)).fetchall()
+
+
 def public_response(payload):
     # Step.planner_response (20), PlannerResponse.response (1). Field 3 is
     # thinking: deliberately do not decode it, even when response is empty.
@@ -222,7 +244,7 @@ class NativeBackground:
                     # credentials, output or planner reasoning in progress.
                     name = blob(blob(metadata, 4), 2).decode('utf-8')
                     if name:
-                        tools.append((index, name, status))
+                        tools.append((index, name, status, metadata))
                     if status == 3:
                         change = file_edit(payload)
                         if change:

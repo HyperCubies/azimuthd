@@ -10,6 +10,7 @@ from cortex.extensions import configured_bindings
 from cortex.model_selection import refresh_model
 from cortex.native_bindings import assemble_session
 from cortex_harness.availability import default_agy_model, reconcile_fallback_harnesses
+from cortex_harness.opencode_profile import sync_binding_config
 from .bootstrap import prepare
 from .settings import config_path
 
@@ -33,7 +34,7 @@ class SlackBindings:
         # Restore the underlying session value if a hot-reloaded route drops an override.
         previous = cfg.pop('_route_presentation_base', {})
         baseline = {}
-        for key in ('context_profile', 'turn_diff', 'public', 'semi_public', 'allow_member_calibration', 'announce_tool_reuse', 'dreaming_point_reads'):
+        for key in ('context_profile', 'turn_diff', 'public', 'semi_public', 'isolated_context', 'allow_member_calibration', 'announce_tool_reuse', 'dreaming_point_reads'):
             if key in previous:
                 cell = previous[key]
                 if cell['present']:
@@ -111,6 +112,7 @@ class SlackBindings:
             agy_route['model'] = default_agy_model(runtime, self.root, cfg)
             harnesses_cfg['agy'] = agy_route
             cfg['harnesses'] = harnesses_cfg
+        sync_binding_config(cfg, self.root, runtime)
         changed=refresh_model(self.core, replace(session,config=cfg))
         mode=self.core.db.execute('SELECT default_mode FROM sessions WHERE session_id=?',(session.session_id,)).fetchone()[0]
         self.core.put_session(changed,default_mode=mode);return changed
@@ -242,6 +244,7 @@ class SlackBindings:
             renderer_url=self.root.get('renderer_url') or runtime.get('renderer_url'),turn_timeout=runtime.get('turn_timeout_seconds',1800),
             preferred_harness=backend,
             harnesses={})
+        sync_binding_config(options, self.root, runtime)
         reconcile_fallback_harnesses(
             options,
             harness=backend,

@@ -463,6 +463,11 @@ async def run(self,payload,emit):
                     box=effective
                 self.session=session
         else:self.execution=self.harness
+        from .native_lock import CoreNativeGuard
+        from pathlib import Path
+        state_dir = self.config.get('state_dir') or getattr(getattr(self, 'context', None), 'state_dir', None) or Path(self.store.path).parent
+        self.harness.native_guard = lambda chosen, turn_id: CoreNativeGuard(
+            self.store, state_dir, chosen, turn_id)
         profile = plan = None
         if effective.items:
             from .prompts import build_plan_async
@@ -620,13 +625,23 @@ async def run(self,payload,emit):
                 seen = seen_blocks(self.store.db, chosen, keys)
                 if seen:
                     chosen = replace(chosen, config={**chosen.config, 'prompt_static_seen': seen})
-            from .context_rebuild.control import context_controls
+            from .context_rebuild.control import add_hint, context_controls
             if context_controls(chosen):
-                chosen = replace(chosen, config={**chosen.config, '_context_tail_metrics': {
+                metrics = {
                     name: rebuild_record.get(name)
                     for name in ('context_input_tokens', 'active_watches_count', 'model', 'total_turns',
                                  'episode_turns', 'rebuild_count', 'snapshot_bytes', 'snapshot_over_target')
-                }})
+                }
+                if (not any(chosen.config.get(k) for k in ('public', 'semi_public'))
+                        and add_hint(chosen, attempt_items, metrics) != tuple(attempt_items)):
+                    from .actor_trust import classify_c2c_provenance_detail
+                    current, _, _ = classify_c2c_provenance_detail(
+                        self.store, chosen.session_id, source_turn_id=box.turn_id, current_only=True)
+                    if current != 'collaborator':
+                        verdict, _, hops = classify_c2c_provenance_detail(
+                            self.store, chosen.session_id, source_turn_id=box.turn_id)
+                        metrics.update(outbound_c2c_provenance=verdict, outbound_c2c_hops=hops)
+                chosen = replace(chosen, config={**chosen.config, '_context_tail_metrics': metrics})
             prepared_sessions[key] = chosen
             return chosen
         if effective.items:

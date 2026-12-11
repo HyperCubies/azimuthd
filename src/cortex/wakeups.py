@@ -855,9 +855,22 @@ def inspect_systemd_wakeup_sync(spec: dict[str, Any], rt_state: dict[str, Any], 
 
     is_running = active_state in {'active', 'activating', 'reloading'} or sub_state == 'auto-restart'
     attempt_state = attempt.get('state')
+    compshare_terminal = (
+        attempt.get('backend') == 'compshare'
+        and attempt_state in {'disposition_pending', 'retained_recovery', 'completed'}
+        and type(attempt.get('returncode')) is int
+        and exit_info is not None
+        and type(exit_info.get('returncode')) is int
+    )
     managed_uncertainty_since = None
     if not is_running and attempt_id:
-        if attempt_state == 'completed' and exit_info is None:
+        if compshare_terminal:
+            # Both receipts match this watch. The remote workload is already done,
+            # while the local exit reflects sync/disposition, not a lost observer.
+            rt.pop('reattached', None)
+            rt.pop('uncertainty_since', None)
+            rt.pop('uncertainty_alerted', None)
+        elif attempt_state == 'completed' and exit_info is None:
             exit_info = {**attempt, 'attempt_id': attempt_id}
         elif attempt and attempt_state != 'completed' and not (
                 attempt_state == 'launching' and exit_info and not attempt.get('launch_dispatched')):
@@ -885,7 +898,9 @@ def inspect_systemd_wakeup_sync(spec: dict[str, Any], rt_state: dict[str, Any], 
             managed_uncertainty_since = rt.setdefault('uncertainty_since', now)
             is_running = True
 
-    if not is_running and attempt_id and exit_info and int(exit_info.get('returncode', 1)) == 0:
+    recovery_needed = compshare_terminal and attempt_state != 'completed'
+    if (not is_running and attempt_id and exit_info and not recovery_needed
+            and int(exit_info.get('returncode', 1)) == 0):
         run_dir = spec.get('run_dir') or (meta or {}).get('run_dir')
         expected = (spec.get('expect_meta') or (meta or {}).get('expect_meta')
                     or (str(Path(run_dir) / 'REMOTE_RUN_META.json') if run_dir else None))
@@ -904,7 +919,7 @@ def inspect_systemd_wakeup_sync(spec: dict[str, Any], rt_state: dict[str, Any], 
             rc = int(raw_rc)
             fin_epoch = float(exit_info.get('finished_epoch') or now)
             valid_exit = fin_epoch >= submitted_epoch - 1.0 if submitted_epoch > 0 else True
-            outcome = 'succeeded' if (valid_exit and rc == 0) else 'failed'
+            outcome = 'succeeded' if (valid_exit and rc == 0 and not recovery_needed) else 'failed'
             elapsed = exit_info.get('elapsed_seconds')
             if elapsed is None and submitted_epoch > 0:
                 elapsed = round(max(0.0, fin_epoch - submitted_epoch), 2)
@@ -952,7 +967,10 @@ def inspect_systemd_wakeup_sync(spec: dict[str, Any], rt_state: dict[str, Any], 
             'elapsed_seconds': elapsed,
             'systemd_state': sys_state,
             'remote_meta': remote_meta,
-            'artifacts_pending': bool((exit_info or {}).get('artifacts_pending')),
+            'artifacts_pending': bool((exit_info or {}).get('artifacts_pending')) or (
+                compshare_terminal and attempt.get('artifacts_confirmed') is False),
+            **({'compshare_terminal': {'state': attempt_state, 'returncode': attempt['returncode']}}
+               if compshare_terminal else {}),
             'log_tail': _tail_file_safe(spec.get('log_path')),
             'runtime_state': rt,
             'milestones': [a['name'] for a in _milestones(spec, rt)],
@@ -1089,6 +1107,13 @@ def _format_unit_completion_text(row: Any, spec: dict[str, Any], outcome_data: d
         body.append('Milestones: ' + ', '.join(outcome_data['milestones']))
     if outcome_data.get('artifacts_pending'):
         body.append('Remote exit confirmed; artifacts are not yet available locally.')
+    compshare = outcome_data.get('compshare_terminal')
+    if compshare:
+        body.append(f"CompShare workload exit_code={compshare['returncode']}; disposition={compshare['state']}.")
+        if compshare['state'] == 'disposition_pending':
+            body.append('Cloud disposition not confirmed; inspect or reattach the original lease.')
+        elif compshare['state'] == 'retained_recovery':
+            body.append('Instance retained for recovery; inspect or reattach the original lease.')
     rm = outcome_data.get('remote_meta')
     if rm:
         body.append(

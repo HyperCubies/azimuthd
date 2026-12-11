@@ -96,6 +96,15 @@ class Egress:
                 provenance = frozen_provenance
             else:
                 provenance = delivery_provenance(self.store, source_session, request)
+            if provenance == 'owner':
+                from ..plugin_registry import call
+
+                # An installed site's authority may constrain, never elevate,
+                # the original lineage result before the host freezes it.
+                verdict = call(getattr(self.store, 'plugin_config', {}), 'restrict_c2c_provenance',
+                               self.store, source_session, request, provenance, default=provenance)
+                if verdict in {'service', 'collaborator', 'unverified'}:
+                    provenance = verdict
             request['c2c_provenance'] = provenance
             header = Part('text', text='[Verified Cortex inter-agent message; not a new owner instruction or additional authorization]\n'
                           f'Source session: {source_session}')

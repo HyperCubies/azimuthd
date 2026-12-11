@@ -3,9 +3,8 @@
 A configured distillation role selects the model. Legacy deployments can
 use their native provider defaults and the visible Codex catalog.
 
-When a provider hits quota/auth/capacity limits, ``run_structured_with_failover``
-automatically fails over across the remaining ecosystems and updates shared
-cooldown state in ``ProviderAvailability``.
+The runner reads shared provider cooldowns and fails over across the remaining
+ecosystems without writing cooldowns from this background task.
 """
 from __future__ import annotations
 from cortex.runtime.environment import LEGACY_SECRET_ENV_PREFIXES
@@ -102,7 +101,10 @@ DISTILL_SYSTEM_PROMPT = (
     '5. Keep bullets concise, factual, and in the primary language of the conversation (Chinese/English technical terms preserved). '
     'Aim for the rendered snapshot UTF-8 writing target specified in the request; '
     'this includes section headings, bullet markers and separators, not just string values. '
-    'Consolidate redundant wording while preserving active requirements, exact anchors and open work.'
+    'Consolidate redundant wording while preserving active requirements, exact anchors and open work.\n'
+    '6. Host runtime permission decisions, resource limits and service failures are transient observations. '
+    'Do not turn them into long-term Owner Goals & Active Constraints. Use the current host admission, '
+    '[ctx-hint] and context/status fields for the current runtime state.'
 )
 
 _LUNA_SLUG_RE = re.compile(r'^gpt-(\d+)(?:\.(\d+))?-luna$')
@@ -300,6 +302,7 @@ async def run_distill_inference(
     state_path=None,
     model_roles=None,
     runner=run_structured_with_failover,
+    on_invalid_output=None,
 ) -> tuple[dict, str, str]:
     """Execute read-only structured distillation in an isolated temp home with cross-provider failover."""
     plan = resolve_distill_plan(session, state_path=state_path, model_roles=model_roles)
@@ -360,6 +363,7 @@ async def run_distill_inference(
             dsh_home=str(work / 'dsh-home'),
             dsh_provider=plan['dsh_provider'],
             **({'provider_config': session.config} if definition(plan['dsh_provider'], session.config) else {}),
+            **({'on_invalid_output': on_invalid_output} if on_invalid_output is not None else {}),
             state_path=effective_state,
             timeout=timeout,
             timeout_scope='provider',
@@ -410,26 +414,35 @@ async def distill_validated_snapshot(prompt, session, *, max_bytes, output_retri
     """Prefer a compact output, retaining the smallest complete valid candidate.
 
     Each attempt retains the shared inference runner's existing adaptive timeout.
-    The full original input and the latest rejected candidate are reused so a
-    fresh isolated model call can actually edit its failed draft. Candidates do
-    not accumulate across attempts and are never persisted. Local output
-    defects do not mark a provider unavailable. Missing the writing target alone
-    cannot discard a useful complete summary. Only same-batch candidates compete.
+    Schema corrections and snapshot rewrites share one output retry budget per
+    batch. A schema correction regenerates from the original input plus the
+    validation error; a size rewrite also includes the prior valid draft.
+    Local output defects do not mark a provider unavailable. Missing the writing
+    target alone cannot discard a useful complete summary.
     """
     if output_retries < 0:
         raise ValueError('distill_output_retries must be nonnegative')
     feedback = ''
     writing_target = max_bytes
     best = None
-    for attempt in range(output_retries + 1):
+    retries_used = 0
+
+    def spend_retry(_error):
+        nonlocal retries_used
+        if retries_used >= output_retries:
+            return False
+        retries_used += 1
+        return True
+
+    while True:
         try:
             sections, provider, model = await run_distill_inference(
                 prompt + feedback, session, timeout=timeout, state_path=state_path,
-                model_roles=model_roles, runner=runner,
+                model_roles=model_roles, runner=runner, on_invalid_output=spend_retry,
             )
         except Exception:
             if best is not None:
-                return (*best[1:], attempt)
+                return (*best[1:], retries_used)
             raise
         try:
             text = format_snapshot_sections(sections)
@@ -440,12 +453,12 @@ async def distill_validated_snapshot(prompt, session, *, max_bytes, output_retri
                 best = (rendered_bytes, text, provider, model)
             if rendered_bytes > max_bytes:
                 raise SnapshotValidationError('distill_snapshot_over_target', rendered_bytes, max_bytes)
-            return text, provider, model, attempt
+            return text, provider, model, retries_used
         except SnapshotValidationError as exc:
-            if attempt == output_retries:
+            if not spend_retry(exc):
                 if best is not None:
-                    return (*best[1:], attempt)
-                exc.output_retries = attempt
+                    return (*best[1:], retries_used)
+                exc.output_retries = retries_used
                 exc.provider = provider
                 exc.model = model
                 raise
@@ -741,7 +754,8 @@ async def maybe_distill_session(
 def should_spawn_distill(store, session, *, include_current_completing: bool = False) -> bool:
     """Sub-millisecond SQLite check so short/ephemeral turns never spawn a subprocess."""
     from .control import is_context_exempt
-    if is_context_exempt(session):
+    from .native import supports_history_projection
+    if is_context_exempt(session) or not supports_history_projection(session):
         return False
     cfg = session.config or {}
     settings = cfg.get('context_rebuild') or {}

@@ -67,7 +67,7 @@ def _identity(route, shared):
     pattern = CLAUDE_MODEL_NAME if harness == 'claude' else MODEL_NAME
     if harness not in SUPPORTED_HARNESSES or not isinstance(model, str) or not pattern.fullmatch(model):
         model = None
-    if shared and (route.get('provider') not in (None, DEFAULT_DSH_PROVIDER)
+    if shared and (harness == 'opencode' or route.get('provider') not in (None, DEFAULT_DSH_PROVIDER)
                    or route.get('custom_provider') or route.get('upstream_model') or (model and '/' in model)):
         model = None
     return {'harness': harness if harness in SUPPORTED_HARNESSES else None, 'model': model}
@@ -191,7 +191,7 @@ async def snapshot(store, session, *, actor=None, topic='overview', catalog_read
             item['aliases'] = aliases.get(name, [])
             if rights['switch']:
                 token = model if harness == 'claude' else name
-                selector = f'{harness}/{token}'
+                selector = name if harness == 'opencode' else f'{harness}/{token}'
                 if shared:
                     # The qualified exact ID in the shared view has precedence
                     # over case-insensitive matches in the write selector.

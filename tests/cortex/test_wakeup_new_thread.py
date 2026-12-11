@@ -371,6 +371,6 @@ def test_origin_snapshot_schema_upgrades_existing_core_database(tmp_path):
     try:
         assert upgraded.session("old").workspace == str(tmp_path)
         assert upgraded.db.execute("SELECT * FROM wakeup_origins").fetchall() == []
-        assert upgraded.db.execute("SELECT max(version) FROM cortex_schema").fetchone()[0] == 11
+        assert upgraded.db.execute("SELECT max(version) FROM cortex_schema").fetchone()[0] == Store.schema_version
     finally:
         upgraded.close()

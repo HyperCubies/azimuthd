@@ -3,7 +3,7 @@ from __future__ import annotations
 from cortex.egress import Egress
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import asdict, replace
 import json
 import os
@@ -15,6 +15,7 @@ from typing import Literal
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from starlette.concurrency import run_in_threadpool
 
 from .contracts import CortexError, Part, Target, part_media_paths
 from . import plugin_registry, scoped_message_producer
@@ -247,6 +248,20 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     """
     delivery.media_config = service_config or {}
     store.plugin_config = service_config or {}
+
+    async def ledger_write(write):
+        if store.path in ('', ':memory:'):
+            return write(store)
+
+        def commit():
+            from .store import Store
+            # The foreground Store is thread-affine. Keep busy-timeout waits
+            # in the request worker pool, separate from the health executor.
+            with closing(Store(store.path)) as writer:
+                writer.plugin_config = store.plugin_config
+                return write(writer)
+
+        return await run_in_threadpool(commit)
 
     async def permitted(lease, target, operation, *, session_id=None):
         from .platform_registry import activate
@@ -493,6 +508,13 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         from .egress.activity import ActivityHub
         activity=ActivityHub()
     app.state.activity=activity
+
+    from .egress.remote_surface import RemoteSurfaceProvider, SurfaceBroker
+    from .surface_routes import create_surface_router
+    surface_broker = SurfaceBroker(store, delivery)
+    delivery.providers.setdefault('surface', RemoteSurfaceProvider(store, surface_broker))
+    app.include_router(create_surface_router(store, delivery, auth_config, activity, surface_broker,
+                                             bindings=session_bindings, route_table=route_table))
 
     def local_adapter(request):
         from .admin_auth import is_loopback
@@ -832,12 +854,17 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                     await bind_c2c(body, context, source, target, request)
                 # All message types use the same durable Outbox. Formatting is
                 # background work as well; no renderer can hold a file POST open.
-                delivery_id=Egress(store).send(context['session_id'],body.request_key,target,parts,mode=body.mode,
-                                       request=request,source_target=origin,prepared=False)
+                delivery_id=await ledger_write(lambda writer: Egress(writer).send(
+                    context['session_id'],body.request_key,target,parts,mode=body.mode,
+                    request=request,source_target=origin,prepared=False))
         except ValueError as exc:
             raise HTTPException(409 if 'request_key' in str(exc) else 422,detail={'code':str(exc)}) from exc
         delivery.wake.set();row=store.delivery(delivery_id)
-        return {'delivery_id':delivery_id,'state':row['state'],'status_url':f'/cortex/v1/status/{delivery_id}'}
+        result = {'delivery_id':delivery_id,'state':row['state'],'status_url':f'/cortex/v1/status/{delivery_id}'}
+        if body.mode == 'c2c':
+            stored_request = json.loads(row['request'] or '{}')
+            result['c2c_provenance'] = stored_request.get('c2c_provenance') if isinstance(stored_request, dict) else None
+        return result
 
     @app.post('/cortex/v1/send', status_code=202)
     async def send(body:SendBody, request:Request, x_cortex_task:str|None=Header(None)):
@@ -954,7 +981,7 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
     @app.post('/cortex/v1/retry/{delivery_id}',status_code=202)
     async def retry(delivery_id:str,request:Request,x_cortex_task:str|None=Header(None)):
         context=authenticated(request,x_cortex_task); await visible(delivery_id,context)
-        if not store.retry_delivery(delivery_id):
+        if not await ledger_write(lambda writer: writer.retry_delivery(delivery_id)):
             raise HTTPException(409,detail={'code':'delivery_not_retryable_in_current_state'})
         delivery.wake.set()
         return {'delivery_id':delivery_id,'state':'delivery_unknown'}
@@ -968,7 +995,8 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         await permitted(context,delivery.normalize_target(Target(**original['target'])),'recovery')
         await permitted(context,delivery.normalize_target(Target(**replacement['target'])),'recovery')
         try:
-            result=Egress(store).recover_by(delivery_id,body.replacement_delivery_id,body.evidence)
+            result=await ledger_write(lambda writer: Egress(writer).recover_by(
+                delivery_id,body.replacement_delivery_id,body.evidence))
         except ValueError as exc:raise HTTPException(409,detail=str(exc)) from exc
         return {'delivery_id':delivery_id,'state':original['state'],'business_recovery':result}
 
@@ -1009,7 +1037,14 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         session, restricted = await context_control_session(session_id, x_cortex_task, 'context_status')
         if is_context_exempt(session):
             raise HTTPException(409, detail={'code': 'context_control_unavailable'})
-        result, _ = await status(store, session)
+        ctx = lease(x_cortex_task)
+        turn_id = ctx['task_id'] if ctx['session_id'] == session.session_id else None
+        include_provenance = not restricted
+        if include_provenance:
+            from .actor_trust import classify_c2c_provenance
+            include_provenance = classify_c2c_provenance(store, ctx['session_id'], source_turn_id=ctx['task_id'],
+                                                         current_only=True) != 'collaborator'
+        result, _ = await status(store, session, include_provenance=include_provenance, source_turn_id=turn_id)
         if restricted:
             return {k: result[k] for k in ('input_tokens', 'peak_input_tokens', 'turns_since_reset',
                      'active_watches_count', 'pending_rebuild', 'recommended_action')}
@@ -1239,8 +1274,8 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                 raise HTTPException(404, detail={'code':'session_not_found'}) from exc
             if target_session.config.get('public'):
                 raise HTTPException(403, detail={'code':'wakeup_requires_private_work_session'})
-            def immediate(mutate):
-                return admit(store, target_session, request_key=body.get('request_key'),
+            def immediate(writer, mutate):
+                return admit(writer, target_session, request_key=body.get('request_key'),
                              generation=body.get('idempotency_token'), spec=spec, event=event,
                              replace=bool(body.get('replace', True)), modify_existing=mutate)
             try:
@@ -1248,10 +1283,11 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
                     from .wakeup_progress import apply
                     if event['event_id'] != body.get('idempotency_token'):
                         raise ValueError('event_generation_must_match_event_id')
-                    return apply(store, session_id=target_session.session_id, request_key=body.get('request_key'),
+                    return await ledger_write(lambda writer: apply(
+                                 writer, session_id=target_session.session_id, request_key=body.get('request_key'),
                                  revision=body.get('source_revision'), operation_id=body.get('idempotency_token'),
-                                 perform=immediate, independent=True)
-                return immediate(True)
+                                 perform=lambda mutate: immediate(writer, mutate), independent=True))
+                return await ledger_write(lambda writer: immediate(writer, True))
             except ValueError as exc:
                 raise event_error(exc) from exc
         if kind == 'child_session':
@@ -1298,9 +1334,9 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             except ValueError as exc:
                 from .events.http import event_error
                 raise event_error(exc) from exc
-        def arm(_mutate):
+        def arm(writer):
             return arm_wakeup(
-                store,
+                writer,
                 target_session.session_id,
                 request_key=body.get('request_key', ''),
                 kind=kind,
@@ -1313,10 +1349,11 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
         try:
             if principal and principal.config.get('revisioned_wakeups') is True:
                 from .wakeup_progress import apply
-                return apply(store, session_id=target_session.session_id, request_key=body.get('request_key'),
-                             revision=body.get('source_revision'), operation_id=body.get('idempotency_token'),
-                             perform=arm)
-            return arm(True)
+                return await ledger_write(lambda writer: apply(
+                    writer, session_id=target_session.session_id, request_key=body.get('request_key'),
+                    revision=body.get('source_revision'), operation_id=body.get('idempotency_token'),
+                    perform=lambda _mutate: arm(writer)))
+            return await ledger_write(arm)
         except ValueError as exc:
             from .events.http import event_error
             raise event_error(exc) from exc
@@ -1387,34 +1424,36 @@ def create_app(store, delivery, *, authorize=None, run_delivery=True, incident_b
             ).fetchone()
             if moved and not original:
                 target_session = await _resolve_wakeup_session(ctx, current.session_id, 'send')
-        def cancel_timer(_mutate):
+        def cancel_timer(writer):
             try:
-                row = store.db.execute('SELECT kind FROM wakeups WHERE session_id=? AND request_key=?',
+                row = writer.db.execute('SELECT kind FROM wakeups WHERE session_id=? AND request_key=?',
                                        (target_session.session_id, key_or_id)).fetchone()
                 if not row or row['kind'] not in principal.config['wakeup_kinds']:
                     raise KeyError(key_or_id)
-                return cancel_wakeup(store, target_session.session_id, key_or_id)
+                return cancel_wakeup(writer, target_session.session_id, key_or_id)
             except KeyError:
                 return {'state':'not_found', 'session_id':target_session.session_id, 'request_key':key_or_id}
-        try:
-            if principal and principal.config.get('revisioned_wakeups') is True:
-                from .wakeup_progress import apply
-                return apply(store, session_id=target_session.session_id, request_key=key_or_id,
-                             revision=source_revision, operation_id=operation_id, perform=cancel_timer)
-            with store.tx():
+        def cancel(writer):
+            with writer.tx():
                 if principal and 'wakeup_kinds' in principal.config:
-                    row = store.db.execute('SELECT kind FROM wakeups WHERE session_id=? AND '
+                    row = writer.db.execute('SELECT kind FROM wakeups WHERE session_id=? AND '
                                            '(request_key=? OR wakeup_id=?)',
                                            (target_session.session_id, key_or_id, key_or_id)).fetchone()
                     if not row or row['kind'] not in principal.config['wakeup_kinds']:
                         raise KeyError(key_or_id)
-                record = cancel_wakeup(store, target_session.session_id, key_or_id)
+                return cancel_wakeup(writer, target_session.session_id, key_or_id)
+        try:
+            if principal and principal.config.get('revisioned_wakeups') is True:
+                from .wakeup_progress import apply
+                return await ledger_write(lambda writer: apply(
+                    writer, session_id=target_session.session_id, request_key=key_or_id,
+                    revision=source_revision, operation_id=operation_id, perform=lambda _mutate: cancel_timer(writer)))
+            return await ledger_write(cancel)
         except KeyError as exc:
             raise HTTPException(404, detail={'code': 'wakeup_not_found'}) from exc
         except ValueError as exc:
             from .events.http import event_error
             raise event_error(exc) from exc
-        return record
 
     @app.get('/cortex/v1/targets')
     async def targets(query:str='',x_cortex_task:str|None=Header(None)):

@@ -85,7 +85,8 @@ class ActivityHub:
                 current['commentaries']=history[-24:]
         elif wire['kind']=='custom' and wire.get('event_name')=='provider_retry':
             current['provider_retry']=wire.get('summary') or wire.get('text')
-        if wire['kind'] in {'tool_activity','commentary'}:
+        if (wire['kind'] in {'tool_activity','commentary'} or
+                (wire['kind']=='custom' and wire.get('event_name')=='delta')):
             current.pop('provider_retry',None)
         terminal=wire['kind']=='lifecycle' and wire['phase'] in {'completed','failed','interrupted'}
         if terminal:

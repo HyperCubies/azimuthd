@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "azimuthd"
-version = "0.6.0"
+version = "0.7.0"
 description = "Send work from QQ groups or Slack to Codex, Claude Code, or DeepSeek Harness, with a durable queue and delivery receipts."
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -80,6 +80,7 @@ codex = "cortex_harness.codex:ADAPTER"
 agy = "cortex_harness.agy:ADAPTER"
 dsh = "cortex_harness.dsh:ADAPTER"
 claude = "cortex_harness.claude:ADAPTER"
+opencode = "cortex_harness.opencode:ADAPTER"
 mock = "cortex_harness.mock:ADAPTER"
 
 [project.scripts]
@@ -169,6 +170,7 @@ only-include = [
   "src/cortex/audio.py",
   "src/cortex/capability_recall.py",
   "src/cortex/cli.py",
+  "src/cortex/opencode_cli.py",
   "src/cortex/compat.py",
   "src/cortex/components.py",
   "src/cortex/config_guard.py",
@@ -188,6 +190,8 @@ only-include = [
   "src/cortex/egress/activity.py",
   "src/cortex_im/audience.py",
   "src/cortex/egress/activity_auth.py",
+  "src/cortex/egress/remote_surface.py",
+  "src/cortex/egress/surface_auth.py",
   "src/cortex/egress/activity_client.py",
   "src/cortex/egress/commentary.py",
   "src/cortex/egress/delivery.py",
@@ -279,6 +283,7 @@ only-include = [
   "src/cortex/model_roles.py",
   "src/cortex/model_selection.py",
   "src/cortex/native_bindings.py",
+  "src/cortex/native_lock.py",
   "src/cortex/native_lifecycle_check.py",
   "src/cortex/observer.py",
   "src/cortex/onboarding.py",
@@ -362,6 +367,9 @@ only-include = [
   "src/cortex/slack_identity.py",
   "src/cortex/source_events.py",
   "src/cortex/store.py",
+  "src/cortex/surface_protocol.py",
+  "src/cortex/surface_routes.py",
+  "src/cortex/surface_history.py",
   "src/cortex/task_cli.py",
   "src/cortex/task_identity.py",
   "src/cortex/task_mcp.py",
@@ -391,6 +399,7 @@ only-include = [
   "src/cortex/voice/local_whisper_worker.py",
   "src/cortex/voice/stats.py",
   "src/cortex/voice/transcription.py",
+  "src/cortex/web_service.py",
   "src/cortex/wakeup_progress.py",
   "src/cortex/wakeups.py",
   "src/cortex/watch_view.py",
@@ -410,6 +419,8 @@ only-include = [
   "src/cortex_harness/availability.py",
   "src/cortex_harness/capacity.py",
   "src/cortex_harness/claude.py",
+  "src/cortex_harness/opencode.py",
+  "src/cortex_harness/opencode_profile.py",
   "src/cortex_harness/claude_config.py",
   "src/cortex_harness/codex.py",
   "src/cortex_harness/codex_fork.py",
@@ -441,6 +452,7 @@ only-include = [
   "src/cortex_harness/stream_diff.py",
   "src/cortex_harness/stream_guard.py",
   "src/cortex_harness/tool_activity.py",
+  "src/cortex_harness/tool_replay.py",
   "src/cortex_harness/turn_diff.py",
   "src/cortex_input/__init__.py",
   "src/cortex_input/daemon.py",
@@ -481,6 +493,7 @@ only-include = [
   "src/cortex_plugins/preferences/remote_registry.py",
   "src/cortex_plugins/preferences/semantics.py",
   "src/cortex_plugins/preferences/setup.py",
+  "src/cortex_plugins/preferences/surface.py",
   "src/cortex_qq/__init__.py",
   "src/cortex_qq/activity.py",
   "src/cortex_qq/actor_policy.py",
@@ -820,6 +833,9 @@ only-include = [
   "deploy/standalone/container-start",
   "deploy/standalone/cortex-config.example.json",
   "deploy/standalone/cortex-setup-slack",
+  "deploy/standalone/Caddyfile.dsh-web.example",
+  "deploy/standalone/nginx-dsh-web.conf.example",
+  "deploy/standalone/docker-compose.dsh-web.yml",
   "deploy/standalone/dreaming-preview.service.example",
   "deploy/standalone/dreaming-preview.timer.example",
   "deploy/standalone/dreaming.cron.example",
@@ -832,6 +848,7 @@ only-include = [
   "deploy/standalone/workspace-template/docs/login-and-usage-guide.md",
   "docker-compose.yml",
   "docs/README.md",
+  "docs/opencode-harness.md",
   "docs/README.zh.md",
   "docs/RELEASE-SPEC.md",
   "docs/architecture.md",
@@ -902,6 +919,10 @@ only-include = [
   "packages/dsh-plugin-azimuthd/lib/control.js",
   "packages/dsh-plugin-azimuthd/lib/index.js",
   "packages/dsh-plugin-azimuthd/lib/runtime.js",
+  "packages/dsh-plugin-azimuthd/lib/surface.js",
+  "packages/dsh-plugin-azimuthd/lib/surface-content.js",
+  "packages/dsh-plugin-azimuthd/lib/surface-tools.js",
+  "packages/dsh-plugin-azimuthd/lib/web-runtime.js",
   "packages/dsh-plugin-azimuthd/lib/setup.js",
   "packages/dsh-plugin-azimuthd/lib/types/index.d.ts",
   "packages/dsh-plugin-azimuthd/lib/update.js",
@@ -909,6 +930,11 @@ only-include = [
   "packages/dsh-plugin-azimuthd/scripts/boot.mjs",
   "packages/dsh-plugin-azimuthd/scripts/check-cli.mjs",
   "packages/dsh-plugin-azimuthd/scripts/install-e2e.sh",
+  "packages/dsh-plugin-azimuthd/scripts/accept-web.sh",
+  "packages/dsh-plugin-azimuthd/scripts/probe-core.py",
+  "packages/dsh-plugin-azimuthd/scripts/probe-host.mjs",
+  "packages/dsh-plugin-azimuthd/scripts/web-e2e.py",
+  "packages/dsh-plugin-azimuthd/test/surface.test.mjs",
   "packages/dsh-plugin-azimuthd/test/tools.test.mjs",
   "packages/dsh-plugin-azimuthd/test/update.test.mjs",
   "pyproject.toml",
@@ -972,6 +998,7 @@ only-include = [
   "src/cortex/audio.py",
   "src/cortex/capability_recall.py",
   "src/cortex/cli.py",
+  "src/cortex/opencode_cli.py",
   "src/cortex/compat.py",
   "src/cortex/components.py",
   "src/cortex/config_guard.py",
@@ -991,6 +1018,8 @@ only-include = [
   "src/cortex/egress/activity.py",
   "src/cortex_im/audience.py",
   "src/cortex/egress/activity_auth.py",
+  "src/cortex/egress/remote_surface.py",
+  "src/cortex/egress/surface_auth.py",
   "src/cortex/egress/activity_client.py",
   "src/cortex/egress/commentary.py",
   "src/cortex/egress/delivery.py",
@@ -1082,6 +1111,7 @@ only-include = [
   "src/cortex/model_roles.py",
   "src/cortex/model_selection.py",
   "src/cortex/native_bindings.py",
+  "src/cortex/native_lock.py",
   "src/cortex/native_lifecycle_check.py",
   "src/cortex/observer.py",
   "src/cortex/onboarding.py",
@@ -1165,6 +1195,9 @@ only-include = [
   "src/cortex/slack_identity.py",
   "src/cortex/source_events.py",
   "src/cortex/store.py",
+  "src/cortex/surface_protocol.py",
+  "src/cortex/surface_routes.py",
+  "src/cortex/surface_history.py",
   "src/cortex/task_cli.py",
   "src/cortex/task_identity.py",
   "src/cortex/task_mcp.py",
@@ -1194,6 +1227,7 @@ only-include = [
   "src/cortex/voice/local_whisper_worker.py",
   "src/cortex/voice/stats.py",
   "src/cortex/voice/transcription.py",
+  "src/cortex/web_service.py",
   "src/cortex/wakeup_progress.py",
   "src/cortex/wakeups.py",
   "src/cortex/watch_view.py",
@@ -1213,6 +1247,8 @@ only-include = [
   "src/cortex_harness/availability.py",
   "src/cortex_harness/capacity.py",
   "src/cortex_harness/claude.py",
+  "src/cortex_harness/opencode.py",
+  "src/cortex_harness/opencode_profile.py",
   "src/cortex_harness/claude_config.py",
   "src/cortex_harness/codex.py",
   "src/cortex_harness/codex_fork.py",
@@ -1244,6 +1280,7 @@ only-include = [
   "src/cortex_harness/stream_diff.py",
   "src/cortex_harness/stream_guard.py",
   "src/cortex_harness/tool_activity.py",
+  "src/cortex_harness/tool_replay.py",
   "src/cortex_harness/turn_diff.py",
   "src/cortex_input/__init__.py",
   "src/cortex_input/daemon.py",
@@ -1284,6 +1321,7 @@ only-include = [
   "src/cortex_plugins/preferences/remote_registry.py",
   "src/cortex_plugins/preferences/semantics.py",
   "src/cortex_plugins/preferences/setup.py",
+  "src/cortex_plugins/preferences/surface.py",
   "src/cortex_qq/__init__.py",
   "src/cortex_qq/activity.py",
   "src/cortex_qq/actor_policy.py",
@@ -1540,8 +1578,12 @@ only-include = [
   "tests/cortex/test_installed_service.py",
   "tests/cortex/test_onboarding_and_mock.py",
   "tests/cortex/test_startup_plan.py",
+  "tests/cortex/test_web_service.py",
   "tests/cortex/test_hardening_contract.py",
   "tests/cortex/test_harness_conformance.py",
+  "tests/cortex/opencode_wire.py",
+  "tests/cortex/opencode_fixture.py",
+  "bin/azimuth-opencode-mock-probe",
   "tests/cortex/test_slack_member_roles.py",
   "tests/cortex/test_platform_registry.py",
   "tests/cortex/test_plugins_sdk.py",
@@ -1563,6 +1605,8 @@ only-include = [
   "tests/cortex/test_stage2a_gate.py",
   "tests/cortex/test_stage2b_managed.py",
   "tests/cortex/test_surface_custom_e2e.py",
+  "tests/cortex/test_surface_spi.py",
+  "tests/cortex/test_surface_spi_migration.py",
   "tests/cortex/test_stage2b_probe.py",
   "tests/cortex/test_stage3a_boundaries.py",
   "tests/cortex/test_task_mcp_startup.py",
@@ -1593,4 +1637,4 @@ only-include = [
 addopts = "-q"
 asyncio_mode = "auto"
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "extensions/site-operations/src"]

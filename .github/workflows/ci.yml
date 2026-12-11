@@ -57,6 +57,9 @@ jobs:
           python-version: '3.12'
       - name: Install bubblewrap and enable user namespaces on the disposable runner
         run: |
+          # The hosted image may ship an unavailable Microsoft feed. It is not
+          # needed for this Ubuntu-only sandbox job.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft.list
           sudo apt-get update
           sudo apt-get install -y bubblewrap
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1 ]; then

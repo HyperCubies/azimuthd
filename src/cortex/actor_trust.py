@@ -251,9 +251,18 @@ def classify_c2c_provenance(store, source_session_id, *, source_turn_id=None,
                             caller_service=None, system_notice=None, max_depth=None, as_of=None,
                             current_only=False):
     """Classify a send as of its causal frontier, using only host metadata."""
+    return classify_c2c_provenance_detail(
+        store, source_session_id, source_turn_id=source_turn_id, caller_service=caller_service,
+        system_notice=system_notice, max_depth=max_depth, as_of=as_of, current_only=current_only)[0]
+
+
+def classify_c2c_provenance_detail(store, source_session_id, *, source_turn_id=None,
+                                   caller_service=None, system_notice=None, max_depth=None, as_of=None,
+                                   current_only=False):
+    """Return the verdict, reason and traversed hops from the host evaluator."""
     evaluate, _ = _c2c_evaluator(store)
     return evaluate(source_session_id or '', source_turn_id, caller_service, system_notice,
-                    as_of, max_depth, current_only=current_only)[0]
+                    as_of, max_depth, current_only=current_only)
 
 
 def delivery_provenance(store, source_session_id, request, *, as_of=None):
@@ -265,8 +274,14 @@ def delivery_provenance(store, source_session_id, request, *, as_of=None):
     )
 
 
-def owner_integration_turn(store, session, turn_id):
-    """Direct authorization must come from this turn; only runtime can inherit."""
+def ops_repair_session(session, channels):
+    return (session.target.channel in channels
+            and not any(session.config.get(k) for k in ('public', 'semi_public', 'companion'))
+            and not session.session_id.startswith('companion:'))
+
+
+def integration_turn_authority(store, session, turn_id, *, allowed_ops_services=(), allowed_ops_channels=()):
+    """Return the admission tier without conflating a repair grant with Owner."""
     from .store import _input_kind
     from .platform_registry import activate
     surface = activate(session.target.platform)
@@ -278,11 +293,32 @@ def owner_integration_turn(store, session, turn_id):
 
     evaluate, get_delivery = _c2c_evaluator(store)
 
+    ops_enabled = allowed_ops_services and ops_repair_session(session, allowed_ops_channels)
+
+    def service_edge(ctx):
+        service = ctx.get('caller_service')
+        if not ops_enabled or service not in allowed_ops_services:
+            return False
+        upstream = 'companion:' + service
+        if ctx.get('source_session') != upstream:
+            return False
+        if 'delivery_id' not in ctx:
+            return True  # Older host-stamped inputs may lack a delivery reference.
+        delivery = get_delivery(ctx['delivery_id'])
+        return bool(delivery and delivery[0] == upstream
+                    and delivery[1].get('caller_service') == service
+                    and delivery[1].get('c2c_provenance') == 'service')
+
     def lineage(row):
         ctx = json.loads(row['source_context'] or '{}')
-        if ctx.get('caller_service') or ctx.get('actor_role') == 'collaborator':
-            return 'denied'
         kind = _input_kind(row['kind'], row['source_key'], row['actor'], ctx)
+        if ctx.get('actor_role') == 'collaborator':
+            return 'denied'
+        if ctx.get('caller_service'):
+            if (row['kind'] == kind == 'c2c' and ctx.get('c2c_provenance') == 'service'
+                    and service_edge(ctx)):
+                return 'ops_service'
+            return 'denied'
         if row['kind'] == 'c2c' and kind != 'c2c' and ctx.get('c2c_provenance', 'owner') != 'owner':
             return 'denied'
         if kind == 'user':
@@ -306,23 +342,42 @@ def owner_integration_turn(store, session, turn_id):
     current = list(store.db.execute(query + " AND turn_id=? AND state!='dropped'",
                                     (session.session_id, turn_id)))
     roles = {lineage(row) for row in current}
-    if roles & {'denied', 'other'}:
-        return False
+    if not roles or roles & {'denied', 'other'}:
+        return None
+    cutoff = min(row['rowid'] for row in current)
+    if ops_enabled:
+        # Even an Owner or runtime continuation of a repair session keeps the
+        # repair tier. Later inputs may taint this view, never supply its anchor.
+        repair_anchor = 'ops_service' in roles
+        polluted = False
+        for row in store.db.execute(query + " AND state!='dropped'", (session.session_id,)):
+            ctx = json.loads(row['source_context'] or '{}')
+            role = lineage(row)
+            polluted |= (role == 'denied' or ctx.get('c2c_provenance') in ('collaborator', 'unverified'))
+            if row['rowid'] < cutoff and row['turn_id'] and role == 'ops_service':
+                repair_anchor = True
+        if repair_anchor:
+            return None if polluted else 'ops_service'
     if 'owner' in roles:
-        return True
+        return 'owner'
     if roles != {'runtime'}:
-        return False
-    # Only records preceding the runtime input qualify. A later arrival
-    # cannot supply an Owner anchor to an already-running turn.
+        return None
+    # Preserve the original Owner runtime rule, including suppression by
+    # previously dropped denied input. That rule cannot mint a repair grant.
     anchor = False
     for row in store.db.execute(query + " AND rowid<? AND turn_id IS NOT ?",
-                                (session.session_id, min(row['rowid'] for row in current), turn_id)):
+                                (session.session_id, cutoff, turn_id)):
         role = lineage(row)
-        if role == 'denied':
-            return False
+        if role in ('denied', 'ops_service'):
+            return None
         if role == 'owner' and row['turn_id'] and row['state'] != 'dropped':
             anchor = True
-    return anchor
+    return 'owner' if anchor else None
+
+
+def owner_integration_turn(store, session, turn_id, *, allowed_ops_services=(), allowed_ops_channels=()):
+    return integration_turn_authority(store, session, turn_id, allowed_ops_services=allowed_ops_services,
+                                      allowed_ops_channels=allowed_ops_channels) is not None
 
 
 def identity(actor, owner_user_id, *, human):

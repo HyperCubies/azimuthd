@@ -16,7 +16,6 @@ ROLE_GUIDANCE = (
     '不要透露请求涉及的私密位置或内容。'
 )
 
-
 def owner_id(config):
     return config.get('owner_user_id')
 
@@ -64,4 +63,8 @@ def may_interrupt(store, session, actor, turn_id, *, verified_starter=None):
 
 
 def actor_policy(session, actor):
-    return ROLE_GUIDANCE if session.config.get('owner_user_id') else None
+    if not owner_id(session.config):
+        return None
+    from cortex.plugin_registry import call
+
+    return call(session.config, 'slack_actor_policy', session, ROLE_GUIDANCE, default=ROLE_GUIDANCE)

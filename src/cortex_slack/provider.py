@@ -112,7 +112,11 @@ class SlackProvider(ProviderTransform):
                 raise CortexError('slack:' + str(result.get('error')), category='delivery', retryable=True)
             return result
         except Exception as exc:
-            raise error(exc, writing=method.startswith(('chat.post', 'files.complete'))) from exc
+            failure = error(exc, writing=method.startswith(('chat.post', 'files.complete'))
+                            or method == 'chat.update')
+            if failure is exc:
+                raise
+            raise failure from exc
 
     async def _history_page(self, target, *, cursor=None, limit=100, **read_options):
         target = self.normalize_target(target)
@@ -141,7 +145,8 @@ class SlackProvider(ProviderTransform):
     def _delivery_error(exc, receipts):
         """A rejected read cannot erase an acknowledged platform write."""
         failure = error(exc)
-        if any(r.get('messages') or r.get('share_ts') for r in receipts):
+        if isinstance(failure, CortexError) and any(
+                r.get('messages') or r.get('share_ts') or r.get('platform_accepted') for r in receipts):
             return CortexError(failure.code, failure.detail, category=failure.category,
                                retryable=failure.retryable, uncertain=True,
                                retry_after=failure.retry_after)
@@ -424,8 +429,10 @@ class SlackProvider(ProviderTransform):
                 result = await self.files.upload(path, receipt, '', checkpoint)
                 return {**result, 'confirmed': True}
         except Exception as exc:
-            failure = error(exc, writing=True)
-            raise self._delivery_error(failure, (receipt,)) from exc
+            failure = self._delivery_error(error(exc, writing=True), (receipt,))
+            if failure is exc:
+                raise
+            raise failure from exc
 
     async def _replacement_inspect(self,target,part,key,receipt):
         records={int(row['segment']):row for row in receipt.get('messages',[])}
@@ -479,8 +486,10 @@ class SlackProvider(ProviderTransform):
                 index+=1
             return receipt
         except Exception as exc:
-            failure=error(exc,writing=True)
-            raise self._delivery_error(failure,(receipt,)) from exc
+            failure = self._delivery_error(error(exc, writing=True), (receipt,))
+            if failure is exc:
+                raise
+            raise failure from exc
 
     async def close(self):
         close_files = getattr(self.files, 'close', None)

@@ -275,6 +275,9 @@ def diagnose(args):
         for id in ('config_permissions', 'routes_schema', 'model_routes', 'harness_executable', 'policy_packs', 'plugin_projection'):
             unavailable(id)
     else:
+        if 'dsh_web' in cfg:
+            from .web_service import web_config
+            check('dsh_web', lambda: (web_config(cfg), 'valid')[1])
         def permissions():
             uid = require_service_user(data)
             if data.stat().st_mode & 0o022:
@@ -474,6 +477,7 @@ def register(sub, config=None):
     startup = sub.add_parser('up', help='Start and supervise the components selected at init')
     startup.add_argument('--config', type=Path)
     startup.add_argument('--plan', action='store_true', help='Show the startup plan without starting anything')
+    startup.add_argument('--with-web', action='store_true', help='Run DSH Web alongside the foreground components')
     startup.add_argument('--json', action='store_true')
     startup.set_defaults(handler=up)
 

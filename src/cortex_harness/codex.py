@@ -15,6 +15,7 @@ from cortex.contracts import CortexError, HarnessEvent, InterruptResult, Part, T
 from .app_server import AppServerError, AsyncJsonlAppServer, AppServerResponseError
 from .capacity import NativeTurnError, Policy, continuation
 from .common import task_mcp_args
+from .tool_replay import task_tool_replay_safe
 from .common import NO_REPLY, NO_REPLY_MARKERS, Consumption, environment, item_text, prepare_audio, render_user_context, settle, steer_notice_for
 from .custom_provider import codex_launch_command, codex_route_provider, start_codex_stream_guard, upstream_model_id
 
@@ -185,7 +186,11 @@ class CodexHarness(Consumption):
                     await self.progress(text, phase=item.get('phase'))
         elif kind in {'commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall',
                       'webSearch', 'imageGeneration'}:
-            self.side_effects = True
+            read_only = kind == 'webSearch' or (
+                kind == 'mcpToolCall' and item.get('server') == 'cortex_task'
+                and isinstance(item.get('tool'), str)
+                and task_tool_replay_safe(item['tool'], item.get('arguments')))
+            self.side_effects |= not read_only
             title=item.get('title') or item.get('command') or item.get('tool') or kind
             if isinstance(title,list):title=' '.join(str(x) for x in title)
             await self.progress('', phase='tool',item_type=kind,item_id=item.get('id'),title=str(title),

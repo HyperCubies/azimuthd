@@ -340,6 +340,18 @@ class Dispatcher:
         for session in sessions:
             if self.stop.is_set():break
             sid=session.session_id
+            turn=self.store.active_turn(sid)
+            if turn and turn['owner_mode'] == 'attached':
+                if turn['lease_expires'] is not None and time.time() > turn['lease_expires']:
+                    with without_busy_wait(self.store.db), self.store.tx():
+                        self.store.db.execute("UPDATE leases SET active=0 WHERE task_id IN "
+                                              "(SELECT turn_id FROM turns WHERE turn_id=? AND state='running' "
+                                              "AND owner_mode='attached' AND lease_expires<?)",
+                                              (turn['turn_id'], time.time()))
+                # An attached native process owns its lifecycle, including recovery.
+                continue
+            if session.config.get('execution_owner') == 'surface':
+                continue
             if time.monotonic()<self.worker_failures.get(sid,(0,0))[1]:continue
             with without_busy_wait(self.store.db):
                 scrub_unstarted(self.store, sid)
@@ -438,28 +450,32 @@ class Dispatcher:
                     if legacy_busy:continue
                     if current.native_session_id!=session.native_session_id:
                         self.store.update_native(sid,current.native_session_id);session=current
-                    try:
-                        client,_=await self._acquire_worker(session)
-                    except CapacityWait as exc:
-                        if session.config.get('no_capacity_wait'):
-                            if hasattr(self.pool,'reclaim_idle'):await self.pool.reclaim_idle(exclude=sid)
-                            try:
-                                client,_=await self._acquire_worker(session)
-                            except CapacityWait:
-                                self.store.skip_unstarted_observations(sid,reason='busy_skip')
-                                self._clear_capacity_wait(sid)
-                                continue
-                        else:
-                            self._wait_for_capacity(sid,exc)
-                            reclaim_for = reclaim_for or sid
+                    async with self.store.reserve_core_native_while_waiting(session) as reserved:
+                        if not reserved:
+                            self.capacity_wait_decisions[sid] = {'code': 'native_session_busy'}
                             continue
-                    self._clear_capacity_wait(sid)
-                    if client is None or client.busy or self.stop.is_set():continue
-                    with without_busy_wait(self.store.db):
-                        box=self.store.take_box(sid)
-                    if box:
-                        submitted=asyncio.Event();self.submissions[sid]=submitted
-                        self.jobs[sid]=asyncio.create_task(self.start(session,box,submitted))
+                        try:
+                            client,_=await self._acquire_worker(session)
+                        except CapacityWait as exc:
+                            if session.config.get('no_capacity_wait'):
+                                if hasattr(self.pool,'reclaim_idle'):await self.pool.reclaim_idle(exclude=sid)
+                                try:
+                                    client,_=await self._acquire_worker(session)
+                                except CapacityWait:
+                                    self.store.skip_unstarted_observations(sid,reason='busy_skip')
+                                    self._clear_capacity_wait(sid)
+                                    continue
+                            else:
+                                self._wait_for_capacity(sid,exc)
+                                reclaim_for = reclaim_for or sid
+                                continue
+                        self._clear_capacity_wait(sid)
+                        if client is None or client.busy or self.stop.is_set():continue
+                        with without_busy_wait(self.store.db):
+                            box=self.store.take_box(sid)
+                        if box:
+                            submitted=asyncio.Event();self.submissions[sid]=submitted
+                            self.jobs[sid]=asyncio.create_task(self.start(session,box,submitted))
         # Do not hold native admission or postpone starting healthy peers
         # behind best-effort reclamation for a normally queued turn.
         if reclaim_for is not None and hasattr(self.pool,'reclaim_idle'):

@@ -671,7 +671,7 @@ class WorkerPool:
                 self.store.db.execute("DELETE FROM runtime_owners WHERE session_id=?", (session_id,))
                 self.store.db.execute("DELETE FROM workers WHERE session_id=?", (session_id,))
 
-    async def retire_session(self, session_id, *, cleanup_ephemeral=False, attach_session=None):
+    async def retire_session(self, session_id, *, cleanup_ephemeral=False, owner_token=None):
         # One owner failure must neither retire an unconfirmed process nor
         # repeatedly block a 100ms scan on the same broken connection.
         if time.monotonic() < self.retirement_retry.get(session_id, 0):
@@ -681,21 +681,41 @@ class WorkerPool:
                 return False
             client = self.clients.get(session_id)
             try:
-                if client is None and attach_session is not None:
-                    client = await self._reattach(session_id, self._binding(attach_session), None, retire=True)
+                if owner_token is not None:
+                    # An old candidate can race another dispatcher's
+                    # retirement or relaunch. Never retire its replacement.
+                    owner = self.store.db.execute(
+                        "SELECT token FROM runtime_owners WHERE session_id=? AND state IN ('idle','running')",
+                        (session_id,)).fetchone()
+                    if not owner or owner['token'] != owner_token:
+                        return False
+                    if client is not None and client.token != owner_token:
+                        await client.detach()
+                        self.clients.pop(session_id, None)
+                        client = None
+                attached = False
+                if client is None and owner_token is not None:
+                    binding = self.store.db.execute(
+                        'SELECT workspace,home FROM runtime_bindings WHERE session_id=?', (session_id,)).fetchone()
+                    client = await self._reattach(session_id, tuple(binding) if binding else ('', ''), None, retire=True)
                     if client is not None:
                         self.clients[session_id] = client
+                        attached = True  # Connect already verified hello.
                 if client is not None:
                     if client.process.returncode is None:
                         if not client.connected:
                             client = await WorkerClient.connect(client.socket_path, client.process, client.generation,
                                 client.token, client.binding, budget=self.budget, event_handler=client.event_handler)
                             self.clients[session_id] = client
-                        else:
+                        elif not attached:
                             await client.refresh()
                         if client.busy:
                             if client.active_request is None:
                                 self.retirement_retry[session_id] = time.monotonic() + WORKER_RPC_TIMEOUT
+                            return False
+                        # A turn can be taken while hello was in flight.
+                        # Non-forced close also checks active_run at the peer.
+                        if self.store and self.store.active_turn(session_id):
                             return False
                     else:
                         # A dead process cannot still own an RPC, even if the
@@ -727,75 +747,64 @@ class WorkerPool:
 
     async def run(self, session, payload, *, factory='cortex.runner:WorkerHandler', config=None, on_event=None, submitted=None, write_started=None):
         client = await self.acquire(session, factory=factory, config=config)
-        self._record(session.session_id, client, 'running')
-        run_failed = False
-        try:
-            return await client.request('run', payload, on_event=on_event, submitted=submitted, write_started=write_started)
-        except BaseException:
-            run_failed = True
-            raise
-        finally:
-            from ..store import sqlite_busy, without_busy_wait
+        # A failed transport does not tell us whether the run finished. Only
+        # the worker publishes run transitions to the durable registry.
+        result = await client.request('run', payload, on_event=on_event, submitted=submitted, write_started=write_started)
+        if session.config.get('ephemeral') and not client.busy:
+            from ..store import sqlite_busy
             try:
-                state = ('running' if client.busy else 'idle') if client.process.returncode is None else 'lost'
-                if run_failed and self.store:
-                    with without_busy_wait(self.store.db):
-                        self._record(session.session_id, client, state)
-                else:
-                    self._record(session.session_id, client, state)
-                if not run_failed and session.config.get('ephemeral') and not client.busy:
-                    try:
-                        await self.retire_session(session.session_id, cleanup_ephemeral=True)
-                    except BusyWorker:
-                        pass
+                await self.retire_session(session.session_id, cleanup_ephemeral=True)
             except Exception as exc:
-                if not run_failed or not sqlite_busy(exc):
+                if not sqlite_busy(exc):
                     raise
-                # A contended registry is not evidence against the RPC
-                # result. Preserve it; the next hello reports actual state.
-                log.warning('Could not refresh worker registry after run failure for %s: %s', session.session_id, exc)
+                # Periodic retirement retries independently of the run result.
+        return result
 
-    async def retire_idle(self):
-        generation = self.generation()
-        for session_id, client in list(self.clients.items()):
+    async def _sweep_idle(self, *, generation=None, pressure=False, exclude=None):
+        owners = {}
+        if self.store:
+            # Registry state is a candidate hint, not proof of idleness.
+            # Include unattached owners left by a previous dispatcher, even
+            # when that dispatcher last wrote 'running' before disconnecting.
+            owners = {o['session_id']: o for o in self.store.db.execute(
+                "SELECT o.session_id,o.token,COALESCE(o.host_generation,o.generation) AS host,"
+                " w.updated FROM runtime_owners o LEFT JOIN workers w"
+                " ON w.session_id=o.session_id AND w.pid=o.pid AND w.birth=o.birth"
+                " WHERE o.state IN ('idle','running') AND NOT EXISTS"
+                " (SELECT 1 FROM turns t WHERE t.session_id=o.session_id AND t.state='running')")}
+        retired = []
+        mono_now, wall_now = time.monotonic(), time.time()
+        for sid in dict.fromkeys((*self.clients, *owners)):
+            if sid == exclude or mono_now < self.retirement_retry.get(sid, 0):
+                continue
+            client, owner = self.clients.get(sid), owners.get(sid)
+            if self.store and owner is None and self.store.active_turn(sid):
+                continue
+            if owner and client and client.token != owner['token']:
+                client = None
             ephemeral = False
             if self.store:
-                try: ephemeral = bool(self.store.session(session_id).config.get('ephemeral'))
+                try: ephemeral = bool(self.store.session(sid).config.get('ephemeral'))
                 except KeyError: pass
-            if client.process.returncode is not None or session_id in self.retirement_retry or (not client.busy and
-                    (ephemeral
-                     or time.monotonic()-client.idle_since>=self.idle_seconds
-                     or await asyncio.to_thread(self.host_changed, getattr(client, 'host_generation', client.generation),
-                                               generation, getattr(client, 'factory', 'cortex.runner:WorkerHandler')))):
-                await self.retire_session(session_id, cleanup_ephemeral=ephemeral)
-        if self.store:
-            stale = self.store.db.execute(
-                "SELECT session_id FROM runtime_owners WHERE state='idle' AND generation!=?",
-                (generation,),
-            ).fetchall()
-            for (session_id,) in stale:
-                if session_id in self.clients:
+            dead = client is not None and client.process.returncode is not None
+            if not (pressure or dead or ephemeral or sid in self.retirement_retry
+                    or (client is not None and mono_now - client.idle_since >= self.idle_seconds)
+                    or (owner and owner['updated'] is not None and wall_now - owner['updated'] >= self.idle_seconds)):
+                host = owner['host'] if owner else getattr(client, 'host_generation', client.generation)
+                if host == generation or not await asyncio.to_thread(
+                    self.host_changed, host, generation, getattr(client, 'factory', 'cortex.runner:WorkerHandler')
+                ):
                     continue
-                owner = self.store.db.execute('SELECT * FROM runtime_owners WHERE session_id=?', (session_id,)).fetchone()
-                if not await asyncio.to_thread(self.host_changed, owner['host_generation'] or owner['generation'], generation):
-                    continue
-                try:
-                    session = self.store.session(session_id)
-                except KeyError:
-                    continue
-                await self.retire_session(session_id, cleanup_ephemeral=bool(session.config.get('ephemeral')),
-                                          attach_session=session)
+            if await self.retire_session(sid, cleanup_ephemeral=ephemeral,
+                                         owner_token=owner['token'] if owner else None):
+                retired.append(sid)
+        return retired
+
+    async def retire_idle(self, *, generation=None):
+        return await self._sweep_idle(generation=generation or self.generation())
 
     async def reclaim_idle(self,*,exclude=None):
-        reclaimed=0
-        for session_id,client in list(self.clients.items()):
-            if session_id==exclude or (client.busy and client.process.returncode is None):continue
-            ephemeral = False
-            if self.store:
-                try: ephemeral = bool(self.store.session(session_id).config.get('ephemeral'))
-                except KeyError: pass
-            reclaimed += await self.retire_session(session_id, cleanup_ephemeral=ephemeral)
-        return reclaimed
+        return len(await self._sweep_idle(pressure=True, exclude=exclude))
 
     async def detach(self):
         """Ingress handoff only; workers and their native sessions remain live."""

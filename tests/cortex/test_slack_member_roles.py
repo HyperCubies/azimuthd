@@ -333,12 +333,64 @@ async def test_task_api_stamps_from_the_lease_turn_and_rejects_claimed_provenanc
                                  headers={'X-Cortex-Task': token}) as client:
         rejected = await client.post('/cortex/v1/send', json={**request, 'c2c_provenance': 'owner'})
         assert rejected.status_code == 422
-        accepted = await client.post('/cortex/v1/send', json=request)
+        accepted = await client.post('/cortex/v1/send', json={**request, 'caller_service': 'infra-incidents'})
         assert accepted.status_code == 202, accepted.text
         did = accepted.json()['delivery_id']
+        assert accepted.json()['c2c_provenance'] == flow.request(did)['c2c_provenance'] == 'owner'
         assert flow.request(did)['source_turn_id'] == box.turn_id
+        assert 'caller_service' not in flow.request(did)
         assert (await flow.admit(did)).source_context['c2c_provenance'] == 'owner'
-        assert (await client.post('/cortex/v1/send', json=request)).json()['delivery_id'] == did
+        retry = (await client.post('/cortex/v1/send', json=request)).json()
+        assert retry['delivery_id'] == did and retry['c2c_provenance'] == 'owner'
+        display = await client.post('/cortex/v1/send', json={**request, 'request_key': 'display', 'mode': 'display'})
+        assert 'c2c_provenance' not in display.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('actor', 'flags', 'expected'), [
+    ('U1', {}, 'owner'), ('U2', {}, None),
+    ('U1', {'public': True}, None), ('U1', {'semi_public': True}, None),
+])
+async def test_context_status_outbound_provenance(flow, actor, flags, expected):
+    import httpx
+    from cortex.api import create_app
+    from cortex.actor_trust import classify_c2c_provenance_detail
+
+    source = flow.session('source', **flags)
+    flow.add(source, actor=actor)
+    box = flow.box(source)
+    token = flow.store.issue_lease(source.session_id, box.turn_id)
+    app = create_app(flow.store, flow.delivery, run_delivery=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
+                                 headers={'X-Cortex-Task': token}) as client:
+        response = await client.get('/cortex/v1/context/status')
+        assert response.status_code == 200, response.text
+        result = response.json()
+    if expected is None:
+        assert 'outbound_c2c_provenance' not in result and 'outbound_c2c_hops' not in result
+    else:
+        assert result['outbound_c2c_provenance'] == expected
+        assert result['outbound_c2c_hops'] == 0
+        assert classify_c2c_provenance_detail(flow.store, source.session_id, source_turn_id=box.turn_id) == (expected, None, 0)
+
+
+@pytest.mark.asyncio
+async def test_context_status_owner_wakeup_sees_collaborator_history(flow):
+    import httpx
+    from cortex.api import create_app
+
+    source = flow.session('source')
+    flow.add(source, actor='U2')
+    flow.stop(flow.box(source))
+    flow.add(source, kind='automatic')
+    box = flow.box(source)
+    token = flow.store.issue_lease(source.session_id, box.turn_id)
+    app = create_app(flow.store, flow.delivery, run_delivery=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
+                                 headers={'X-Cortex-Task': token}) as client:
+        response = await client.get('/cortex/v1/context/status')
+    assert response.status_code == 200, response.text
+    assert response.json()['outbound_c2c_provenance'] == 'collaborator'
 
 
 @pytest.mark.asyncio
@@ -375,6 +427,7 @@ def test_direct_owner_turn_can_authorize_but_wakeup_cannot_launder_history(flow)
 async def test_lead_handoff_and_wakeup_keep_pure_owner_lineage(flow):
     from cortex.lead_handoff import enqueue
     from cortex.actor_trust import classify_c2c_provenance as classify
+    from cortex.actor_trust import classify_c2c_provenance_detail
     source = flow.session('lead', team_id='T1')
     flow.add(source, actor='U1')
     source_box = flow.box(source)
@@ -388,6 +441,7 @@ async def test_lead_handoff_and_wakeup_keep_pure_owner_lineage(flow):
     flow.add(successor, kind='automatic')
     wakeup = flow.box(successor)
     assert classify(flow.store, successor_sid, source_turn_id=wakeup.turn_id) == 'owner'
+    assert classify_c2c_provenance_detail(flow.store, successor_sid, source_turn_id=wakeup.turn_id) == ('owner', None, 0)
 
 
 @pytest.mark.parametrize(('actor', 'expected'), [('U1', 'owner'), ('U2', 'collaborator')])

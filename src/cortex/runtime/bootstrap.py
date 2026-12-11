@@ -60,13 +60,17 @@ def _birth():
 
 
 async def _serve(factory, config, context, socket_path, ready_wire, registry_db=None, token=None):
-    def owner_state(state):
+    def owner_state(state, *, timeout=15):
         if registry_db:
-            with sqlite3.connect(registry_db, timeout=15) as db:
-                db.execute('UPDATE runtime_owners SET pid=?,birth=?,state=? WHERE session_id=? AND token=?',
-                           (os.getpid(), _birth(), state, context.session['session_id'], token))
-                db.execute('UPDATE workers SET pid=?,birth=?,state=?,updated=? WHERE session_id=?',
-                           (os.getpid(), _birth(), state, time.time(), context.session['session_id']))
+            from contextlib import closing as close_db
+            with close_db(sqlite3.connect(registry_db, timeout=timeout)) as db, db:
+                sid, pid, birth = context.session['session_id'], os.getpid(), _birth()
+                owner = db.execute(
+                    "UPDATE runtime_owners SET pid=?,birth=?,state=? WHERE session_id=? AND token=? "
+                    "AND state NOT IN ('closed','retired','lost')", (pid, birth, state, sid, token))
+                if owner.rowcount:
+                    db.execute('UPDATE workers SET pid=?,birth=?,state=?,updated=? WHERE session_id=?',
+                               (pid, birth, state, time.time(), sid))
     owner_state('starting')
     handler = factory(context=context, config=config)
     if inspect.isawaitable(handler):
@@ -77,6 +81,33 @@ async def _serve(factory, config, context, socket_path, ready_wire, registry_db=
     requests = {}  # In-memory wait handles, not a second persisted task ledger.
     connections = set()
     diagnostics = DiagnosticTail()
+    registry_retry = None
+
+    def try_owner_state(state):
+        try:
+            owner_state(state, timeout=0)
+        except sqlite3.Error as exc:
+            if (getattr(exc, 'sqlite_errorcode', 0) & 0xff) == sqlite3.SQLITE_BUSY:
+                return False
+            diagnostics.write(f'Worker registry update failed ({state}): {exc}\n')
+        return True
+
+    async def retry_owner_state(state):
+        delay = .05
+        while True:
+            await asyncio.sleep(delay)
+            if try_owner_state(state):
+                return
+            delay = min(2 * delay, 1)
+
+    def publish_owner_state(state):
+        # The native owner knows when a run finishes even if no RPC observer
+        # survives. Retry only its latest transition, without blocking the RPC
+        # event loop or changing the user's result on a busy SQLite writer.
+        nonlocal registry_retry
+        if registry_retry is not None:
+            registry_retry.cancel()
+        registry_retry = None if try_owner_state(state) else asyncio.create_task(retry_owner_state(state))
 
     async def connect(reader, writer):
         nonlocal active_run
@@ -139,7 +170,7 @@ async def _serve(factory, config, context, socket_path, ready_wire, registry_db=
                         if active_run is not None or retiring:
                             raise WorkerBusy('session already has an active run')
                         active_run = request_id
-                        owner_state('running')
+                        publish_owner_state('running')
                     result = handler.handle(method, params, emit)
                     if inspect.isawaitable(result): result = await result
                 await send({'id': request_id, 'result': result,
@@ -164,7 +195,7 @@ async def _serve(factory, config, context, socket_path, ready_wire, registry_db=
             finally:
                 if method == 'run' and active_run == request_id:
                     active_run = None
-                    owner_state('idle')
+                    publish_owner_state('idle')
 
         buffer = bytearray()
         try:
@@ -212,10 +243,14 @@ async def _serve(factory, config, context, socket_path, ready_wire, registry_db=
         # ACK, so close their transports before waiting for the server.
         for writer in tuple(connections): writer.close()
         await server.wait_closed()
-        owner_state('closed')
         for task in list(requests.values()):
             if not task.done(): task.cancel()
         await asyncio.gather(*requests.values(), return_exceptions=True)
+        if registry_retry is not None:
+            registry_retry.cancel()
+            await asyncio.gather(registry_retry, return_exceptions=True)
+        # The retiring pool also records the terminal state after exit.
+        try_owner_state('closed')
         if not hasattr(handler, 'close'):
             pass
         if not abstract: Path(socket_path).unlink(missing_ok=True)

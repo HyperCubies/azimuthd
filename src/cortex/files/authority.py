@@ -62,8 +62,15 @@ def authorize_target(context, target):
 
 def media_authority(session, scope, config):
     """Host policy, shared by admission and transport; no roots from a send body."""
+    if scope is None:
+        if session.config.get('public'):
+            scope = 'public'
+        elif session.config.get('semi_public'):
+            scope = 'semi_public'
+        else:
+            return None
     workspace = Path(os.path.abspath(session.workspace))
-    result = {'public': True, 'workspace': workspace}
+    result = {'public': True, 'workspace': workspace, 'scope': scope}
     from ..platform_registry import config_value
     base = config_value(config, 'workspace_data_root')
     if scope == 'semi_public' and base:
@@ -73,6 +80,28 @@ def media_authority(session, scope, config):
         expected = Path(base).resolve() / workspace.name
         if alias.is_dir() and alias.resolve() == expected:
             result['data_workspace'] = expected
+    if scope == 'semi_public':
+        route = f'{session.target.platform}:{session.target.channel}'
+        grant = (config.get('semi_public_media_roots') or {}).get(route) or {}
+        if grant.get('workspace') == str(workspace):
+            roots = []
+            for relative, configured in (grant.get('aliases') or {}).items():
+                logical, root = Path(relative), Path(configured)
+                if (logical.is_absolute() or not logical.parts or '..' in logical.parts
+                        or not root.is_absolute() or not root.parts[1:] or '..' in root.parts):
+                    continue
+                # The configured root, not the link, determines what can be
+                # read. Never open a requested file by following the link.
+                # The direct spelling also serves clients that canonicalize
+                # paths before calling the common send API.
+                alias = workspace / logical
+                try:
+                    if Path(os.readlink(alias)) != root:
+                        continue
+                except OSError:
+                    continue
+                roots.extend(((alias, root), (root, root)))
+            result['shared_roots'] = sorted(roots, key=lambda pair: -len(pair[0].parts))
     return result
 
 
@@ -92,6 +121,7 @@ def source_file(context, value):
             if data is not None:
                 aliases[:0] = [(workspace / 'data-workspace', data),
                                (canonical / 'data-workspace', data), (data, data)]
+            aliases[:0] = context.get('shared_roots', ())
             for alias, root in aliases:
                 if path.is_relative_to(alias):
                     parts = path.relative_to(alias).parts

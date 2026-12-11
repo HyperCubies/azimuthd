@@ -102,6 +102,10 @@ class PromptPlan:
 
     def receipt_blocks(self, *, task_api_variant: str, has_input_images: bool = False) -> dict[str, str]:
         result = dict(receipt for block in self.blocks if (receipt := block.receipt(task_api_variant)))
+        if self.harness == 'opencode':
+            static = '\n\n'.join(block.text for name in ('base_instructions', 'developer_instructions')
+                                 for block in self.blocks if block.id == name and block.included and block.text)
+            result['opencode:instructions'] = _text_version(static)
         if has_input_images and 'task_api:native-tools' in result:
             result['task_api:images'] = result['task_api:native-tools']
         return result
@@ -288,7 +292,7 @@ CODEX_EXECUTION_GUIDANCE = (
 CODEX_PRIVATE_TOOLS = setting('CORTEX_CODEX_PRIVATE_TOOLS', '')
 
 
-def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBlock]:
+def _build_base_blocks(session, *, actor_policy_session=None, generation: str, actor=None) -> list[PromptBlock]:
     from .context import admitted_text
 
     cfg = session.config
@@ -319,7 +323,7 @@ def _build_base_blocks(session, *, generation: str, actor=None) -> list[PromptBl
     )
     from .platform_registry import activate
     surface = activate(session.target.platform)
-    actor_policy = surface.actor_policy(session, actor) if surface and surface.actor_policy else None
+    actor_policy = surface.actor_policy(actor_policy_session or session, actor) if surface and surface.actor_policy else None
     if actor_policy:
         blocks.append(PromptBlock('actor_policy', 'developer', 'surface.actor_policy',
                                   actor_policy, reason='per-turn authenticated actor policy'))
@@ -692,10 +696,12 @@ async def build_plan_async(
         blocks = await asyncio.to_thread(_review_blocks, session, admission, task_api_variant)
         return PromptPlan(session.session_id, session.target.platform, session.target.channel, session.harness,
                           gen, tuple(blocks))
+    actor_policy_session = session  # Preserve actual route privacy, not the prompt companion overlay.
     if box is not None and any(item.source_context.get('caller_service') for item in box.items):
         session = replace(session, config={**session.config, 'companion': True})
     from .native_actor_affinity import turn_actor
-    blocks = _build_base_blocks(session, generation=gen, actor=turn_actor(box))
+    blocks = _build_base_blocks(session, generation=gen, actor=turn_actor(box),
+                                actor_policy_session=actor_policy_session)
     if 'managed_capabilities' in session.config:
         from .member_preferences import MemberKey, binding_for, member_section
         from .contracts import ContextSection

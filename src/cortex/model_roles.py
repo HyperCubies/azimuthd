@@ -17,8 +17,11 @@ def normalize_spec(value, *, legacy=False, harness='codex', effort=None):
             if not HARNESS.fullmatch(value[5:]):
                 raise ValueError('invalid model role reference')
             return value
+        if re.match(r'^(?:oc|opencode):', value, re.I):
+            value = value.replace(':', '/', 1)
         backend, sep, model = value.partition('/')
-        if sep and (not legacy or backend in ('codex', 'agy', 'dsh', 'claude', 'mock', 'gemini_api', 'deepseek_http')):
+        backend = 'opencode' if backend.lower() in ('oc', 'opencode') else backend
+        if sep and (not legacy or backend in ('codex', 'agy', 'dsh', 'claude', 'mock', 'gemini_api', 'deepseek_http', 'opencode')):
             value = {'harness': backend, 'model': model}
         elif legacy:
             value = {'harness': harness, 'model': value, **({'effort': effort} if effort else {})}
@@ -26,6 +29,8 @@ def normalize_spec(value, *, legacy=False, harness='codex', effort=None):
         raise ValueError('model must be role:<name>, <harness>/<model>, or a model object')
     if set(value) - {'harness', 'fallbacks', *FIELDS}:
         raise ValueError('unknown model spec field')
+    if isinstance(value.get('harness'), str) and value['harness'].lower() in ('oc', 'opencode'):
+        value = {**value, 'harness': 'opencode'}
     if not isinstance(value.get('harness'), str) or not HARNESS.fullmatch(value['harness']):
         raise ValueError('invalid model harness')
     if not isinstance(value.get('model'), str) or not TOKEN.fullmatch(value['model']):
@@ -39,6 +44,10 @@ def normalize_spec(value, *, legacy=False, harness='codex', effort=None):
     if 'no_fallback' in value and type(value['no_fallback']) is not bool:
         raise ValueError('invalid model no_fallback')
     result = dict(value)
+    if result['harness'].lower() in ('oc', 'opencode'):
+        result['harness'] = 'opencode'
+        if '/' in result['model'] and not result.get('provider'):
+            result['provider'], result['model'] = result['model'].split('/', 1)
     if 'fallbacks' in value:
         if not isinstance(value['fallbacks'], list):
             raise ValueError('model fallbacks must be a list')
@@ -92,6 +101,9 @@ def resolve_effective_model(document, platform, channel, *, binding=None, overri
         selected, role = resolve_spec(normalize_spec(raw), roles)
         if available is not None and not available(selected):
             for candidate in selected.get('fallbacks', []):
+                if candidate.get('provider') == 'google-ai-plan' or (
+                        candidate.get('harness') == 'opencode' and not candidate.get('provider')):
+                    continue
                 if available(candidate):
                     return candidate, source + ':fallback', role
         return selected, source, role

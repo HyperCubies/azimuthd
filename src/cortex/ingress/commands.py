@@ -2,13 +2,14 @@
 from copy import deepcopy
 from dataclasses import asdict, replace
 import json
+import re
 
 from ..contracts import (CortexError, Target, ControlResult, CatalogQuery, ModelCommand,
                          SetModelChoice, SpawnSession, InterruptTurn, QueueBarrier, ControlNotice,GoalCommand,UpdateCommand,HelpCommand)
 from ..model_selection import (CLAUDE_MODEL_NAME, dialogue_choice, DSH_MODELS, SUPPORTED_HARNESSES, _match_dsh_model, baseline,
                                default_choice, default_harness_choice, dsh_catalog,
                                is_direct_claude_choice, is_direct_dsh_choice, apply_choice, read_catalog, resolve_spawn_choice,
-                               channel_base, model_matches, model_shorthands)
+                               channel_base, model_matches, model_shorthands, opencode_choice)
 from ..sessions import derive_session
 from ..store import dumps, uid
 
@@ -71,7 +72,19 @@ class ControlExecutor:
                 raise CortexError('invalid_model_scope', category='command')
             choice = None if request.reset else request.choice
             if not request.reset:
-                if choice and is_direct_dsh_choice(choice):
+                if isinstance(choice, dict) and choice.get('backend') == 'opencode':
+                    choices, notes = await read_catalog(session, self.catalog, store=self.store)
+                    try:
+                        token = str(choice.get('model', ''))
+                        if choice.get('provider'):
+                            token = str(choice['provider']) + '/' + token
+                        expected = opencode_choice(token, choices)
+                        if choice.get('effort') and choice['effort'] not in expected.get('opencode_variants', ()):
+                            raise ValueError('unsupported_effort')
+                    except ValueError as exc:
+                        return ControlResult(False, str(exc), {'notes': notes})
+                    choice = {**expected, **{k: choice[k] for k in ('effort', 'executable') if choice.get(k)}}
+                elif choice and is_direct_dsh_choice(choice):
                     canonical = _match_dsh_model(choice['model'])
                     choice = {k: v for k, v in {**choice, 'backend': 'dsh', 'model': canonical}.items() if k != 'display_name'}
                 elif isinstance(choice, dict) and is_direct_claude_choice(choice):
@@ -115,6 +128,20 @@ class ControlExecutor:
             if selected or request.model_name:
                 req_model = request.model_name or selected['model']
                 req_harness = selected.get('backend') if selected else None
+                if re.match(r'^(?:oc|opencode)(?:[/:]|$)', req_model, re.I) or req_harness in ('oc', 'opencode'):
+                    if selected and selected.get('provider') and not request.model_name:
+                        req_model = selected['provider'] + '/' + req_model
+                    try:
+                        expected = await resolve_spawn_choice(self.store, session, target=request.target,
+                            model=req_model, harness=req_harness, catalog=self.catalog)
+                    except ValueError as exc:
+                        return ControlResult(False, str(exc))
+                    if selected and selected.get('effort'):
+                        if selected['effort'] not in expected.get('opencode_variants', ()):
+                            return ControlResult(False, 'unsupported_effort')
+                        expected['effort'] = selected['effort']
+                    selected = expected
+                    req_harness, req_model = 'opencode', selected['model']
                 for sep in ('/', ':'):
                     prefix, found, rest = req_model.partition(sep)
                     if found and prefix.lower() in SUPPORTED_HARNESSES and rest.strip():
@@ -124,6 +151,8 @@ class ControlExecutor:
                         break
                 if req_harness is None and req_model.lower() in SUPPORTED_HARNESSES:
                     selected = {**default_harness_choice(self.store, session, request.target, req_model.lower()), **(selected or {})}
+                elif req_harness == 'opencode':
+                    pass  # Already resolved against the connected Profile's catalog.
                 elif req_harness == 'claude':
                     try:
                         expected = await resolve_spawn_choice(self.store, session, target=request.target,
@@ -221,6 +250,19 @@ class ControlExecutor:
             choices = {**choices, **{k: v for k, v in dsh_catalog().items() if k not in choices}}
             data.update(models=choices, aliases=model_shorthands(choices), notes=notes)
             return ControlResult(True, 'catalog', data)
+        if re.match(r'^(?:oc|opencode)(?:[/:]|$)', argument, re.I):
+            choices, notes = await read_catalog(session, self.catalog, store=self.store)
+            try:
+                choice = await resolve_spawn_choice(self.store, base, target=request.target, model=argument,
+                                                     catalog=lambda _: (choices, notes))
+            except ValueError as exc:
+                matches = model_matches(argument, choices)
+                return ControlResult(False, str(exc), {**data, 'matches': matches,
+                                                       'requested': argument, 'notes': notes})
+            executor = ControlExecutor(self.store, catalog=lambda _: (choices, notes), context=self.context, route_stage=self.route_stage)
+            result = await executor.execute(SetModelChoice(target=request.target, session_id=session.session_id,
+                                                           scope=request.scope, choice=choice))
+            return replace(result, data={**data, **result.data, 'after': result.data.get('after', choice)})
         req_harness, req_model = None, argument
         for sep in ('/', ':'):
             prefix, found, rest = req_model.partition(sep)

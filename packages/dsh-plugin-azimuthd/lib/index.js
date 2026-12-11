@@ -3,6 +3,7 @@ import { origin, status } from './runtime.js'
 import { setup } from './setup.js'
 import { actions, control } from './control.js'
 import { autoUpdate, validateUpdate } from './update.js'
+import { mountSurface, surfaceTools, surfaceInstructions } from './surface-tools.js'
 
 export const inject = ['tools', 'systemPrompt', 'sandboxPolicy']
 const instructions =
@@ -137,6 +138,11 @@ export function apply(ctx, config = {}) {
       autoUpdateScope: { type: 'string', enum: ['stable', 'minor', 'patch'] },
       autoUpdateProfile: string,
       npmRegistryUrl: string,
+      attachSurface: bool,
+      attachMode: { type: 'string', enum: ['auto', 'manual'] },
+      surfaceName: string,
+      surfaceTokenFile: string,
+      injectContext: bool,
     }),
     'configuration',
   )
@@ -146,9 +152,15 @@ export function apply(ctx, config = {}) {
     (config.accessTier && config.accessTier !== 'private') ||
     process.env.CORTEX_PUBLIC_SESSION === '1' ||
     process.env.CORTEX_SEMI_PUBLIC_SESSION === '1' ||
+    process.env.CORTEX_BRIDGE_SESSION === '1' ||
+    process.env.CORTEX_BRIDGED_SESSION === '1' ||
     process.env.CORTEX_PLUGIN_WORKSPACE
   )
     return
+  let surface
+  if (config.attachSurface) ctx.inject(['sessions', 'sessionQuery', 'systemPrompt'], (scope) => {
+    surface = mountSurface(scope, config)
+  })
   if (config.autoUpdate === true) ctx.effect(() => {
     let stopped = false, timer
     const check = async () => {
@@ -165,11 +177,11 @@ export function apply(ctx, config = {}) {
     ctx.systemPrompt.section({
       name: 'azimuthd',
       order: 100,
-      text: instructions,
+      text: instructions + (config.attachSurface ? '\n\n' + surfaceInstructions : ''),
       interpolate: false,
     }),
   )
-  for (const [name, description, parameters, impl] of definitions)
+  for (const [name, description, parameters, impl] of [...definitions, ...(config.attachSurface ? surfaceTools(() => surface, object, string, bool, list) : [])])
     ctx.effect(() =>
       ctx.tools.register({
         name,
@@ -204,7 +216,7 @@ export function apply(ctx, config = {}) {
               throw Error('Host Azimuthd access was not approved.')
           }
           exec.signal.throwIfAborted()
-          return impl(config, args, exec.signal)
+          return impl(config, args, exec.signal, exec)
         },
       }),
     )

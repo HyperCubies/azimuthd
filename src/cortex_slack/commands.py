@@ -110,6 +110,10 @@ async def calibration(ingress, target, context, action, text=''):
 
 
 def label(route,*,with_display=False):
+    if route.get('backend') == 'opencode':
+        from cortex.model_selection import opencode_selector
+        selector = opencode_selector(route)
+        return selector + (f"，推理强度 {route['effort']}" if route.get('effort') else '')
     disp=f"，对应 {route['display_name']}" if with_display and route.get('display_name') else ''
     return f"{route.get('model') or '原生默认模型'} ({route_backend_label(route)}{disp})"+(f"，推理强度 {route['effort']}" if route.get('effort') else '') +(f" · 来源：{route['source']}" if route.get('source') else '')
 
@@ -135,11 +139,12 @@ def present(store,session,result,context):
     elif code=='model_status':
         text=f"本频道新线程默认：{label(data['before'])}\n当前会话选择：{label(data['current_choice'])}\n仅新建线程跟随修改；运行中的临时故障降级另计。\n`!m list` 查看目录；`!m 模型ID或简写` 设置；`!m reset` 恢复继承。`!model` 等价。"
     elif code=='catalog':
-        text='\n'.join(['可选模型（完整 ID / 简写）：',*['- '+label(route,with_display=True)+shorthand_note(data.get('aliases',{}).get(name,[])) for name,route in data['models'].items()],*data.get('notes',[]),'用 `!m 模型ID或简写` 设置；也支持唯一名称前缀，歧义时列出候选；仅以后新建线程采用。'])
+        text='\n'.join(['可选模型（完整 ID / 简写）：',*['- '+label({**route, 'selector': name},with_display=True)+shorthand_note(data.get('aliases',{}).get(name,[])) for name,route in data['models'].items()],*data.get('notes',[]),'用 `!m 模型ID或简写` 设置；也支持唯一名称前缀，歧义时列出候选；仅以后新建线程采用。'])
     elif code=='model_updated':
         text=('已恢复继承' if data.get('choice') is None else '已设置')+'本频道的新线程默认模型：\n'+label(data['before'])+' → '+label(data['after'])+'\n仅此后新建线程采用；已有线程和主频道会话不变。'
     elif code in ('model_unavailable','model_ambiguous'):
         text=model_not_found(data.get('requested') or '',data.get('matches',[]),data.get('notes',[]))
+    elif code == 'unsupported_effort':text='该 OpenCode 模型未声明支持此推理档位。请用 `!m list` 查看模型。'
     elif code=='interrupted':text='已中断当前回合。'
     elif code=='force_stop_cleanup_unconfirmed':
         text='任务已中断，但执行进程尚未确认清空；请重试 `!stop`。'

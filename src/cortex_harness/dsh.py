@@ -18,6 +18,7 @@ from cortex_harness.turn_diff import AcpFileChanges
 from cortex.harness_registry import HarnessRegistration
 from cortex.contracts import CortexError, HarnessEvent, InterruptResult, Part, TurnResult
 from .common import task_mcp_args
+from .tool_replay import ToolReplay
 from .common import (MARKER, Consumption, classify_failure_code, environment, prepare_audio, prompt_for, resolve_agy_guidance,
                      settle, static_system_prompt, steer_notice_for)
 
@@ -129,7 +130,11 @@ class SteerBridge:
                 elif action == 'request':
                     await self.owner.confirm(value.get('ids', []))
                 else:
-                    self.owner.side_effects = True
+                    self.owner.side_effects = self.owner._tool_replay.observe({
+                        'toolCallId': value.get('callId'), 'name': value.get('name'),
+                        'rawInput': value.get('arguments'),
+                        'status': ('in_progress' if value.get('stage') == 'before'
+                                   else 'failed' if value.get('isError') else 'completed')})
                     changes = getattr(self.owner, 'stream_file_changes', None)
                     if changes is not None:
                         payload = {'stepIdx': value.get('callId'),
@@ -207,6 +212,7 @@ class HookedDriver(DshDriver):
 class DshHarness(Consumption):
     def __init__(self, *, driver_factory=HookedDriver, transcriber=None):
         super().__init__()
+        self._tool_replay = ToolReplay('dsh')
         self.driver_factory, self.transcriber = driver_factory, transcriber
         self.driver = None
         self.bridge = SteerBridge(self)
@@ -343,6 +349,8 @@ class DshHarness(Consumption):
         if cfg.get('native_fork_event'):
             kwargs['strict_resume'] = True
         self.driver = self.driver_factory(**kwargs)
+        self.driver.native_guard_bind = getattr(self, 'native_guard_bind', None)
+        self.driver.native_creation_guard = getattr(self, 'native_creation_guard', None)
         try:
             self.native_session_id = await self.driver.start()
             self.resume_recovered = getattr(self.driver, 'resume_recovered', None)
@@ -399,6 +407,7 @@ class DshHarness(Consumption):
             from cortex.context_rebuild.control import add_hint
             items = add_hint(session, items, session.config['_context_tail_metrics'])
         self.reset(items, emit)
+        self._tool_replay = ToolReplay('dsh')
         self.turn_id, self.terminal = box.turn_id, False
         self.submitted = False
         self.bridge.closing = False
@@ -451,7 +460,7 @@ class DshHarness(Consumption):
                     elif tag == 'agent_thought_chunk':
                         await self.progress(text, phase='thinking')
                     elif tag in {'tool_call', 'tool_call_update'}:
-                        self.side_effects = True
+                        self.side_effects = self._tool_replay.observe(update)
                         if chunks:
                             segment = ''.join(chunks)
                             self.note_reply(segment, 'segment:' + str(len(segments)))

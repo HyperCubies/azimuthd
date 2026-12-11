@@ -19,6 +19,7 @@ from cortex.contracts import CortexError, HarnessEvent, InterruptResult, ToolAct
 from cortex.prompts import PromptPlan
 
 from .claude_config import claude_command, claude_config, claude_environment, claude_keys, require_claude_auth
+from .tool_replay import named_task_tool_replay_safe
 from .common import (
     NO_REPLY_MARKERS, Consumption, prepare_audio, prompt_for, render_user_context,
     static_system_prompt, steer_notice_for,
@@ -300,6 +301,12 @@ class ClaudeHarness(Consumption):
     async def _attempt(self, session, items, args, env, native, *, rebuilding=False):
         if native:
             args = [*args, '--resume', native]
+        elif bind := getattr(self, 'native_guard_bind', None):
+            # Claude consumes stdin before reporting its generated identity.
+            # Supply and lock the identity before starting the process instead.
+            native = str(uuid4())
+            await bind(native)
+            args = [*args, '--session-id', native]
         # Shield process creation: an interrupt at spawn must still reap the
         # process that was allocated by the OS.
         spawning = asyncio.create_task(asyncio.create_subprocess_exec(
@@ -430,9 +437,11 @@ class ClaudeHarness(Consumption):
                         await self._used(session, launched_id, has_images)
                         batch_text += block.get('text') or ''
                     elif kind == 'assistant' and block.get('type') == 'tool_use':
-                        self.side_effects = True
-                        await self._used(session, launched_id, has_images)
                         call_id, name = block.get('id'), block.get('name')
+                        self.side_effects |= not (
+                            name in ('Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch')
+                            or named_task_tool_replay_safe(name, block.get('input')))
+                        await self._used(session, launched_id, has_images)
                         if call_id and name and call_id not in tools:
                             tools[call_id] = name
                             # Text flushed immediately before tool_use is

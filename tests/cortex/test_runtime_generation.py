@@ -333,6 +333,115 @@ async def test_acquire_rebinds_retired_session_but_protects_live_owner(repo,tmp_
 
 
 @pytest.mark.asyncio
+async def test_disconnected_worker_publishes_completion_after_sqlite_contention(repo):
+    from cortex.store import Store
+    root, _, _, state = repo
+    store = Store(state / 'core.db')
+    sid = 'detached-completion'
+    session = Session(sid, Target('test', 'isolated'), str(root))
+    store.put_session(session)
+    pool = WorkerPool(root, state, store=store, budget=ProcessBudget())
+    observer = run = None
+    started = asyncio.Event()
+    try:
+        client = await pool.acquire(session, factory='sample.worker:Handler')
+        observer = await WorkerClient.connect(client.socket_path, client.process, client.generation,
+                                              client.token, client.binding, budget=pool.budget)
+        run = asyncio.create_task(pool.run(session, {'wait': True}, factory='sample.worker:Handler',
+                                           on_event=lambda event: started.set()))
+        await asyncio.wait_for(started.wait(), 5)
+        req_id = client.active_request
+        with closing(sqlite3.connect(store.path)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            await pool.detach()
+            with pytest.raises(WorkerError, match='connection lost'):
+                await run
+            await observer.request('interrupt', {}, timeout=2)
+            assert (await observer.request('__wait__', {'request_id': req_id}, timeout=2))['value'] == 'old'
+            assert not (await observer.refresh())['busy']  # SQLite did not block RPCs.
+            for table in ('runtime_owners', 'workers'):
+                assert store.db.execute(f'SELECT state FROM {table}').fetchone()[0] == 'running'
+            writer.rollback()
+        async with asyncio.timeout(3):
+            while any(store.db.execute(f'SELECT state FROM {table}').fetchone()[0] != 'idle'
+                      for table in ('runtime_owners', 'workers')):
+                await asyncio.sleep(.02)
+    finally:
+        if observer:
+            await observer.close(force=True)
+        if run and not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+        await pool.close(force=True)
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sweep', ['periodic_age', 'deployment', 'pressure'])
+async def test_sweep_recovers_detached_running_label_and_protects_active_turn(repo, monkeypatch, sweep):
+    from cortex import cli
+    from cortex.contracts import Part
+    from cortex.store import Store
+    root, old, new, state = repo
+    store = Store(state / 'core.db')
+    first = WorkerPool(root, state, store=store, budget=ProcessBudget())
+    second = WorkerPool(root, state, store=store, budget=ProcessBudget())
+    sessions = [Session(sid, Target('test', 'isolated'), str(root))
+                for sid in ('stale', 'ledger-active', 'rpc-active')]
+    originals = []
+    observer = run = None
+    started = asyncio.Event()
+    try:
+        for session in sessions:
+            store.put_session(session)
+            originals.append(await first.acquire(session, factory='sample.worker:Handler'))
+        stale, ledger_active, rpc_active = originals
+        store.ingest('ledger-active', 'fixture', (Part('text', text='taken, not submitted'),))
+        assert store.take_box('ledger-active')
+        observer = await WorkerClient.connect(rpc_active.socket_path, rpc_active.process, rpc_active.generation,
+                                              rpc_active.token, rpc_active.binding, budget=first.budget)
+        run = asyncio.create_task(observer.request('run', {'wait': True}, on_event=lambda event: started.set()))
+        await asyncio.wait_for(started.wait(), 5)
+        await first.detach()
+        store.db.execute("UPDATE runtime_owners SET state='running' WHERE session_id='stale'")
+        store.db.execute("UPDATE workers SET state='running' WHERE session_id='stale'")
+        assert not second.clients
+        if sweep == 'periodic_age':
+            store.db.execute("UPDATE workers SET updated=?",(time.time() - second.idle_seconds - 1,))
+            assert await second.retire_idle() == ['stale']
+        elif sweep == 'deployment':
+            await asyncio.to_thread(first.checkout.switch, new, expected=old)
+            monkeypatch.setattr(WorkerPool, 'host_changed', lambda _, before, after, *args: before != after)
+            from cortex.runtime import pool as pool_module
+            monkeypatch.setattr(pool_module, 'SharedBudget', ProcessBudget)
+            result = await cli._retire_old_idle_workers({
+                'state_dir': state, 'checkout': root, 'db': store.path,
+            }, new)
+            assert result == {'retired_sessions': ['stale'], 'count': 1}
+        else:
+            assert await second.reclaim_idle(exclude='stale') == 0
+            assert await second.reclaim_idle() == 1
+        assert stale.process.returncode is not None
+        assert ledger_active.process.returncode is None and rpc_active.process.returncode is None
+        assert (await observer.refresh())['busy']
+        for table in ('runtime_owners', 'workers'):
+            assert store.db.execute(f"SELECT state FROM {table} WHERE session_id='stale'").fetchone()[0] in ('closed', 'retired')
+    finally:
+        if observer:
+            await observer.request('interrupt', {}, timeout=2)
+            await asyncio.gather(run, return_exceptions=True)
+            await observer.detach()
+        await second.detach()
+        for client in originals:
+            if client.process.returncode is None:
+                attached = await WorkerClient.connect(client.socket_path, client.process, client.generation,
+                                                       client.token, client.binding, budget=first.budget)
+                await attached.close(force=True)
+        await first.detach()
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_ingress_detach_reconnect_does_not_end_native_run(repo, tmp_path):
     from cortex.store import Store
     root, old, new, state = repo

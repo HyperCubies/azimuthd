@@ -214,7 +214,7 @@ def aged(session, data):
             or data.get('total_turns', 0) >= threshold(session, 'lead_handoff_turns'))
 
 
-async def status(store, session):
+async def status(store, session, *, include_provenance=False, source_turn_id=None):
     from .report import native_usage
     rows, decisions = episode(store, session)
     last, peak, compact = latest_metrics(decisions)
@@ -259,6 +259,10 @@ async def status(store, session):
                 superseded_by=session.config.get('superseded_by'))
     extra = surface_behavior(session, 'status_fields', metric_session, limited, default={})
     result.update(extra)
+    if include_provenance and not any(session.config.get(k) for k in ('public', 'semi_public')):
+        from ..actor_trust import classify_c2c_provenance_detail
+        verdict, _, hops = classify_c2c_provenance_detail(store, session.session_id, source_turn_id=source_turn_id)
+        result.update(outbound_c2c_provenance=verdict, outbound_c2c_hops=hops)
     return result, first
 
 
@@ -308,5 +312,9 @@ def add_hint(session, items, data):
     hint = (f"[ctx-hint] in={size} ep_turns={data.get('episode_turns', 0)} total_turns={data.get('total_turns', 0)} "
             f"rebuilds={data.get('rebuild_count', 0)} snap={snap} watches={data.get('active_watches_count', 0)}; "
             f"phase done → {action}.")
+    if data.get('outbound_c2c_provenance'):
+        hint += f" c2c_out={data['outbound_c2c_provenance']}"
+        if data.get('outbound_c2c_hops', 0) >= 32:
+            hint += f" c2c_hops={data['outbound_c2c_hops']}"
     item = items[-1]
     return (*items[:-1], replace(item, source_context={**item.source_context, '_context_tail_hint': hint}))

@@ -339,7 +339,8 @@ class SlackActivity(Indicators):
                     res=await self.provider.call('conversations.history',channel=saved['channel'],
                         oldest=saved['ts'],latest=saved['ts'],inclusive=True,limit=1)
                 msg=next((m for m in res.get('messages',[]) if m.get('ts')==saved['ts']),None)
-                if msg is None or ENDED_LINE in unescape(msg.get('text') or ''):
+                text = unescape(msg.get('text') or '') if msg else ''
+                if msg is None or ENDED_LINE in text or '❌ 本轮执行失败：' in text:
                     self._drop_card(key);self.ended_turns.discard(key);continue
                 reconstructed={'text':unescape(msg.get('text') or '工具活动'),'blocks':msg.get('blocks') or []}
                 if await self._close_card_message(saved['channel'],saved['ts'],reconstructed,self._ending(key)):

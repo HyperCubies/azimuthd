@@ -123,3 +123,34 @@ The default Compose image stays lightweight; it does not provision Chromium.
 Use a private external renderer with `renderer_url`, or prepare a custom
 image with Node/Chromium dependencies and run setup under the container's
 service user. Do not expose the unauthenticated render port to the Internet.
+# DSH Web behind HTTPS
+
+Set the optional `dsh_web` object in the Azimuthd configuration. It accepts
+`enabled`, `profile`, `dsh_executable`, `dsh_home`, `host`, `port`,
+`public_url`, and `trusted_hosts`. `azimuthctl doctor` validates these values.
+Run `azimuthctl service render --config /path/to/config.json` to inspect the
+Linux user units, then use `service install`, `service status`, or `service
+uninstall` with the same `--config`. Install and status report whether systemd
+user linger is enabled. `azimuthctl up --with-web` is a foreground integration
+runner. Use `azimuthctl web-url --config /path/to/config.json` to retrieve the
+current authenticated URL after the Web plugin has written its runtime file.
+
+Run DSH Web on the host loopback address and set `dsh_web.public_url` to the
+HTTPS origin and `dsh_web.trusted_hosts` to its authority. The templates use
+Linux host networking so the proxy reaches `127.0.0.1:3080`. Select one proxy
+with `docker compose -f docker-compose.dsh-web.yml --profile caddy up -d` or
+`--profile nginx up -d`. Set `DSH_WEB_DOMAIN` for Caddy. For Nginx, edit the
+server name and provide `DSH_TLS_CERT_DIR` containing `fullchain.pem` and
+`privkey.pem`. Both templates disable access logging of the query string.
+
+DSH exchanges the initial authenticated URL for a signed browser cookie.
+The default cookie has a 30-day absolute lifetime and persists across browser
+restarts. Treat the URL and the browser session as credentials.
+
+The Web plugin writes `dsh-web-<profile>.runtime.json` atomically in the data
+directory with owner-only mode `0600`. It contains `pid` (integer),
+`process_start_time` (Linux `/proc/<pid>/stat` field 22 in clock ticks, encoded
+as a decimal string), `instance_id` (string), `profile` (string),
+`advertised_url` (string), and `authenticated_url` (string). The process removes
+its own record on exit. `web-url` checks the file owner and permissions, profile,
+PID and process start time before returning the URL.

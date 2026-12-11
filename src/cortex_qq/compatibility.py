@@ -14,6 +14,7 @@ import time
 from fastapi import HTTPException,Request
 from fastapi.responses import JSONResponse
 from cortex.contracts import Part
+from cortex.files.authority import FileError, media_authority, source_file
 from .presentation_options import normalize_forward_meta
 from .presentation import pack_forward_bundle
 
@@ -166,18 +167,27 @@ async def final(host,runtime,task,payload,*,request_key=None,explicit=True):
             temporary.write_text(json.dumps(data));temporary.replace(watch)
         return {'status':'reaction_only',**confirmed_entry}
     key=request_key or 'compat-final:'+task['task_id']
+    file_authority=media_authority(session,None,host.root)
     def _resolve_image(raw_path):
         if not str(raw_path or '').strip():
             raise HTTPException(422,detail='image path is required')
         p=Path(str(raw_path))
+        p=p if p.is_absolute() else Path(session.workspace)/p
+        if file_authority:
+            try:
+                with source_file(file_authority,p):
+                    pass
+            except FileError as exc:
+                raise HTTPException(exc.status,detail={'code':exc.code}) from None
+            # Keep the logical path: restricted transport re-opens it under
+            # the same host policy, instead of trusting a resolved path.
+            return p
         try:
-            p=(p if p.is_absolute() else Path(session.workspace)/p).resolve(strict=True)
+            p=p.resolve(strict=True)
         except OSError as exc:
             raise HTTPException(422,detail=f'image not found: {raw_path}') from exc
         if not p.is_file():
             raise HTTPException(422,detail=f'image is not a regular file: {raw_path}')
-        if session.config.get('public') and not p.is_relative_to(Path(session.workspace).resolve()):
-            raise HTTPException(403,detail='image is outside task workspace')
         return p
 
     def _parse_forward_parts(entries):
@@ -240,6 +250,7 @@ async def final(host,runtime,task,payload,*,request_key=None,explicit=True):
         parts[0]=replace(first,source='qq:presentation:'+json.dumps(options))
     delivered_text=text or next((p.text for p in forward_part_objs if p.kind=='text'),'')
     request={'source_turn_id':task['_turn_id']}
+    if file_authority:request['restrict_workspace_files']=file_authority['scope']
     if reply_to:request['reply_to_message_id']=str(reply_to)
     with core.tx():
         if session.config.get('observation') and core.direct_work_pending(session):raise HTTPException(409,detail='observation_reserved')

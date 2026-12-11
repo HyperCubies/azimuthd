@@ -565,6 +565,8 @@ class DshDriver:
             if self.conversation and native != self.conversation:
                 raise DshError('resume_mismatch', detail=f'expected {self.conversation}, got {native}')
             self.conversation = native
+            if bind := getattr(self, 'native_guard_bind', None):
+                await bind(native)
             await self._negotiate_effort(res, native)
             return native
         except DshError:
@@ -587,8 +589,20 @@ class DshDriver:
         turn on the same id; the harness's `started` event rebinds the new one.
         """
         params = {'cwd': self.cwd, 'mcpServers': list(self.mcp_servers)}
+        async def create():
+            guard = getattr(self, 'native_creation_guard', None)
+            if not guard:
+                return await self._request('session/new', params, timeout=timeout)
+            async with guard():
+                result = await self._request('session/new', params, timeout=timeout)
+                native = result.get('sessionId')
+                if not isinstance(native, str) or not native:
+                    raise DshError('invalid_init', detail='missing ACP sessionId')
+                await self.native_guard_bind(native)
+                return result
+
         if not self.conversation:
-            return await self._request('session/new', params, timeout=timeout)
+            return await create()
         requested = (self.provider.name, self.wire_model)
         try:
             resumed = await self._request('session/resume', {
@@ -612,7 +626,7 @@ class DshDriver:
             await self._request('session/close', {'sessionId': self.conversation}, timeout=timeout)
         self.resume_recovered = {'native_session_id': self.conversation, 'detail': detail}
         self.conversation = None
-        return await self._request('session/new', params, timeout=timeout)
+        return await create()
 
     @staticmethod
     def _effort_option(result):

@@ -1147,9 +1147,6 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         }
     reason = None
     incident_key = 'context-rebuild:' + session.session_id
-    earlier_failure = store.db.execute(
-        'SELECT 1 FROM incidents WHERE incident_key=? AND resolved IS NULL', (incident_key,),
-    ).fetchone()
     reset_mode = pending.get('mode')
     if reset_mode and not control.managed(session):
         pending, reset_mode = {}, None
@@ -1158,7 +1155,22 @@ async def prepare(store, session, turn_id, *, now=None, projector=projection, it
         data['reason'] = 'epoch_waiting_for_watches'
         record(store, turn_id, data)
         return session, '', data
-    from .native import missing_codex_rollout
+    from .native import missing_codex_rollout, supports_history_projection
+    if not pending and not supports_history_projection(session):
+        # Model-family timers are not proof that this native history can be
+        # projected. Keep the binding instead of repeatedly attempting recovery.
+        data['reason'] = 'history_projector_unsupported'
+        if store.db.execute(
+            'SELECT 1 FROM incidents WHERE incident_key=? AND code=? AND resolved IS NULL',
+            (incident_key, 'context_projection_failed'),
+        ).fetchone():
+            store.resolved(incident_key, {'functional_check': 'native_continuation_without_projection',
+                                          'harness': session.harness})
+        record(store, turn_id, data)
+        return session, '', data
+    earlier_failure = store.db.execute(
+        'SELECT 1 FROM incidents WHERE incident_key=? AND resolved IS NULL', (incident_key,),
+    ).fetchone()
     native_archived = bool(session.native_session_id and _archived_binding(session))
     native_missing = native_archived or (
         not cuts_history and await asyncio.to_thread(missing_codex_rollout, session)

@@ -370,6 +370,11 @@ async def _receive_force_stop(ingress, event, source, raw_mid, quoted, base, for
 
 
 def present(store, session, result, context):
+    from cortex.model_selection import opencode_selector
+
+    def model_name(route):
+        return opencode_selector(route) if route.get('backend') == 'opencode' else str(route.get('model') or '原生默认模型')
+
     data = result.data
     code = result.code
     is_public = bool(session.config.get('public'))
@@ -378,7 +383,7 @@ def present(store, session, result, context):
         text = data['text']
     elif code == 'model_status':
         route = data['current_choice']
-        model_label = str(route.get('model') or '原生默认模型') + '（' + route_backend_label(route) + '）'
+        model_label = model_name(route) + '（' + route_backend_label(route) + '）'
         source = {'session':'会话绑定', 'explicit':'显式选择'}.get(route.get('source'), '配置默认')
         if is_public or not model_list_enabled:
             text = f'当前模型：{model_label}，来源：{source}。'
@@ -398,13 +403,15 @@ def present(store, session, result, context):
         after = data.get('after') or {}
         layer = str(after.get('source') or '')
         origin = '群路由' if layer.startswith('route:') else '平台默认' if layer.startswith('defaults:') else '全局默认'
-        text = f"新建对话默认：{after.get('model') or '原生默认模型'}（{origin}）；已有会话不受影响。"
+        text = f"新建对话默认：{model_name(after)}（{origin}）；已有会话不受影响。"
     elif code == 'model_updated':
         text = (
-            ('已选择当前会话模型：' + data['after'].get('model', '原生默认模型') + '。正在执行的回合不变，后续回合采用新选择。')
+            ('已选择当前会话模型：' + model_name(data['after']) + '。正在执行的回合不变，后续回合采用新选择。')
             if data.get('choice')
             else '已恢复当前会话的默认模型；历史会话保留。'
         )
+    elif code == 'unsupported_effort':
+        text = '该 OpenCode 模型未声明支持此推理档位。请用 !m list 查看模型。'
     elif code in ('model_unavailable', 'model_ambiguous'):
         if not model_list_enabled:
             text = '模型名称不存在或不唯一，请使用更精确的模型 ID 或简写。'
@@ -412,6 +419,8 @@ def present(store, session, result, context):
             text = '模型名称不存在或不唯一，请用 /model list 查看完整 ID。' + (
                 '\n' + '\n'.join(data['matches']) if data.get('matches') else ''
             )
+        if data.get('notes'):
+            text += '\n' + '\n'.join(data['notes'])
     elif code == 'interrupted':
         text = '已中断当前回合。'
     elif code == 'force_stop_cleanup_unconfirmed':

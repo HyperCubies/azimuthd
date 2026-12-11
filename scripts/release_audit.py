@@ -42,9 +42,12 @@ PUBLIC_TESTS = (
     'test_route_view.py',
     'test_surface_send_options.py',
     'test_surface_custom_e2e.py',
+    'test_surface_spi.py',
+    'test_surface_spi_migration.py',
     'test_claude_harness.py',
     'test_onboarding_and_mock.py',
     "test_startup_plan.py",
+    "test_web_service.py",
     'test_hardening_contract.py',
     "test_slack_member_roles.py",
     'test_update.py',
@@ -102,6 +105,7 @@ PUBLIC_FILES = (
     'bin/cortex-task-mcp.py',
     'scripts/export_public_snapshot.py',
     'tests/cortex/conftest.py',
+    'tests/cortex/opencode_wire.py',
     *(f'tests/cortex/{name}' for name in PUBLIC_TESTS),
 )
 _DIST_INFO = re.compile(r'azimuthd-[A-Za-z0-9_.+-]+\.dist-info')

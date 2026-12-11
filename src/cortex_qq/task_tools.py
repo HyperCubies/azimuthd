@@ -1,5 +1,5 @@
 """QQ-only task tool definitions, registered through the Surface contract."""
-from mcp.types import CallToolResult
+from cortex.mcp_stdio import CallToolResult
 
 
 def register(mcp, request):

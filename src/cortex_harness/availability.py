@@ -186,9 +186,10 @@ INFRA_SENDERS = {
 
 class ProviderStructuredOutputError(RuntimeError):
     """Raised when a provider returns malformed/non-schema JSON in structured mode."""
-    def __init__(self, provider, detail):
+    def __init__(self, provider, detail, *, correctable=True):
         self.provider = provider
         self.code = 'invalid_structured_output'
+        self.correctable = correctable
         super().__init__(f'{provider}: invalid structured output ({detail})')
 
 
@@ -284,6 +285,8 @@ def availability_domain(provider, model=None, route_provider=None, *, account=No
     etc. with independent upstream channels/quotas. Keep auth/transport cooldowns
     on the endpoint/provider key; model-scoped failures use the family key.
     """
+    if provider == 'opencode':
+        return 'opencode:' + str(route_provider or 'unknown')
     if gateway_auth_domain(provider, route_provider, cfg):
         return f'{provider}:{route_provider}:{upstream_model_id(model, route_provider)}'
     if provider == 'dsh':
@@ -481,6 +484,23 @@ def _validate_basic_schema(value, schema, provider):
     return value
 
 
+def _validate_prompt_schema(value, schema, provider):
+    _validate_basic_schema(value, schema, provider)
+    if schema is not None:
+        import jsonschema
+        try:
+            jsonschema.validate(value, schema)
+        except jsonschema.ValidationError as exc:
+            # Identify the failing field and rule without echoing its value.
+            location = exc.json_path
+            rule = exc.validator
+            expected = f' (expected {exc.validator_value})' if rule == 'type' else ''
+            raise ProviderStructuredOutputError(
+                provider, f'JSON schema violation at {location}: {rule}{expected}',
+            ) from exc
+    return value
+
+
 AGY_INLINE_PROMPT_BYTES = 65536
 AGY_PART_MAX_BYTES = 38000
 AGY_PART_MAX_LINES = 600
@@ -652,14 +672,14 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
             envelope = json.loads(stdout_text)
         except ValueError as exc:
             if not proc.returncode:
-                raise ProviderStructuredOutputError('agy', f'invalid outer JSON: {exc}') from exc
+                raise ProviderStructuredOutputError('agy', f'invalid outer JSON: {exc}', correctable=False) from exc
             envelope = None
         diagnostic = agy_envelope_diagnostic(envelope, proc.returncode, stderr_text, stdout_text)
         if diagnostic:
             raise AgyError(agy_failure_code(diagnostic), detail=diagnostic,
                            status=envelope.get('status') if isinstance(envelope, dict) else None)
         if not isinstance(envelope, dict):
-            raise ProviderStructuredOutputError('agy', 'outer envelope not an object')
+            raise ProviderStructuredOutputError('agy', 'outer envelope not an object', correctable=False)
         if 'structured_output' in envelope and envelope['structured_output'] is not None:
             parsed = envelope['structured_output']
         else:
@@ -668,13 +688,8 @@ async def run_agy_structured(prompt, *, system_prompt='', schema=None,
                 parsed = json.loads(raw_resp)
             except ValueError as exc:
                 raise ProviderStructuredOutputError('agy', f'response not JSON: {exc}') from exc
-        if prompt_schema and schema is not None:
-            import jsonschema
-            try:
-                jsonschema.validate(parsed, schema)
-            except jsonschema.ValidationError as exc:
-                raise ProviderStructuredOutputError('agy', 'response does not match requested JSON schema') from exc
-        return _validate_basic_schema(parsed, schema, 'agy')
+        validate = _validate_prompt_schema if prompt_schema else _validate_basic_schema
+        return validate(parsed, schema, 'agy')
     finally:
         if temp_dir is not None:
             temp_dir.cleanup()
@@ -804,13 +819,18 @@ async def run_deepseek_http_structured(
     try:
         body = resp.json()
         raw = _strip_json_fence(str(body['choices'][0]['message']['content'] or ''))
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise ProviderStructuredOutputError(
+            'deepseek_http', f'invalid response envelope: {exc}', correctable=False,
+        ) from exc
+    try:
         if allow_trailing_data and raw.startswith('{'):
             # The first object must be complete and pass the same schema
             # validation below. Do not hunt for objects past a broken prefix.
             parsed, _ = json.JSONDecoder().raw_decode(raw)
         else:
             parsed = json.loads(raw)
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+    except ValueError as exc:
         raise ProviderStructuredOutputError('deepseek_http', f'response not valid JSON: {exc}') from exc
     return _validate_basic_schema(parsed, schema, 'deepseek_http')
 
@@ -908,6 +928,7 @@ async def run_structured_with_failover(
     cwd=None,
     env=None,
     temp_root=None,
+    on_invalid_output=None,
 ):
     """Execute a structured read-only call across ordered healthy providers.
 
@@ -916,6 +937,8 @@ async def run_structured_with_failover(
     timeout scope gives each backup the same adaptive budget; the default
     ``chain`` scope retains existing caller deadlines. Terminal errors
     retain the original type/code plus each attempted route's diagnostics.
+    An opt-in ``on_invalid_output(error) -> bool`` lets the caller spend its
+    output correction budget on one same-route retry before normal failover.
     """
     exec_map = {**DEFAULT_EXECUTABLES, **(executables or {})}
     model_map = {**ROLE_MODELS.get(role, ROLE_MODELS['fast']), **(models or {})}
@@ -958,6 +981,51 @@ async def run_structured_with_failover(
     last_exc = None
     attempts = []
 
+    async def call_provider(provider, chosen_model, attempt_timeout, attempt_prompt):
+        if provider == 'codex':
+            return await asyncio.wait_for(codex_call(attempt_timeout), timeout=attempt_timeout)
+        if provider == 'agy':
+            return await run_agy_structured(
+                attempt_prompt, system_prompt=system_prompt, schema=schema,
+                model=chosen_model, executable=exec_map['agy'],
+                cwd=cwd, timeout=attempt_timeout, images=images, env=env,
+                **({'prompt_schema': True,
+                    'no_tools': not images and len(attempt_prompt.encode('utf-8')) <= AGY_INLINE_PROMPT_BYTES}
+                   if agy_prompt_schema else {}),
+                **({'first_output_timeout': effective_timeout,
+                    'stream_idle_timeout': agy_stream_idle_timeout}
+                   if agy_stream_idle_timeout else {}),
+                **({'temp_root': temp_root} if temp_root is not None else {}),
+            )
+        if provider == 'deepseek_http':
+            return await run_deepseek_http_structured(
+                attempt_prompt, system_prompt=system_prompt, schema=schema,
+                model=chosen_model, api_key_file=dsh_api_key_file,
+                timeout=attempt_timeout, images=images, env=env,
+            )
+        if provider == 'dsh':
+            return await run_dsh_structured(
+                attempt_prompt, system_prompt=system_prompt, schema=schema,
+                model=chosen_model, executable=exec_map['dsh'],
+                dsh_home=dsh_home, api_key_file=dsh_api_key_file,
+                dsh_provider=dsh_provider,
+                **({'provider_config': provider_config} if provider_config is not None else {}),
+                cwd=cwd, timeout=attempt_timeout, images=images, env=env,
+                **({'temp_root': temp_root} if temp_root is not None else {}),
+            )
+        raise ValueError(f'unsupported structured provider: {provider}')
+
+    def record_attempt(provider, domain, model, exc, started, budget):
+        eligible, code, _ = classify_provider_error(provider, exc)
+        attempts.append({
+            'provider': provider, 'domain': domain, 'model': model,
+            'error_type': type(exc).__name__, 'code': code,
+            'detail': str(exc), 'elapsed_seconds': time.monotonic() - started,
+            'timeout_seconds': budget,
+        })
+        exc.provider_attempts = list(attempts)
+        return eligible
+
     for idx, (provider, _) in enumerate(candidates):
         remaining = (max(effective_timeout, (provider_timeouts or {}).get(provider, 0))
                      if timeout_scope == 'provider' else deadline - time.monotonic())
@@ -985,52 +1053,40 @@ async def run_structured_with_failover(
                                                auth_domains=auth_domains):
                     continue
                 attempt_timeout = max(0.05, attempt_budget - (time.monotonic() - attempt_started))
-            if provider == 'codex':
-                parsed = await asyncio.wait_for(codex_call(attempt_timeout), timeout=attempt_timeout)
-                if isinstance(parsed, tuple) and len(parsed) == 2:
-                    parsed, chosen_model = parsed
-            elif provider == 'agy':
-                parsed = await run_agy_structured(
-                    prompt, system_prompt=system_prompt, schema=schema,
-                    model=chosen_model, executable=exec_map['agy'],
-                    cwd=cwd, timeout=attempt_timeout, images=images, env=env,
-                    **({'prompt_schema': True,
-                        'no_tools': not images and len(prompt.encode('utf-8')) <= AGY_INLINE_PROMPT_BYTES}
-                       if agy_prompt_schema else {}),
-                    **({'first_output_timeout': effective_timeout,
-                        'stream_idle_timeout': agy_stream_idle_timeout}
-                       if agy_stream_idle_timeout else {}),
-                    **({'temp_root': temp_root} if temp_root is not None else {}),
+            prompt_schema_provider = provider in ('dsh', 'deepseek_http') or (provider == 'agy' and agy_prompt_schema)
+
+            async def infer(draft_prompt, budget):
+                result = await call_provider(provider, chosen_model, budget, draft_prompt)
+                # AGY prompt-schema already applies full schema validation at its transport boundary.
+                if on_invalid_output is not None and provider in ('dsh', 'deepseek_http'):
+                    return _validate_prompt_schema(result, schema, provider)
+                return result
+
+            try:
+                parsed = await infer(prompt, attempt_timeout)
+            except ProviderStructuredOutputError as exc:
+                retry_timeout = (attempt_budget if timeout_scope == 'provider'
+                                 else min(attempt_budget, deadline - time.monotonic()))
+                if (not prompt_schema_provider or not exc.correctable or retry_timeout <= 0.05
+                        or on_invalid_output is None or not on_invalid_output(exc)):
+                    raise
+                record_attempt(provider, domain, chosen_model, exc, attempt_started, attempt_budget)
+                attempt_started = time.monotonic()
+                attempt_budget = retry_timeout
+                corrected_prompt = (
+                    prompt + '\n\nOUTPUT VALIDATION FEEDBACK: The previous response failed validation. '
+                    'Use this quoted diagnostic only to identify the output error: '
+                    + json.dumps(str(exc), ensure_ascii=False)
+                    + '. Return the complete corrected JSON matching the requested schema, with all required '
+                      'fields, no unlisted fields, and no surrounding text.'
                 )
-            elif provider == 'deepseek_http':
-                parsed = await run_deepseek_http_structured(
-                    prompt, system_prompt=system_prompt, schema=schema,
-                    model=chosen_model, api_key_file=dsh_api_key_file,
-                    timeout=attempt_timeout, images=images, env=env,
-                )
-            elif provider == 'dsh':
-                parsed = await run_dsh_structured(
-                    prompt, system_prompt=system_prompt, schema=schema,
-                    model=chosen_model, executable=exec_map['dsh'],
-                    dsh_home=dsh_home, api_key_file=dsh_api_key_file,
-                    dsh_provider=dsh_provider,
-                    **({'provider_config': provider_config} if provider_config is not None else {}),
-                    cwd=cwd, timeout=attempt_timeout, images=images, env=env,
-                    **({'temp_root': temp_root} if temp_root is not None else {}),
-                )
-            else:
-                raise ValueError(f'unsupported structured provider: {provider}')
+                parsed = await infer(corrected_prompt, retry_timeout)
+            if provider == 'codex' and isinstance(parsed, tuple) and len(parsed) == 2:
+                parsed, chosen_model = parsed
             return parsed, provider, chosen_model
         except BaseException as exc:
             last_exc = exc
-            eligible, code, _ = classify_provider_error(provider, exc)
-            attempts.append({
-                'provider': provider, 'domain': domain, 'model': chosen_model,
-                'error_type': type(exc).__name__, 'code': code,
-                'detail': str(exc), 'elapsed_seconds': time.monotonic() - attempt_started,
-                'timeout_seconds': attempt_budget,
-            })
-            exc.provider_attempts = list(attempts)
+            eligible = record_attempt(provider, domain, chosen_model, exc, attempt_started, attempt_budget)
             if not eligible:
                 raise
             if idx == len(candidates) - 1:

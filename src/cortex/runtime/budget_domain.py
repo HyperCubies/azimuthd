@@ -1125,12 +1125,15 @@ def read_growth_grants(cfg):
         unclaimed = max(0, claim - used)
         applying_from = grant.get('previous_bytes', cfg['session_max_bytes']) if grant['phase'] == 'applying' else None
         amount = claim_reserved_bytes(cfg, claim, used, applying_from=applying_from)
-        live[name] = {**grant, 'claimed_bytes': claim, 'unclaimed_bytes': unclaimed, 'reserved_bytes': amount}
+        live[name] = {**grant, 'claimed_bytes': claim, 'unclaimed_bytes': unclaimed, 'reserved_bytes': amount,
+                      'resident_bytes': used, 'swap_bytes': own.get('memory.swap.current') or 0,
+                      'exposed_growth_bytes': max(0, claim - used)}
         reserved += amount
     return live, reserved
 
 
-_TRANSIENT_GRANT_FIELDS = frozenset({'reserved_bytes', 'claimed_bytes', 'unclaimed_bytes'})
+_TRANSIENT_GRANT_FIELDS = frozenset({'reserved_bytes', 'claimed_bytes', 'unclaimed_bytes',
+                                    'resident_bytes', 'swap_bytes', 'exposed_growth_bytes'})
 
 
 def save_growth_grants(cfg, grants):
@@ -1148,18 +1151,49 @@ def growth_reserved_bytes(cfg):
     return read_growth_grants(cfg)[1]
 
 
-def growth_decision(cfg, pool, host, legacy, starts, other_grants, used, target, *, applying_from=None):
+def exposed_growth_bytes(cfg, limit, resident):
+    """Above-baseline allocation the current kernel ceiling can still admit."""
+    return max(0, limit - max(cfg['session_max_bytes'], resident))
+
+
+def growth_pool_base(cfg, pool, grants, name, own):
+    """Count each enlarged domain as one commitment, not two timed samples."""
+    other = [grant for unit, grant in grants.items() if unit != name]
+    resident = effective_memory_bytes(own)
+    covered_resident = resident + sum(g['resident_bytes'] for g in other)
+    covered_swap = (own.get('memory.swap.current') or 0) + sum(g['swap_bytes'] for g in other)
+    commitment = sum(max(g['resident_bytes'], g['claimed_bytes']) for g in other)
+    # Independently count uncovered live groups: a covered group's motion
+    # between parent and child samples cannot hide an unrelated allocation.
+    uncovered_resident, uncovered_swap = 0, 0
+    for group in Path(cfg['cgroup_path']).iterdir():
+        if group.name == name or group.name in grants or not group.is_dir():
+            continue
+        try:
+            sample = group_state(group)
+        except FileNotFoundError:
+            continue
+        uncovered_resident += effective_memory_bytes(sample) or 0
+        uncovered_swap += sample.get('memory.swap.current') or 0
+    residual_resident = max(uncovered_resident, effective_memory_bytes(pool) - covered_resident)
+    residual_swap = max(uncovered_swap, (pool.get('memory.swap.current') or 0) - covered_swap)
+    return commitment + max(cfg['session_max_bytes'], resident) + residual_resident + residual_swap
+
+
+def growth_decision(cfg, pool, host, legacy, starts, other_grants, used, target, *, pool_base=None):
     reclaimable = reclaimable_bytes(pool)
     pool_used = effective_memory_bytes(pool)
+    # Swapped-out work is not spare capacity for another enlarged ceiling.
+    pool_swap = pool.get('memory.swap.current') or 0
     claimed_growth = max(0, target - used)
-    if applying_from is None:
-        applying_from = cfg['session_max_bytes']
-    requested = claim_reserved_bytes(cfg, target, used, applying_from=applying_from)
+    requested = exposed_growth_bytes(cfg, target, used)
     future = starts + other_grants + requested
+    required = (pool_used + pool_swap + future if pool_base is None else
+                pool_base + starts + requested) + legacy['bytes']
     reasons = []
     if legacy['unknown']:
         reasons.append('legacy_attribution_unknown')
-    if pool_used + legacy['bytes'] + future > cfg['memory_high_bytes']:
+    if required > cfg['memory_high_bytes']:
         reasons.append('pool_capacity')
     if pool['memory.current'] + starts + requested > cfg['memory_max_bytes']:
         reasons.append('pool_max_capacity')
@@ -1172,7 +1206,8 @@ def growth_decision(cfg, pool, host, legacy, starts, other_grants, used, target,
             'reasons': reasons, 'requested_limit_bytes': target,
             'requested_growth_bytes': requested, 'claimed_growth_bytes': claimed_growth,
             'other_growth_reserved_bytes': other_grants, 'startup_reserved_bytes': starts,
-            'pool_required_bytes': pool_used + legacy['bytes'] + future,
+            'pool_required_bytes': required,
+            'pool_swap_bytes': pool_swap,
             'pool_current_bytes': pool['memory.current'],
             'pool_reclaimable_bytes': reclaimable, 'pool_occupancy_bytes': pool_used,
             'pool_admission_limit_bytes': cfg['memory_high_bytes'],
@@ -1284,7 +1319,7 @@ def request_memory(cfg, target, *, source=None, group=None, at_least=False):
             satisfied = _minimum_satisfied(cfg, target, own['memory.max'], req_source)
             if satisfied is not None:
                 return satisfied
-        grants, reserved = read_growth_grants(cfg)
+        grants, _ = read_growth_grants(cfg)
         name = group.name
         existing = grants.get(name)
         existing_transitions = existing.get('limit_transitions') if isinstance(existing, dict) else None
@@ -1388,7 +1423,9 @@ def request_memory(cfg, target, *, source=None, group=None, at_least=False):
             _sync_subgroups_limits(group, actual or current_max, auto_cap_bytes=auto_cap_bytes)
             return {'status': 'unconfirmed', 'reasons': ['kernel_limit_not_confirmed'],
                     'actual_limit_bytes': actual, 'requested_limit_bytes': target, 'error_class': error}
-        other = reserved - (existing['reserved_bytes'] if existing else 0)
+        # Competing live and unresolved kernel ceilings are real growth
+        # exposure, even when lightweight starts use elastic accounting.
+        other = sum(grant['exposed_growth_bytes'] for unit, grant in grants.items() if unit != name)
         # Only an unresolved in-flight 'applying' write must keep its higher target
         # and original baseline until the kernel readback is reconciled.
         applying = existing and existing.get('phase') == 'applying'
@@ -1399,9 +1436,10 @@ def request_memory(cfg, target, *, source=None, group=None, at_least=False):
         legacy = legacy_state(cfg)
         snapshot = (cfg, pool_state(cfg), host_state(), legacy,
                     sum(x['bytes'] for x in starts.values()), other, used)
-        decision = growth_decision(*snapshot, target, applying_from=applying_from)
+        pool_base = growth_pool_base(cfg, snapshot[1], grants, name, own)
+        decision = growth_decision(*snapshot, target, pool_base=pool_base)
         if (at_least and req_source == 'auto' and not applying
-                and decision['status'] == 'deferred' and not legacy['unknown']):
+                and decision['status'] in ('deferred', 'infeasible') and not legacy['unknown']):
             # Capacity decreases monotonically with the candidate. Find the
             # largest page-aligned increment in the same locked snapshot, and
             # perform just one kernel write. An explicit floor remains exact.
@@ -1409,7 +1447,7 @@ def request_memory(cfg, target, *, source=None, group=None, at_least=False):
             lo, hi = current_max // page + 1, (target - 1) // page
             while lo <= hi:
                 mid = (lo + hi) // 2
-                candidate = growth_decision(*snapshot, mid * page, applying_from=applying_from)
+                candidate = growth_decision(*snapshot, mid * page, pool_base=pool_base)
                 if candidate['status'] == 'eligible':
                     decision = candidate
                     lo = mid + 1

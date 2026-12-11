@@ -555,9 +555,11 @@ class OneBotWsIngress:
 
     def configure_archive(self, root: dict[str, Any]) -> None:
         """Read only the source-owned declarations without loading Core or Store."""
-        path = Path(root.get("routes_file") or Path(root["state_dir"]) / "routes.json")
         try:
-            groups = json.loads(path.read_text(encoding="utf-8")).get("qq", {}).get("groups", {})
+            path = Path(root.get("routes_file") or Path(root["state_dir"]) / "routes.json")
+            routes = json.loads(path.read_text(encoding="utf-8"))
+            # Match the Gateway: the canonical platform declaration wins over the legacy layout.
+            groups = routes.get("platforms", {}).get("qq", routes.get("qq", {})).get("groups", {})
         except FileNotFoundError:
             groups = {}
         archive_groups = {}

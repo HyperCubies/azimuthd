@@ -8,6 +8,7 @@ import base64
 import hashlib
 from pathlib import Path
 import secrets
+import sqlite3
 import time
 from cortex.contracts import CortexError
 from cortex_qq.protocol.voice_delivery import snapshot, normalize
@@ -63,6 +64,8 @@ async def send(provider,target,part,key,receipt,checkpoint):
             }
     except CortexError as exc:
         if sending and not exc.uncertain:raise CortexError(exc.code,exc.detail,category='delivery',retryable=True,uncertain=True) from exc
+        raise
+    except sqlite3.OperationalError:
         raise
     except Exception as exc:
         raise CortexError('qq_voice_transport_failed',str(exc),category='delivery',retryable=True,uncertain=sending) from exc
